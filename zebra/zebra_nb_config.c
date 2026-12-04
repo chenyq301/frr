@@ -28,6 +28,22 @@
 #include "zebra/zebra_ptm.h"
 #include "zebra/router-id.h"
 #include "zebra/zebra_routemap.h"
+#define ZEBRA_NB_LAG_L3_CHECK(args)                                            \
+	do {                                                                   \
+		if ((args)->event == NB_EV_VALIDATE) {                         \
+			struct interface *ifp = nb_running_get_entry(          \
+				(args)->dnode, NULL, false);                   \
+			if (ifp && zebra_if_is_lag_member(ifp)) {              \
+				snprintfrr(                                     \
+					(args)->errmsg, (args)->errmsg_len,     \
+					"%s is a member of %s; L3 configuration is not allowed", \
+					ifp->name,                             \
+					zebra_if_lag_group(ifp));              \
+				return NB_ERR_VALIDATION;                      \
+			}                                                      \
+		}                                                              \
+	} while (0)
+
 #include "zebra/zebra_rnh.h"
 #include "zebra/table_manager.h"
 #include "zebra/ipforward.h"
@@ -932,6 +948,7 @@ int zebra_debugs_debug_mlag_destroy(struct nb_cb_destroy_args *args)
  */
 int lib_interface_zebra_ipv4_addrs_create(struct nb_cb_create_args *args)
 {
+	ZEBRA_NB_LAG_L3_CHECK(args);
 	struct interface *ifp;
 	struct prefix p;
 	const char *label = NULL;
@@ -1149,6 +1166,7 @@ int lib_interface_zebra_ipv4_p2p_addrs_label_destroy(
  */
 int lib_interface_zebra_ipv6_addrs_create(struct nb_cb_create_args *args)
 {
+	ZEBRA_NB_LAG_L3_CHECK(args);
 	struct interface *ifp;
 	struct prefix p;
 

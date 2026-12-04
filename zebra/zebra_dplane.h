@@ -270,6 +270,8 @@ enum dplane_op_e {
 #define DPLANE_MAC_SET_INACTIVE (1 << 3)
 /* Address the VXLAN device's own FDB only (NTF_SELF), not the bridge's */
 #define DPLANE_MAC_SELF_ONLY (1 << 4)
+/* Static bridge FDB entry managed by zebra's L2 MAC address table */
+#define DPLANE_MAC_FDB_STATIC (1 << 5)
 
 /* Neigh update flags - dplane_neigh_info.update_flags */
 #define DPLANE_NEIGH_REMOTE       (1 << 0)
@@ -841,6 +843,7 @@ const struct ethaddr *dplane_ctx_mac_get_addr(
 vni_t dplane_ctx_mac_get_vni(const struct zebra_dplane_ctx *ctx);
 const struct ipaddr *dplane_ctx_mac_get_vtep_ip(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_mac_get_br_ifindex(const struct zebra_dplane_ctx *ctx);
+uint8_t dplane_ctx_mac_get_protocol(const struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_mac_get_dst_present(const struct zebra_dplane_ctx *ctx);
 bool dplane_ctx_mac_get_local_inactive(const struct zebra_dplane_ctx *ctx);
 bool dplane_ctx_mac_get_dp_static(const struct zebra_dplane_ctx *ctx);
@@ -849,6 +852,9 @@ uint8_t dplane_ctx_mac_get_ndm_flags(const struct zebra_dplane_ctx *ctx);
 
 void dplane_ctx_mac_set_addr(struct zebra_dplane_ctx *ctx, const struct ethaddr *mac);
 void dplane_ctx_mac_set_vid(struct zebra_dplane_ctx *ctx, vlanid_t vid);
+void dplane_ctx_mac_set_br_ifindex(struct zebra_dplane_ctx *ctx,
+				   ifindex_t br_ifindex);
+void dplane_ctx_mac_set_protocol(struct zebra_dplane_ctx *ctx, uint8_t protocol);
 void dplane_ctx_mac_set_vni(struct zebra_dplane_ctx *ctx, vni_t vni);
 void dplane_ctx_mac_set_nhg_id(struct zebra_dplane_ctx *ctx, uint32_t nhg_id);
 void dplane_ctx_mac_set_dst_present(struct zebra_dplane_ctx *ctx, uint32_t dst_present);
@@ -1168,6 +1174,16 @@ enum zebra_dplane_result
 dplane_local_mac_del(const struct interface *ifp,
 		     const struct interface *bridge_ifp, vlanid_t vid,
 		     const struct ethaddr *mac);
+
+enum zebra_dplane_result
+dplane_fdb_static_add(const struct interface *ifp,
+		      const struct interface *bridge_ifp, vlanid_t vid,
+		      const struct ethaddr *mac);
+
+enum zebra_dplane_result
+dplane_fdb_static_del(const struct interface *ifp,
+		      const struct interface *bridge_ifp, vlanid_t vid,
+		      const struct ethaddr *mac);
 
 enum zebra_dplane_result dplane_rem_mac_del(const struct interface *ifp,
 					    const struct interface *bridge_ifp, vlanid_t vid,

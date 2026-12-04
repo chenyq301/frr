@@ -61,13 +61,13 @@ struct lacpd_agg {
 	uint32_t rr;
 };
 
-static void lacpd_caps_raise(void)
+void lacpd_caps_raise(void)
 {
 	if (lacpd_privs.change)
 		(void)lacpd_privs.change(ZPRIVS_RAISE);
 }
 
-static void lacpd_caps_lower(void)
+void lacpd_caps_lower(void)
 {
 	if (lacpd_privs.change)
 		(void)lacpd_privs.change(ZPRIVS_LOWER);
@@ -310,7 +310,8 @@ struct lacpd_port *lacpd_port_get(const char *name)
 	port = XCALLOC(MTYPE_LACPD_PORT, sizeof(*port));
 	snprintf(port->name, sizeof(port->name), "%s", name);
 	port->active = true;
-	port->fast = true;
+	port->fast = false; /* Cisco default: normal (30s) */
+	port->mode = LACPD_LAG_ACTIVE;
 	port->port_priority = 32768;
 	port->fd = -1;
 	port->next = lacpd_ports;
@@ -328,8 +329,13 @@ void lacpd_port_delete(struct lacpd_port *port)
 		return;
 
 	lacpd_port_close_socket(port);
-	if (port->group)
+	if (port->group) {
+		if (port->group->static_mode)
+			(void)lacpd_bond_release(port->name);
 		lacp_member_del(port->group, port);
+		port->group->changed = true;
+		port->group = NULL;
+	}
 
 	prev = &lacpd_ports;
 	while (*prev) {
@@ -342,38 +348,102 @@ void lacpd_port_delete(struct lacpd_port *port)
 	}
 }
 
-void lacpd_port_set_aggregator(struct lacpd_port *port, const char *aggregator)
+static const char *lacpd_mode_name(enum lacpd_lag_mode mode)
 {
-	struct lacp_group *old;
-
-	if (!port)
-		return;
-
-	if (aggregator && aggregator[0])
-		snprintf(port->aggregator, sizeof(port->aggregator), "%s",
-			 aggregator);
-	else
-		port->aggregator[0] = '\0';
-
-	old = port->group;
-	if (old) {
-		lacp_member_del(old, port);
-		old->changed = true;
-		port->group = NULL;
+	switch (mode) {
+	case LACPD_LAG_STATIC:
+		return "on";
+	case LACPD_LAG_ACTIVE:
+		return "active";
+	case LACPD_LAG_PASSIVE:
+		return "passive";
 	}
-
-	lacpd_port_apply(port);
+	return "unknown";
 }
 
-void lacpd_port_set_mode(struct lacpd_port *port, bool active, bool fast)
+static void lacpd_port_remove_from_group(struct lacpd_port *port)
+{
+	if (!port || !port->group)
+		return;
+
+	lacp_member_del(port->group, port);
+	port->group->changed = true;
+	if (port->group->static_mode)
+		(void)lacpd_bond_release(port->name);
+	port->group = NULL;
+}
+
+bool lacpd_port_join(struct lacpd_port *port, uint16_t group_id,
+		     enum lacpd_lag_mode mode)
+{
+	struct lacp_group *group;
+	char name[IFNAMSIZ];
+	bool is_static = mode == LACPD_LAG_STATIC;
+
+	if (!port)
+		return false;
+
+	snprintf(name, sizeof(name), "Po%u", group_id);
+	group = lacpd_group_find(name);
+	if (group) {
+		if (group->static_mode != is_static) {
+			zlog_err("lacpd: %s: cannot mix static and LACP members in %s",
+				 port->name, name);
+			return false;
+		}
+		if (!is_static &&
+		    group->active != (mode == LACPD_LAG_ACTIVE)) {
+			zlog_err("lacpd: %s: LACP mode mismatch in %s",
+				 port->name, name);
+			return false;
+		}
+	}
+
+	/* Moving between groups: drop the old membership first. */
+	if (port->group && strcmp(port->group->name, name))
+		lacpd_port_remove_from_group(port);
+
+	snprintf(port->aggregator, sizeof(port->aggregator), "%s", name);
+	port->group_id = group_id;
+	port->mode = mode;
+	port->active = mode == LACPD_LAG_ACTIVE;
+	port->rejected = false;
+	port->reject_reason[0] = '\0';
+
+	lacpd_port_apply(port);
+	if (port->rejected) {
+		zlog_err("lacpd: %s rejected from %s: %s", port->name, name,
+			 port->reject_reason);
+		return false;
+	}
+
+	return true;
+}
+
+void lacpd_port_leave(struct lacpd_port *port)
 {
 	if (!port)
 		return;
 
-	port->active = active;
-	port->fast = fast;
-	if (port->group)
-		lacp_group_set_mode(port->group, active, fast);
+	lacpd_port_remove_from_group(port);
+	(void)lacpd_bond_member_up(port->name);
+	port->aggregator[0] = '\0';
+	port->group_id = 0;
+	port->rejected = false;
+	port->reject_reason[0] = '\0';
+}
+
+void lacpd_port_reject(struct lacpd_port *port, const char *reason)
+{
+	if (!port)
+		return;
+
+	port->rejected = true;
+	snprintf(port->reject_reason, sizeof(port->reject_reason), "%s",
+		 reason ? reason : "member profile mismatch");
+	lacpd_port_remove_from_group(port);
+	zlog_err("lacpd: member %s rejected: %s", port->name,
+		 port->reject_reason);
 }
 
 void lacpd_port_apply(struct lacpd_port *port)
@@ -381,31 +451,39 @@ void lacpd_port_apply(struct lacpd_port *port)
 	struct lacp_group *group;
 	struct lacp_member *member;
 	uint16_t port_id, key;
+	bool is_static;
 
 	if (!port)
 		return;
 
 	lacpd_port_refresh(port);
 
-	if (!port->aggregator[0]) {
-		if (port->group) {
-			lacp_member_del(port->group, port);
-			port->group->changed = true;
-			port->group = NULL;
-		}
+	if (!port->aggregator[0] || port->rejected) {
+		lacpd_port_remove_from_group(port);
 		return;
 	}
 
-	group = lacpd_group_get(port->aggregator);
+	group = lacpd_group_get(port->aggregator, port->mode);
 	if (!group)
 		return;
+
+	is_static = group->static_mode;
+	if (is_static != (port->mode == LACPD_LAG_STATIC)) {
+		zlog_err("lacpd: %s: aggregation group %s mode mismatch",
+			 port->name, group->name);
+		port->rejected = true;
+		snprintf(port->reject_reason, sizeof(port->reject_reason),
+			 "static/LACP mode mismatch");
+		return;
+	}
 
 	if (port->group && port->group != group) {
 		lacp_member_del(port->group, port);
 		port->group->changed = true;
 	}
 	port->group = group;
-	lacp_group_set_mode(group, port->active, port->fast);
+	if (!is_static)
+		lacp_group_set_mode(group, port->active, port->fast);
 
 	port_id = port->port_id;
 	if (!port_id)
@@ -421,8 +499,12 @@ void lacpd_port_apply(struct lacpd_port *port)
 	if (member)
 		member->group->changed = true;
 
-	if (port->ifindex && port->fd < 0)
+	if (is_static) {
+		if (port->carrier_up)
+			(void)lacpd_bond_enslave(group->name, port->name);
+	} else if (port->ifindex && port->fd < 0) {
 		lacpd_port_open_socket(port);
+	}
 }
 
 void lacpd_port_show_config(struct vty *vty, const struct lacpd_port *port)
@@ -431,16 +513,15 @@ void lacpd_port_show_config(struct vty *vty, const struct lacpd_port *port)
 		return;
 
 	vty_out(vty, " interface %s\n", port->name);
-	vty_out(vty, "  lacp aggregator %s\n", port->aggregator);
-	vty_out(vty, "  lacp mode %s\n", port->active ? "active" : "passive");
-	vty_out(vty, "  lacp timeout %s\n", port->fast ? "short" : "long");
+	if (port->protocol_lacp)
+		vty_out(vty, "  channel-protocol lacp\n");
+	if (port->fast)
+		vty_out(vty, "  lacp rate fast\n");
 	if (port->port_priority != 32768)
 		vty_out(vty, "  lacp port-priority %u\n",
 			port->port_priority);
-	if (port->key)
-		vty_out(vty, "  lacp key %u\n", port->key);
-	if (port->port_id)
-		vty_out(vty, "  lacp port-id %u\n", port->port_id);
+	vty_out(vty, "  channel-group %u mode %s\n", port->group_id,
+		lacpd_mode_name(port->mode));
 }
 
 /* -------------------------------------------------------------------------
@@ -717,11 +798,22 @@ static void lacpd_port_refresh(struct lacpd_port *port)
 	if (!carrier && ifp)
 		carrier = if_is_operative(ifp);
 	member = lacpd_port_member(port);
-	if (member && member->carrier_up != carrier)
+	if (member && member->carrier_up != carrier) {
 		lacp_member_carrier_changed(member, carrier);
+		/* Keep the kernel bond membership in sync for static
+		 * groups, but only on carrier transitions. */
+		if (port->mode == LACPD_LAG_STATIC && port->group) {
+			if (carrier)
+				(void)lacpd_bond_enslave(port->group->name,
+							 port->name);
+			else
+				(void)lacpd_bond_release(port->name);
+		}
+	}
 	port->carrier_up = carrier;
 
-	if (carrier)
+	if (carrier && port->aggregator[0] &&
+	    port->mode != LACPD_LAG_STATIC)
 		lacpd_port_open_socket(port);
 	else
 		lacpd_port_close_socket(port);
@@ -798,19 +890,21 @@ struct lacp_group *lacpd_group_find(const char *name)
 	return NULL;
 }
 
-struct lacp_group *lacpd_group_get(const char *name)
+struct lacp_group *lacpd_group_get(const char *name,
+				   enum lacpd_lag_mode mode)
 {
 	struct lacp_group *group;
 	uint8_t sys_id[6];
 	struct lacpd_port *port;
 	bool active = true, fast = true;
+	bool is_static = mode == LACPD_LAG_STATIC;
 	uint16_t priority = lacpd_global.system_priority;
 
 	group = lacpd_group_find(name);
 	if (group)
 		return group;
 
-	/* Use the first configured member's mode as the group mode. */
+	/* Use the first configured member's LACP mode as the group mode. */
 	for (port = lacpd_ports; port; port = port->next) {
 		if (strcmp(port->aggregator, name))
 			continue;
@@ -820,18 +914,25 @@ struct lacp_group *lacpd_group_get(const char *name)
 	}
 
 	lacpd_get_system_id(name, sys_id);
-	group = lacp_group_new(name, sys_id, priority, active, fast);
+	group = lacp_group_new(name, sys_id, priority, active, fast,
+			       is_static);
 	if (!group)
 		return NULL;
 
 	group->next = lacpd_groups;
 	lacpd_groups = group;
-	if (lacpd_tap_create(group) < 0)
+
+	if (is_static) {
+		if (lacpd_bond_create(name) < 0)
+			zlog_warn("lacpd: cannot create Linux bond %s", name);
+	} else if (lacpd_tap_create(group) < 0) {
 		zlog_warn("lacpd: aggregator %s has no userspace dataplane",
 			  name);
-	zlog_info("lacpd: created aggregator %s system-id %02x:%02x:%02x:%02x:%02x:%02x",
-		  name, sys_id[0], sys_id[1], sys_id[2], sys_id[3], sys_id[4],
-		  sys_id[5]);
+	}
+
+	zlog_info("lacpd: created %s aggregator %s system-id %02x:%02x:%02x:%02x:%02x:%02x",
+		  is_static ? "static" : "LACP", name, sys_id[0], sys_id[1],
+		  sys_id[2], sys_id[3], sys_id[4], sys_id[5]);
 	return group;
 }
 
@@ -846,7 +947,10 @@ void lacpd_group_put(struct lacp_group *group)
 	while (*prev) {
 		if (*prev == group) {
 			*prev = group->next;
-			lacpd_tap_destroy(group);
+			if (group->static_mode)
+				(void)lacpd_bond_destroy(group->name);
+			else
+				lacpd_tap_destroy(group);
 			lacp_group_free(group);
 			return;
 		}
@@ -890,23 +994,30 @@ static void lacpd_send_group_msg(struct lacp_group *group, uint8_t op)
 	stream_reset(s);
 	zclient_create_header(s, ZEBRA_LACP_UPDATE, VRF_DEFAULT);
 
-	stream_putc(s, 1); /* message version */
+	stream_putc(s, 2); /* message version: mode + selected */
 	stream_putc(s, op);
+	stream_putc(s, group->static_mode
+			       ? 0
+			       : (group->active ? 1 : 2));
 	name_len = strlen(group->name);
 	stream_putw(s, name_len);
 	stream_putw(s, count);
 	stream_put(s, group->name, name_len);
 
+	group->up = false;
 	for (member = group->members; member; member = member->next) {
 		struct lacpd_port *port = member->aux;
 		struct lacp_info actor;
 		uint16_t mlen = strlen(member->name);
+		bool selected = lacp_member_may_enable(member);
 
+		if (selected)
+			group->up = true;
 		lacp_member_get_actor_info(member, &actor);
 		stream_putw(s, mlen);
 		stream_put(s, member->name, mlen);
 		stream_putl(s, port ? port->ifindex : 0);
-		stream_putc(s, lacp_member_may_enable(member) ? 1 : 0);
+		stream_putc(s, selected ? 1 : 0);
 		stream_putc(s, member->status);
 		stream_putc(s, actor.state);
 		stream_putc(s, member->partner.state);
@@ -915,6 +1026,9 @@ static void lacpd_send_group_msg(struct lacp_group *group, uint8_t op)
 		stream_put(s, member->partner.sys_id, 6);
 		stream_putw(s, ntohs(member->partner.key));
 	}
+
+	if (group->static_mode)
+		(void)lacpd_bond_set_up(group->name, group->up);
 
 	stream_putw_at(s, 0, stream_get_endp(s));
 	(void)zclient_send_message(lacpd_zclient);
@@ -1076,9 +1190,58 @@ int main(int argc, char **argv)
 	return 0;
 }
 
+static int zread_lag_reject(ZAPI_CALLBACK_ARGS)
+{
+	struct stream *s = zclient->ibuf;
+	char group[IFNAMSIZ];
+	char member[IFNAMSIZ];
+	char reason[128];
+	uint16_t glen, mlen, rlen;
+	struct lacpd_port *port;
+
+	(void)cmd;
+	(void)length;
+	(void)vrf_id;
+
+	memset(group, 0, sizeof(group));
+	memset(member, 0, sizeof(member));
+	memset(reason, 0, sizeof(reason));
+
+	STREAM_GETW(s, glen);
+	if (!glen || glen >= sizeof(group))
+		goto stream_failure;
+	STREAM_GET(group, s, glen);
+	STREAM_GETW(s, mlen);
+	if (!mlen || mlen >= sizeof(member))
+		goto stream_failure;
+	STREAM_GET(member, s, mlen);
+	STREAM_GETW(s, rlen);
+	if (rlen >= sizeof(reason))
+		goto stream_failure;
+	if (rlen)
+		STREAM_GET(reason, s, rlen);
+
+	port = lacpd_port_find(member);
+	if (port && port->aggregator[0] &&
+	    !strcmp(port->aggregator, group))
+		lacpd_port_reject(port, reason[0] ? reason : "profile mismatch");
+
+	return 0;
+
+stream_failure:
+	zlog_warn("lacpd: malformed LAG reject message");
+	return -1;
+}
+
+static zclient_handler *const lacpd_handlers[] = {
+	[ZEBRA_LAG_REJECT] = zread_lag_reject,
+};
+
 void lacpd_zebra_init(void)
 {
-	lacpd_zclient = zclient_new(master, &zclient_options_default, NULL, 0);
+	lacpd_zclient = zclient_new(master, &zclient_options_default,
+				    lacpd_handlers,
+				    array_size(lacpd_handlers));
 	if (!lacpd_zclient) {
 		zlog_err("lacpd: failed to create zebra client");
 		return;
@@ -1113,35 +1276,25 @@ int lacpd_config_write(struct vty *vty)
 		lines++;
 	}
 
-	if (lacpd_global.system_id_set) {
-		vty_out(vty,
-			"lacp system-id %02x:%02x:%02x:%02x:%02x:%02x\n",
-			lacpd_global.system_id[0], lacpd_global.system_id[1],
-			lacpd_global.system_id[2], lacpd_global.system_id[3],
-			lacpd_global.system_id[4], lacpd_global.system_id[5]);
-		lines++;
-	}
-
 	for (port = lacpd_ports; port; port = port->next) {
 		if (!port->aggregator[0])
 			continue;
 
 		vty_frame(vty, "!\n");
 		vty_frame(vty, "interface %s\n", port->name);
-		vty_out(vty, " lacp aggregator %s\n", port->aggregator);
-		vty_out(vty, " lacp mode %s\n",
-			port->active ? "active" : "passive");
-		vty_out(vty, " lacp timeout %s\n",
-			port->fast ? "short" : "long");
+		if (port->protocol_lacp)
+			vty_out(vty, " channel-protocol lacp\n");
+		if (port->fast)
+			vty_out(vty, " lacp rate fast\n");
 		if (port->port_priority != 32768)
 			vty_out(vty, " lacp port-priority %u\n",
 				port->port_priority);
-		if (port->key)
-			vty_out(vty, " lacp key %u\n", port->key);
-		if (port->port_id)
-			vty_out(vty, " lacp port-id %u\n", port->port_id);
+		/* channel-group must be last so the config replay applies the
+		 * member's L2/L3 configuration before locking the port. */
+		vty_out(vty, " channel-group %u mode %s\n",
+			port->group_id, lacpd_mode_name(port->mode));
 		vty_endframe(vty, "exit\n!\n");
-		lines += 7;
+		lines += 4;
 	}
 
 	return lines;

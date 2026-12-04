@@ -23,6 +23,9 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LACP_MEMBER, "zebra LACP member");
 
 static struct zebra_lacp_group *zebra_lacp_groups;
 
+static void zebra_lag_member_flag(struct interface *ifp, bool member,
+				  const char *group);
+
 static const char *zebra_lacp_op_str(uint8_t op)
 {
 	return op ? "DELETE" : "UPDATE";
@@ -98,6 +101,9 @@ static void zebra_lacp_member_remove(struct zebra_lacp_group *group,
 				member->name, member->ifindex, false,
 				member->actor_state, member->partner_state,
 				member->local_sysid, member->remote_sysid);
+		zebra_lag_member_flag(
+			if_lookup_by_name(member->name, VRF_DEFAULT), false,
+			NULL);
 		XFREE(MTYPE_ZEBRA_LACP_MEMBER, member);
 		return;
 	}
@@ -136,6 +142,199 @@ static void zebra_lacp_group_delete(struct zebra_lacp_group *group)
 	}
 }
 
+static bool lag_if_has_global_addr(const struct interface *ifp)
+{
+	struct connected *ifc;
+
+	if (!ifp)
+		return false;
+
+	frr_each (if_connected, ifp->connected, ifc) {
+		if (!ifc->address)
+			continue;
+		if (ifc->address->family == AF_INET)
+			return true;
+		if (ifc->address->family == AF_INET6 &&
+		    !IN6_IS_ADDR_LINKLOCAL(&ifc->address->u.prefix6))
+			return true;
+	}
+
+	return false;
+}
+
+static bool lag_group_profile_empty(struct interface *group)
+{
+	struct zebra_if *gzif;
+	struct zebra_switchport *gsw;
+
+	if (!group || !group->info)
+		return false;
+
+	gzif = group->info;
+	gsw = &gzif->switchport;
+
+	/* A freshly created Port-channel has no switchport and no L3
+	 * address.  Its first member defines the profile. */
+	return !gsw->enabled && !lag_if_has_global_addr(group);
+}
+
+static void lag_group_adopt_profile(struct interface *group,
+				    struct interface *member)
+{
+	struct zebra_if *mzif;
+	struct zebra_switchport *msw;
+
+	if (!group || !member || !member->info)
+		return;
+
+	mzif = member->info;
+	msw = &mzif->switchport;
+	if (!msw->enabled)
+		return;
+
+	(void)zebra_switchport_enable(group, true);
+	(void)zebra_switchport_set_mode(group, msw->mode);
+	if (msw->mode == ZEBRA_SWITCHPORT_MODE_ACCESS) {
+		(void)zebra_switchport_set_access_vlan(group,
+						      msw->access_vlan);
+		return;
+	}
+
+	(void)zebra_switchport_clear_trunk(group);
+	(void)zebra_switchport_set_trunk_native_vlan(group,
+						     msw->native_vlan, true);
+	if (bf_is_inited(msw->trunk_allow)) {
+		for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
+		     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++)
+			if (bf_test_index(msw->trunk_allow, vid))
+				(void)zebra_switchport_set_trunk_allow(group,
+								      vid,
+								      true);
+	}
+}
+
+/*
+ * Compare the member's L2/L3 configuration with the Port-channel.
+ * Returns true when compatible; on mismatch fills reason.
+ */
+static bool lag_profile_match(struct interface *group,
+			      struct interface *member, char *reason,
+			      size_t reason_len)
+{
+	struct zebra_if *gzif, *mzif;
+	struct zebra_switchport *gsw, *msw;
+
+	if (!group || !member || !group->info || !member->info)
+		return true;
+
+	gzif = group->info;
+	mzif = member->info;
+	gsw = &gzif->switchport;
+	msw = &mzif->switchport;
+
+	if (gsw->enabled != msw->enabled) {
+		snprintf(reason, reason_len, "switchport mode mismatch");
+		return false;
+	}
+
+	if (gsw->enabled) {
+		if (gsw->mode != msw->mode) {
+			snprintf(reason, reason_len,
+				 "switchport mode mismatch (%s vs %s)",
+				 zebra_switchport_mode_str(gsw->mode),
+				 zebra_switchport_mode_str(msw->mode));
+			return false;
+		}
+		if (gsw->mode == ZEBRA_SWITCHPORT_MODE_ACCESS &&
+		    gsw->access_vlan != msw->access_vlan) {
+			snprintf(reason, reason_len,
+				 "access VLAN mismatch (%u vs %u)",
+				 gsw->access_vlan, msw->access_vlan);
+			return false;
+		}
+		if (gsw->mode == ZEBRA_SWITCHPORT_MODE_TRUNK) {
+			if (gsw->native_vlan != msw->native_vlan) {
+				snprintf(reason, reason_len,
+					 "native VLAN mismatch (%u vs %u)",
+					 gsw->native_vlan, msw->native_vlan);
+				return false;
+			}
+			if (bf_cmp(gsw->trunk_allow, msw->trunk_allow)) {
+				snprintf(reason, reason_len,
+					 "trunk allowed VLAN mismatch");
+				return false;
+			}
+		}
+	}
+
+	/* TAP-backed LACP groups may not have an MTU populated yet; zero
+	 * means unknown, not a mismatch. */
+	if (group->mtu && member->mtu && group->mtu != member->mtu) {
+		snprintf(reason, reason_len, "MTU mismatch (%u vs %u)",
+			 group->mtu, member->mtu);
+		return false;
+	}
+
+	if (group->vrf && member->vrf &&
+	    group->vrf->vrf_id != member->vrf->vrf_id) {
+		snprintf(reason, reason_len, "VRF mismatch");
+		return false;
+	}
+
+	if (lag_if_has_global_addr(member)) {
+		snprintf(reason, reason_len,
+			 "member has IP address; configure it on %s",
+			 group->name);
+		return false;
+	}
+
+	return true;
+}
+
+static void zebra_lag_member_flag(struct interface *ifp, bool member,
+				  const char *group)
+{
+	struct zebra_if *zif;
+
+	if (!ifp || !ifp->info)
+		return;
+
+	zif = ifp->info;
+	zif->lag_member = member;
+	if (member && group) {
+		strlcpy(zif->lag_group, group, sizeof(zif->lag_group));
+		SET_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER);
+	} else {
+		zif->lag_group[0] = '\0';
+		UNSET_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER);
+	}
+}
+
+static void zebra_lag_reject(const char *group, const char *member,
+			     const char *reason)
+{
+	struct zserv *client = zserv_find_client(ZEBRA_ROUTE_SYSTEM, 0);
+	struct stream *s;
+	uint16_t glen, mlen, rlen;
+
+	if (!client)
+		return;
+
+	s = stream_new(256);
+	zclient_create_header(s, ZEBRA_LAG_REJECT, VRF_DEFAULT);
+	glen = strlen(group);
+	mlen = strlen(member);
+	rlen = strlen(reason);
+	stream_putw(s, glen);
+	stream_put(s, group, glen);
+	stream_putw(s, mlen);
+	stream_put(s, member, mlen);
+	stream_putw(s, rlen);
+	stream_put(s, reason, rlen);
+	stream_putw_at(s, 0, stream_get_endp(s));
+	(void)zserv_send_message(client, s);
+}
+
 void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 {
 	struct zebra_lacp_group *group;
@@ -157,6 +356,7 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	}
 
 	group = zebra_lacp_group_get(msg->group);
+	group->mode = msg->mode;
 
 	if (msg->member_count && !group->created) {
 		if (zebra_switch_hal_lacp_apply(
@@ -173,8 +373,30 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 
 	for (i = 0; i < msg->member_count; i++) {
 		const struct zebra_lacp_member_msg *m = &msg->members[i];
+		struct interface *gifp, *mifp;
+		char reason[128] = "";
 
 		member = zebra_lacp_member_get(group, m->name);
+		gifp = if_lookup_by_name(group->name, VRF_DEFAULT);
+		mifp = if_lookup_by_name(m->name, VRF_DEFAULT);
+
+		if (gifp && mifp && lag_group_profile_empty(gifp))
+			lag_group_adopt_profile(gifp, mifp);
+
+		if (gifp && mifp &&
+		    !lag_profile_match(gifp, mifp, reason, sizeof(reason))) {
+			zlog_err("zebra: LAG %s member %s rejected: %s",
+				 group->name, m->name, reason);
+			zebra_lag_member_flag(mifp, false, NULL);
+			zebra_lag_reject(group->name, m->name, reason);
+			member->seen = true;
+			member->enabled = false;
+			continue;
+		}
+
+		if (mifp)
+			zebra_lag_member_flag(mifp, true, group->name);
+
 		bool state_changed =
 			member->enabled != m->enabled ||
 			member->actor_state != m->actor_state ||
@@ -258,11 +480,15 @@ int zebra_lacp_decode(struct stream *s, struct zebra_lacp_msg *msg)
 
 	STREAM_GETC(s, version);
 	STREAM_GETC(s, msg->op);
+	if (version >= 2)
+		STREAM_GETC(s, msg->mode);
+	else
+		msg->mode = 1;
 	STREAM_GETW(s, group_len);
 	STREAM_GETW(s, count);
 
-	if (version != 1 || group_len == 0 || group_len >= IFNAMSIZ ||
-	    count > ZEBRA_LACP_MAX_MEMBERS)
+	if ((version != 1 && version != 2) || group_len == 0 ||
+	    group_len >= IFNAMSIZ || count > ZEBRA_LACP_MAX_MEMBERS)
 		goto stream_failure;
 
 	STREAM_GET(msg->group, s, group_len);

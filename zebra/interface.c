@@ -24,7 +24,10 @@
 #include "zebra_vrf.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_lacp.h"
+#include "zebra/zebra_mirror.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zebra_stp.h"
+#include "zebra/zebra_lldp.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/zebra_router.h"
@@ -214,6 +217,8 @@ static void if_nhg_dependents_release(const struct interface *ifp)
 static int if_zebra_delete_hook(struct interface *ifp)
 {
 	struct zebra_if *zebra_if;
+
+	zebra_lldp_port_delete(ifp);
 	struct zebra_l2info_bond *bond;
 	struct vrf *vrf;
 	struct interface *p_ifp;
@@ -4216,6 +4221,27 @@ void if_ipv6_address_uninstall(struct interface *ifp, struct prefix *prefix)
 	UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
 }
 
+bool zebra_if_is_lag_member(const struct interface *ifp)
+{
+	const struct zebra_if *zif;
+
+	if (!ifp || !ifp->info)
+		return false;
+
+	zif = ifp->info;
+	return zif->lag_member;
+}
+
+const char *zebra_if_lag_group(const struct interface *ifp)
+{
+	const struct zebra_if *zif;
+
+	if (!ifp || !ifp->info)
+		return "";
+	zif = ifp->info;
+	return zif->lag_group;
+}
+
 /* Allocate and initialize interface vector. */
 void zebra_if_init(void)
 {
@@ -4233,6 +4259,10 @@ void zebra_if_init(void)
 
 	zebra_switch_vlan_init();
 	zebra_switch_show_init();
+	zebra_mirror_init();
+	zebra_mirror_show_init();
 	zebra_lacp_init();
 	zebra_stp_init();
+	zebra_fdb_init();
+	zebra_lldp_init();
 }

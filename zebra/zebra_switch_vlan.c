@@ -12,6 +12,7 @@
 #include "yang.h"
 
 #include "zebra/interface.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zebra_switch.h"
 
 static bitfield_t zebra_switch_vlans;
@@ -80,6 +81,11 @@ int zebra_switch_vlan_del(uint16_t vlan_id)
 
 	if (!zebra_switch_vlan_exists(vlan_id))
 		return 0;
+
+	if (zebra_fdb_vlan_in_use(vlan_id))
+		return -EBUSY;
+
+	zebra_fdb_flush_vlan(vlan_id);
 
 	bf_release_index(zebra_switch_vlans, vlan_id);
 	zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_DELETE, vlan_id);
@@ -252,10 +258,25 @@ int zebra_switch_vlan_destroy(struct nb_cb_destroy_args *args)
 				 vlan_id, ifname, vlan_id);
 			return NB_ERR_VALIDATION;
 		}
+
+		if (zebra_fdb_vlan_in_use(vlan_id)) {
+			snprintf(args->errmsg, args->errmsg_len,
+				 "VLAN %u has static MAC address-table entries; delete them first",
+				 vlan_id);
+			return NB_ERR_VALIDATION;
+		}
 	}
 
-	if (args->event == NB_EV_APPLY)
-		(void)zebra_switch_vlan_del(vlan_id);
+	if (args->event == NB_EV_APPLY) {
+		int ret = zebra_switch_vlan_del(vlan_id);
+
+		if (ret) {
+			snprintf(args->errmsg, args->errmsg_len,
+				 "Failed to delete VLAN %u: %s", vlan_id,
+				 strerror(-ret));
+			return NB_ERR_RESOURCE;
+		}
+	}
 
 	return NB_OK;
 }

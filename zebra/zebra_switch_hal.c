@@ -11,6 +11,7 @@
 
 #include <linux/if_bridge.h>
 #include <linux/if_link.h>
+#include <linux/neighbour.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -25,7 +26,7 @@
 #include "zebra/interface.h"
 #include "zebra/debug.h"
 #include "zebra/kernel_netlink.h"
-#include "zebra/zebra_ns.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zebra_ns.h"
 #include "zebra/zebra_switch.h"
 
@@ -44,6 +45,15 @@
 #endif
 #ifndef IFLA_BR_FDB_FLUSH
 #define IFLA_BR_FDB_FLUSH 21
+#endif
+#ifndef NLM_F_BULK
+#define NLM_F_BULK 0x200
+#endif
+#ifndef NDA_NDM_STATE_MASK
+#define NDA_NDM_STATE_MASK 16
+#endif
+#ifndef NDA_NDM_FLAGS_MASK
+#define NDA_NDM_FLAGS_MASK 17
 #endif
 #define SWITCH_HAL_VLANDB_ENTRY 1
 #define SWITCH_HAL_VLANDB_ENTRY_INFO 1
@@ -162,6 +172,17 @@ static int switch_hal_nl_talk(struct nlmsghdr *n)
 	return ret;
 }
 
+static struct rtattr *switch_hal_nest_plain(struct nlmsghdr *n,
+					   unsigned int maxlen, int type)
+{
+	struct rtattr *nest = NLMSG_TAIL(n);
+
+	if (!nl_attr_put(n, maxlen, type, NULL, 0))
+		return NULL;
+
+	return nest;
+}
+
 static int switch_hal_link_set_state(uint32_t ifindex, bool up)
 {
 	struct {
@@ -192,8 +213,9 @@ static int switch_hal_run(const char *fmt, ...)
 	va_end(ap);
 	if (IS_ZEBRA_DEBUG_SWITCHPORT)
 		zlog_debug("SWITCH-HAL: fallback '%s'", cmd);
-	(void)zserv_privs;
-	ret = system(cmd);
+	frr_with_privs(&zserv_privs) {
+		ret = system(cmd);
+	}
 	return ret;
 }
 
@@ -210,6 +232,7 @@ static bool switch_hal_bridge_ready(void)
 
 	if (ifindex) {
 		(void)switch_hal_link_set_state(ifindex, true);
+		zebra_fdb_bridge_ready();
 		return true;
 	}
 
@@ -219,7 +242,7 @@ static bool switch_hal_bridge_ready(void)
 			    NLM_F_EXCL;
 	req.n.nlmsg_type = RTM_NEWLINK;
 	req.ifm.ifi_family = AF_UNSPEC;
-	req.ifm.ifi_change = 0xFFFFFFFF;
+	req.ifm.ifi_change = 0;
 	if (!nl_attr_put(&req.n, sizeof(req), IFLA_IFNAME, SWITCH_HAL_BRIDGE,
 			 strlen(SWITCH_HAL_BRIDGE) + 1))
 		return false;
@@ -231,7 +254,7 @@ static bool switch_hal_bridge_ready(void)
 	infodata = nl_attr_nest(&req.n, sizeof(req), IFLA_INFO_DATA);
 	if (!infodata)
 		return false;
-	(void)nl_attr_put8(&req.n, sizeof(req), IFLA_BR_STP_STATE, zero);
+	(void)nl_attr_put32(&req.n, sizeof(req), IFLA_BR_STP_STATE, zero);
 	(void)nl_attr_put8(&req.n, sizeof(req), IFLA_BR_VLAN_FILTERING, one);
 	nl_attr_nest_end(&req.n, infodata);
 	nl_attr_nest_end(&req.n, linkinfo);
@@ -251,6 +274,8 @@ static bool switch_hal_bridge_ready(void)
 		(void)switch_hal_link_set_state(ifindex, true);
 	zlog_info("SWITCH-HAL: bridge %s ifindex=%u", SWITCH_HAL_BRIDGE,
 		  ifindex);
+	if (ifindex)
+		zebra_fdb_bridge_ready();
 	return ifindex != 0;
 }
 
@@ -317,13 +342,6 @@ static int switch_hal_vlan(uint32_t ifindex, uint16_t vid, bool add,
 		return -1;
 	nl_attr_nest_end(&req.n, entry);
 	int ret = switch_hal_nl_talk(&req.n);
-	if (ret >= 0 && add && pvid) {
-		char name[IFNAMSIZ] = {0};
-		if_indextoname(ifindex, name);
-		(void)switch_hal_run(
-			"bridge vlan add vid %u dev %s pvid untagged", vid,
-			name);
-	}
 	if (ret < 0) {
 		char name[IFNAMSIZ] = {0};
 		if_indextoname(ifindex, name);
@@ -367,9 +385,194 @@ static int switch_hal_fdb_flush(void)
 	nl_attr_nest_end(&req.n, infodata);
 	int ret = switch_hal_nl_talk(&req.n);
 	(void)switch_hal_run(
-		"for m in $(bridge fdb show br %s | grep -v permanent | awk '{print $1}'); do bridge fdb del $m dev %s; done",
+		"for m in $(bridge fdb show br %s | grep -Ev 'permanent|static' | awk '{print $1}'); do bridge fdb del $m dev %s; done",
 		SWITCH_HAL_BRIDGE, SWITCH_HAL_BRIDGE);
 	return ret;
+}
+
+uint32_t zebra_switch_hal_bridge_ifindex(void)
+{
+	return if_nametoindex(SWITCH_HAL_BRIDGE);
+}
+
+int zebra_switch_hal_fdb_ageing_time(uint32_t seconds)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ifinfomsg ifm;
+		char buf[NL_PKT_BUF_SIZE];
+	} req;
+	struct rtattr *linkinfo, *infodata;
+	uint32_t ifindex = zebra_switch_hal_bridge_ifindex();
+	uint32_t centiseconds = seconds * 100;
+	int ret;
+
+	if (!ifindex)
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.n.nlmsg_type = RTM_NEWLINK;
+	req.ifm.ifi_family = AF_UNSPEC;
+	req.ifm.ifi_index = ifindex;
+	req.ifm.ifi_change = 0;
+
+	linkinfo = switch_hal_nest_plain(&req.n, sizeof(req), IFLA_LINKINFO);
+	if (!linkinfo)
+		return -1;
+	if (!nl_attr_put(&req.n, sizeof(req), IFLA_INFO_KIND, "bridge", 7))
+		return -1;
+	infodata = switch_hal_nest_plain(&req.n, sizeof(req), IFLA_INFO_DATA);
+	if (!infodata)
+		return -1;
+	if (!nl_attr_put32(&req.n, sizeof(req), IFLA_BR_AGEING_TIME,
+			   centiseconds))
+		return -1;
+	nl_attr_nest_end(&req.n, infodata);
+	nl_attr_nest_end(&req.n, linkinfo);
+
+	zlog_debug("SWITCH-HAL: FDB ageing-time %u seconds (%u cs)",
+		   seconds, centiseconds);
+	ret = switch_hal_nl_talk(&req.n);
+	if (ret < 0)
+		ret = switch_hal_run(
+			"ip link set dev %s type bridge ageing_time %u",
+			SWITCH_HAL_BRIDGE, centiseconds);
+	return ret;
+}
+
+static int switch_hal_fdb_flush_netlink(uint32_t ifindex, uint16_t vlan,
+					bool dynamic_only)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ndmsg ndm;
+		char buf[NL_PKT_BUF_SIZE];
+	} req;
+	uint32_t br_ifindex = zebra_switch_hal_bridge_ifindex();
+	uint16_t state_mask = NUD_NOARP | NUD_PERMANENT;
+	uint8_t flags_mask = NTF_STICKY;
+
+	if (!br_ifindex)
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_BULK;
+	req.n.nlmsg_type = RTM_DELNEIGH;
+	req.ndm.ndm_family = AF_BRIDGE;
+	req.ndm.ndm_ifindex = ifindex ? ifindex : br_ifindex;
+	req.ndm.ndm_flags = NTF_MASTER;
+
+	if (!nl_attr_put32(&req.n, sizeof(req), NDA_MASTER, br_ifindex))
+		return -1;
+	if (vlan && !nl_attr_put16(&req.n, sizeof(req), NDA_VLAN, vlan))
+		return -1;
+
+	if (dynamic_only) {
+		req.ndm.ndm_state = 0;
+		if (!nl_attr_put16(&req.n, sizeof(req), NDA_NDM_STATE_MASK,
+				   state_mask))
+			return -1;
+		if (!nl_attr_put8(&req.n, sizeof(req), NDA_NDM_FLAGS_MASK,
+				  flags_mask))
+			return -1;
+	}
+
+	return switch_hal_nl_talk(&req.n);
+}
+
+int zebra_switch_hal_fdb_flush(uint32_t ifindex, uint16_t vlan,
+			       bool dynamic_only)
+{
+	struct switch_hal_port_vlan *p;
+	char portname[IFNAMSIZ] = {0};
+	int ret;
+
+	zlog_debug("SWITCH-HAL: FDB flush ifindex=%u vlan=%u dynamic=%s",
+		   ifindex, vlan, dynamic_only ? "yes" : "no");
+
+	ret = switch_hal_fdb_flush_netlink(ifindex, vlan, dynamic_only);
+	if (ret >= 0)
+		return ret;
+
+	/* Fall back to iproute2 for kernels without bulk delete support. */
+	if (ifindex) {
+		if (!if_indextoname(ifindex, portname))
+			return -1;
+		if (vlan)
+			return switch_hal_run(
+				"bridge fdb flush dev %s vlan %u%s",
+				portname, vlan,
+				dynamic_only ? " dynamic" : "");
+		return switch_hal_run("bridge fdb flush dev %s%s", portname,
+				      dynamic_only ? " dynamic" : "");
+	}
+
+	if (!vlan && dynamic_only)
+		return switch_hal_fdb_flush();
+
+	for (p = switch_hal_ports; p; p = p->next) {
+		if (vlan && !switch_hal_map_test(p->map, vlan))
+			continue;
+		if (vlan)
+			(void)switch_hal_run(
+				"bridge fdb flush dev %s vlan %u%s", p->name,
+				vlan, dynamic_only ? " dynamic" : "");
+		else
+			(void)switch_hal_run("bridge fdb flush dev %s%s",
+					     p->name,
+					     dynamic_only ? " dynamic" : "");
+	}
+
+	return 0;
+}
+
+int zebra_switch_hal_fdb_delete(uint32_t ifindex, uint16_t vlan,
+				const struct ethaddr *mac)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ndmsg ndm;
+		char buf[NL_PKT_BUF_SIZE];
+	} req;
+	uint32_t br_ifindex = zebra_switch_hal_bridge_ifindex();
+	char portname[IFNAMSIZ] = {0};
+	char macbuf[ZEBRA_FDB_MAC_STRLEN];
+	int ret;
+
+	if (!br_ifindex || !mac)
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.n.nlmsg_type = RTM_DELNEIGH;
+	req.ndm.ndm_family = AF_BRIDGE;
+	req.ndm.ndm_ifindex = ifindex;
+	req.ndm.ndm_flags = NTF_MASTER;
+
+	if (!nl_attr_put32(&req.n, sizeof(req), NDA_MASTER, br_ifindex))
+		return -1;
+	if (vlan && !nl_attr_put16(&req.n, sizeof(req), NDA_VLAN, vlan))
+		return -1;
+	if (!nl_attr_put(&req.n, sizeof(req), NDA_LLADDR, mac, ETH_ALEN))
+		return -1;
+
+	ret = switch_hal_nl_talk(&req.n);
+	if (ret >= 0)
+		return ret;
+
+	if (!ifindex || !if_indextoname(ifindex, portname))
+		return -1;
+
+	zebra_fdb_mac_cisco(mac, macbuf, sizeof(macbuf));
+	if (vlan)
+		return switch_hal_run("bridge fdb del %s dev %s vlan %u master",
+				      macbuf, portname, vlan);
+	return switch_hal_run("bridge fdb del %s dev %s master", macbuf,
+			      portname);
 }
 
 static void switch_hal_port_desired_vlans(const struct zebra_switchport *cfg,
@@ -643,7 +846,8 @@ int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
 					      true, st->state);
 		}
 	} else if (op == ZEBRA_SWITCH_HAL_STP_FDB_FLUSH) {
-		(void)switch_hal_fdb_flush();
+		/* The FDB mirror and selective flush are handled by
+		 * zebra_fdb_flush_*() before this HAL call. */
 	}
 
 	return 0;

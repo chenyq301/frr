@@ -8,10 +8,14 @@
 #include "command.h"
 #include "if.h"
 #include "json.h"
+#include "memory.h"
+#include "prefix.h"
 #include "vrf.h"
 #include "vty.h"
 
 #include "zebra/interface.h"
+#include "zebra/zebra_fdb.h"
+#include "zebra/zebra_ns.h"
 #include "zebra/zebra_switch.h"
 #include "zebra/zebra_switch_show_clippy.c"
 
@@ -420,9 +424,372 @@ DEFPY(show_switch_vlan, show_switch_vlan_cmd,
 	return CMD_SUCCESS;
 }
 
+struct fdb_show_entry_ctx {
+	struct zebra_fdb_entry **entries;
+	size_t count;
+	size_t size;
+	const struct ethaddr *mac;
+	ifindex_t ifindex;
+	uint16_t vlan;
+	enum zebra_fdb_type type;
+	bool filter_type;
+	bool show_system;
+};
+
+static int fdb_show_collect_cb(struct zebra_fdb_entry *entry, void *arg)
+{
+	struct fdb_show_entry_ctx *ctx = arg;
+
+	if (!ctx->show_system && entry->type == ZEBRA_FDB_SYSTEM)
+		return 0;
+	if (ctx->filter_type && entry->type != ctx->type)
+		return 0;
+	if (ctx->mac && memcmp(&entry->key.mac, ctx->mac,
+			       sizeof(*ctx->mac)) != 0)
+		return 0;
+	if (ctx->ifindex && entry->ifindex != ctx->ifindex)
+		return 0;
+	if (ctx->vlan && entry->key.vid != ctx->vlan)
+		return 0;
+
+	if (ctx->count == ctx->size) {
+		ctx->size = ctx->size ? ctx->size * 2 : 64;
+		ctx->entries = XREALLOC(MTYPE_TMP, ctx->entries,
+					ctx->size * sizeof(*ctx->entries));
+	}
+	ctx->entries[ctx->count++] = entry;
+	return 0;
+}
+
+static int fdb_show_cmp(const void *a, const void *b)
+{
+	const struct zebra_fdb_entry *ea = *(const struct zebra_fdb_entry **)a;
+	const struct zebra_fdb_entry *eb = *(const struct zebra_fdb_entry **)b;
+
+	if (ea->key.vid != eb->key.vid)
+		return ea->key.vid < eb->key.vid ? -1 : 1;
+
+	return memcmp(&ea->key.mac, &eb->key.mac, sizeof(ea->key.mac));
+}
+
+static const char *fdb_show_port(const struct zebra_fdb_entry *entry, char *buf,
+				 size_t len)
+{
+	struct interface *ifp;
+
+	if (entry->type == ZEBRA_FDB_SYSTEM) {
+		snprintf(buf, len, "CPU");
+		return buf;
+	}
+
+	if (entry->ifname[0]) {
+		snprintf(buf, len, "%s", entry->ifname);
+		return buf;
+	}
+
+	if (entry->ifindex) {
+		ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(entry->nsid),
+						entry->ifindex);
+		if (ifp) {
+			snprintf(buf, len, "%s", ifp->name);
+			return buf;
+		}
+	}
+
+	snprintf(buf, len, "-");
+	return buf;
+}
+
+static void fdb_show_json_entry(json_object *array,
+				const struct zebra_fdb_entry *entry)
+{
+	json_object *obj = json_object_new_object();
+	char macbuf[ETHER_ADDR_STRLEN];
+	char portbuf[IFNAMSIZ];
+
+	prefix_mac2str(&entry->key.mac, macbuf, sizeof(macbuf));
+	fdb_show_port(entry, portbuf, sizeof(portbuf));
+
+	json_object_int_add(obj, "vlan", entry->key.vid);
+	json_object_string_add(obj, "mac", macbuf);
+	json_object_string_add(obj, "type",
+			       zebra_fdb_type_str(entry->type));
+	json_object_string_add(obj, "port", portbuf);
+	json_object_int_add(obj, "ifindex", entry->ifindex);
+	json_object_boolean_add(obj, "configured", entry->configured);
+	json_object_boolean_add(obj, "installed", entry->installed);
+	json_object_int_add(obj, "moveCount", entry->move_count);
+	json_object_array_add(array, obj);
+}
+
+static int fdb_show_filter_type(const char *type, bool *show_system,
+				bool *filter, enum zebra_fdb_type *out)
+{
+	*show_system = false;
+	*filter = false;
+
+	if (!type || !strcmp(type, "all"))
+		return 0;
+
+	if (!strcmp(type, "system")) {
+		*show_system = true;
+		*filter = true;
+		*out = ZEBRA_FDB_SYSTEM;
+		return 0;
+	}
+
+	*filter = true;
+	if (!strcmp(type, "dynamic"))
+		*out = ZEBRA_FDB_DYNAMIC;
+	else if (!strcmp(type, "static"))
+		*out = ZEBRA_FDB_STATIC;
+	else if (!strcmp(type, "sticky"))
+		*out = ZEBRA_FDB_STICKY;
+	else if (!strcmp(type, "secure"))
+		return 1; /* no secure entries in this release */
+	else
+		return -1;
+
+	return 0;
+}
+
+DEFPY(show_mac_address_table, show_mac_address_table_cmd,
+      "show mac address-table [address WORD$mac] [interface IFNAME$ifname] [vlan (1-4094)$vlan] [<dynamic|static|system|sticky|secure|all>$type] [json$json]",
+      SHOW_STR
+      "MAC address table\n"
+      "MAC address table\n"
+      "MAC address\n"
+      "MAC address (xxxx.xxxx.xxxx or xx:xx:xx:xx:xx:xx)\n"
+      "Interface\n"
+      "Interface name\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      "Dynamic entries\n"
+      "Static entries\n"
+      "System entries (CPU)\n"
+      "Sticky entries\n"
+      "Secure entries\n"
+      "All entries\n"
+      JSON_STR)
+{
+	struct fdb_show_entry_ctx ctx = {
+		.vlan = (uint16_t)vlan,
+	};
+	struct interface *ifp = NULL;
+	struct ethaddr addr;
+	json_object *json_root = NULL;
+	json_object *entries = NULL;
+	size_t i;
+	int filter_ret;
+
+	if (mac && zebra_fdb_mac_parse(mac, &addr) < 0) {
+		vty_out(vty, "%% Invalid MAC address: %s\n", mac);
+		return CMD_WARNING;
+	}
+	if (mac)
+		ctx.mac = &addr;
+
+	if (ifname) {
+		ifp = zebra_switch_interface_lookup(ifname);
+		if (!ifp) {
+			vty_out(vty, "%% Interface %s not found\n", ifname);
+			return CMD_WARNING;
+		}
+		ctx.ifindex = ifp->ifindex;
+	}
+
+	filter_ret = fdb_show_filter_type(type, &ctx.show_system,
+					  &ctx.filter_type, &ctx.type);
+	if (filter_ret < 0) {
+		vty_out(vty, "%% Unknown MAC address table type: %s\n",
+			type);
+		return CMD_WARNING;
+	}
+	if (filter_ret > 0) {
+		/* secure: no entries in this release */
+		ctx.count = 0;
+	} else {
+		zebra_fdb_walk(fdb_show_collect_cb, &ctx);
+	}
+
+	if (ctx.count > 1)
+		qsort(ctx.entries, ctx.count, sizeof(*ctx.entries),
+		      fdb_show_cmp);
+
+	if (json) {
+		json_root = json_object_new_object();
+		json_object_int_add(json_root, "agingTime",
+				    zebra_fdb_get_aging_time());
+		json_object_int_add(json_root, "total", ctx.count);
+		entries = json_object_new_array();
+		json_object_object_add(json_root, "entries", entries);
+		for (i = 0; i < ctx.count; i++)
+			fdb_show_json_entry(entries, ctx.entries[i]);
+		vty_json(vty, json_root);
+	} else {
+		vty_out(vty, "%-6s%-18s%-12s%s\n", "Vlan", "Mac Address",
+			"Type", "Ports");
+		vty_out(vty, "%-6s%-18s%-12s%s\n", "----", "-----------",
+			"--------", "-----");
+		for (i = 0; i < ctx.count; i++) {
+			const struct zebra_fdb_entry *entry = ctx.entries[i];
+			char macbuf[ZEBRA_FDB_MAC_STRLEN];
+			char portbuf[IFNAMSIZ];
+
+			zebra_fdb_mac_cisco(&entry->key.mac, macbuf,
+					    sizeof(macbuf));
+			fdb_show_port(entry, portbuf, sizeof(portbuf));
+			vty_out(vty, "%-6u%-18s%-12s%s\n",
+				entry->key.vid, macbuf,
+				zebra_fdb_type_str(entry->type), portbuf);
+		}
+		vty_out(vty, "\nTotal Mac Addresses for this criterion: %zu\n",
+			ctx.count);
+	}
+
+	XFREE(MTYPE_TMP, ctx.entries);
+	return CMD_SUCCESS;
+}
+
+struct fdb_count_ctx {
+	uint32_t dynamic;
+	uint32_t static_;
+	uint32_t sticky;
+};
+
+DEFPY(show_mac_address_table_count, show_mac_address_table_count_cmd,
+      "show mac address-table count [vlan (1-4094)$vlan] [json$json]",
+      SHOW_STR
+      "MAC address table\n"
+      "MAC address table\n"
+      "Entry counts\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      JSON_STR)
+{
+	struct fdb_count_ctx counts = {};
+	json_object *json_obj;
+	struct fdb_show_entry_ctx show = {
+		.vlan = (uint16_t)vlan,
+	};
+
+	/* Use a filtered walk: collect only the requested VLAN. */
+	zebra_fdb_walk(fdb_show_collect_cb, &show);
+	for (size_t i = 0; i < show.count; i++) {
+		switch (show.entries[i]->type) {
+		case ZEBRA_FDB_DYNAMIC:
+			counts.dynamic++;
+			break;
+		case ZEBRA_FDB_STATIC:
+			counts.static_++;
+			break;
+		case ZEBRA_FDB_STICKY:
+			counts.sticky++;
+			break;
+		case ZEBRA_FDB_SYSTEM:
+			break;
+		}
+	}
+	XFREE(MTYPE_TMP, show.entries);
+
+	json_obj = json_object_new_object();
+	json_object_int_add(json_obj, "agingTime",
+			    zebra_fdb_get_aging_time());
+	json_object_int_add(json_obj, "dynamic", counts.dynamic);
+	json_object_int_add(json_obj, "static", counts.static_);
+	json_object_int_add(json_obj, "sticky", counts.sticky);
+	json_object_int_add(json_obj, "total",
+			    counts.dynamic + counts.static_ + counts.sticky);
+
+	if (json)
+		vty_json(vty, json_obj);
+	else {
+		vty_out(vty, "Dynamic Address Count: %u\n", counts.dynamic);
+		vty_out(vty, "Static Address Count: %u\n", counts.static_);
+		vty_out(vty, "Sticky Address Count: %u\n", counts.sticky);
+		vty_out(vty, "Total Mac Addresses: %u\n",
+			counts.dynamic + counts.static_ + counts.sticky);
+		json_object_free(json_obj);
+	}
+
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_mac_address_table_aging_time,
+      show_mac_address_table_aging_time_cmd,
+      "show mac address-table aging-time [json$json]",
+      SHOW_STR
+      "MAC address table\n"
+      "MAC address table\n"
+      "Aging time\n"
+      JSON_STR)
+{
+	json_object *json_obj;
+
+	if (json) {
+		json_obj = json_object_new_object();
+		json_object_int_add(json_obj, "agingTime",
+				    zebra_fdb_get_aging_time());
+		vty_json(vty, json_obj);
+	} else {
+		vty_out(vty, "Mac Address Table Aging Time: %u seconds\n",
+			zebra_fdb_get_aging_time());
+	}
+
+	return CMD_SUCCESS;
+}
+
+DEFPY(clear_mac_address_table_dynamic, clear_mac_address_table_dynamic_cmd,
+      "clear mac address-table dynamic [address WORD$mac] [interface IFNAME$ifname] [vlan (1-4094)$vlan]",
+      CLEAR_STR
+      "MAC address table\n"
+      "MAC address table\n"
+      "Dynamic entries\n"
+      "MAC address\n"
+      "MAC address (xxxx.xxxx.xxxx or xx:xx:xx:xx:xx:xx)\n"
+      "Interface\n"
+      "Interface name\n"
+      "VLAN\n"
+      "VLAN identifier\n")
+{
+	struct interface *ifp = NULL;
+	struct ethaddr addr;
+	ifindex_t ifindex = 0;
+	uint16_t vid = (uint16_t)vlan;
+	int cleared;
+
+	if (mac && zebra_fdb_mac_parse(mac, &addr) < 0) {
+		vty_out(vty, "%% Invalid MAC address: %s\n", mac);
+		return CMD_WARNING;
+	}
+
+	if (ifname) {
+		ifp = zebra_switch_interface_lookup(ifname);
+		if (!ifp) {
+			vty_out(vty, "%% Interface %s not found\n", ifname);
+			return CMD_WARNING;
+		}
+		ifindex = ifp->ifindex;
+	}
+
+	if (mac) {
+		cleared = zebra_fdb_clear_dynamic_mac(&addr, ifindex, vid);
+	} else {
+		cleared = zebra_fdb_clear_dynamic_mac(NULL, ifindex, vid);
+	}
+
+	vty_out(vty, "Cleared %d dynamic MAC address entr%s\n", cleared,
+		cleared == 1 ? "y" : "ies");
+	return CMD_SUCCESS;
+}
+
 void zebra_switch_show_init(void)
 {
 	install_element(VIEW_NODE, &show_switchport_interface_cmd);
 	install_element(VIEW_NODE, &show_switch_vlan_cmd);
+	install_element(VIEW_NODE, &show_mac_address_table_cmd);
+	install_element(VIEW_NODE, &show_mac_address_table_count_cmd);
+	install_element(VIEW_NODE, &show_mac_address_table_aging_time_cmd);
+	install_element(ENABLE_NODE, &clear_mac_address_table_dynamic_cmd);
 	hook_register(zebra_if_extra_info, zebra_switch_if_extra_info);
 }

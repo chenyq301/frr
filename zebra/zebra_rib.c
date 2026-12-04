@@ -46,6 +46,7 @@
 #include "zebra/zebra_routemap.h"
 #include "zebra/zebra_vrf.h"
 #include "zebra/zebra_vxlan.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zapi_msg.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_trace.h"
@@ -5594,7 +5595,11 @@ static void rib_process_dplane_results(struct event *event)
 
 			case DPLANE_OP_MAC_INSTALL:
 			case DPLANE_OP_MAC_DELETE:
-				zebra_vxlan_handle_result(ctx);
+				if (dplane_ctx_mac_get_update_flags(ctx) &
+				    DPLANE_MAC_FDB_STATIC)
+					zebra_fdb_dplane_result(ctx);
+				else
+					zebra_vxlan_handle_result(ctx);
 				break;
 
 			case DPLANE_OP_NH_FDB_INSTALL:
@@ -5677,6 +5682,8 @@ static void rib_process_dplane_results(struct event *event)
 				break;
 
 			case DPLANE_OP_FDB_READ:
+				zebra_fdb_read_done(ctx);
+				break;
 			case DPLANE_OP_NEIGH_READ:
 			case DPLANE_OP_TC_QDISC_READ:
 				break;

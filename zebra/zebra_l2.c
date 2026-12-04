@@ -27,6 +27,7 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_l2.h"
 #include "zebra/zebra_l2_bridge_if.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zebra_vxlan.h"
 #include "zebra/zebra_vxlan_if.h"
 #include "zebra/zebra_evpn_mh.h"
@@ -494,6 +495,10 @@ void zebra_l2if_update_bridge_slave(struct interface *ifp,
 
 		zebra_l2_unmap_slave_from_bridge(&zif->brslave_info);
 	}
+
+	/* A port may have become (or stopped being) a bridge slave; retry
+	 * any pending static FDB entries. */
+	zebra_fdb_reconcile_all();
 }
 
 void zebra_l2if_update_bond_slave(struct interface *ifp, ifindex_t bond_ifindex,

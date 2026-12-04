@@ -312,6 +312,7 @@ struct dplane_mac_info {
 	bool dp_static;
 	uint16_t ndm_state;
 	uint8_t ndm_flags;
+	uint8_t protocol;
 };
 
 /*
@@ -3284,6 +3285,12 @@ ifindex_t dplane_ctx_mac_get_br_ifindex(const struct zebra_dplane_ctx *ctx)
 	return ctx->u.macinfo.br_ifindex;
 }
 
+uint8_t dplane_ctx_mac_get_protocol(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return ctx->u.macinfo.protocol;
+}
+
 void dplane_ctx_mac_set_addr(struct zebra_dplane_ctx *ctx, const struct ethaddr *mac)
 {
 	DPLANE_CTX_VALID(ctx);
@@ -3296,6 +3303,21 @@ void dplane_ctx_mac_set_vid(struct zebra_dplane_ctx *ctx, vlanid_t vid)
 	DPLANE_CTX_VALID(ctx);
 
 	ctx->u.macinfo.vid = vid;
+}
+
+void dplane_ctx_mac_set_br_ifindex(struct zebra_dplane_ctx *ctx,
+				   ifindex_t br_ifindex)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	ctx->u.macinfo.br_ifindex = br_ifindex;
+}
+
+void dplane_ctx_mac_set_protocol(struct zebra_dplane_ctx *ctx, uint8_t protocol)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	ctx->u.macinfo.protocol = protocol;
 }
 
 void dplane_ctx_mac_set_vni(struct zebra_dplane_ctx *ctx, vni_t vni)
@@ -6430,6 +6452,30 @@ dplane_local_mac_del(const struct interface *ifp,
 	result = mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid, mac, 0, &vtep_ip,
 				   false, 0, 0);
 	return result;
+}
+
+enum zebra_dplane_result
+dplane_fdb_static_add(const struct interface *ifp,
+		      const struct interface *bridge_ifp, vlanid_t vid,
+		      const struct ethaddr *mac)
+{
+	struct ipaddr vtep_ip = { .ipa_type = IPADDR_NONE };
+
+	return mac_update_common(DPLANE_OP_MAC_INSTALL, ifp, bridge_ifp, vid,
+				 mac, 0, &vtep_ip, false, 0,
+				 DPLANE_MAC_FDB_STATIC);
+}
+
+enum zebra_dplane_result
+dplane_fdb_static_del(const struct interface *ifp,
+		      const struct interface *bridge_ifp, vlanid_t vid,
+		      const struct ethaddr *mac)
+{
+	struct ipaddr vtep_ip = { .ipa_type = IPADDR_NONE };
+
+	return mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid,
+				 mac, 0, &vtep_ip, false, 0,
+				 DPLANE_MAC_FDB_STATIC);
 }
 /*
  * Public api to init an empty context - either newly-allocated or

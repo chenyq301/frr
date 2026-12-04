@@ -9,6 +9,8 @@
 #include "northbound.h"
 #include "libfrr.h"
 #include "zebra_nb.h"
+#include "zebra/zebra_fdb.h"
+#include "zebra/zebra_mirror.h"
 
 const char *features[] = {
 #if HAVE_BFDD == 0
@@ -1259,6 +1261,60 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.cbs = {
 				.create = zebra_switch_vlan_create,
 				.destroy = zebra_switch_vlan_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mirror/session",
+			.cbs = {
+				.create = zebra_mirror_session_create,
+				.destroy = zebra_mirror_session_destroy,
+				.apply_finish = zebra_mirror_session_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mirror/session/source",
+			.cbs = {
+				.create = zebra_mirror_source_create,
+				.destroy = zebra_mirror_source_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mirror/session/source/direction",
+			.cbs = {
+				.modify = zebra_mirror_source_direction_modify,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mirror/session/destination",
+			.cbs = {
+				.create = zebra_mirror_destination_create,
+				.destroy = zebra_mirror_destination_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mirror/session/destination/interface",
+			.cbs = {
+				.modify = zebra_mirror_destination_interface_modify,
+				.destroy = zebra_mirror_destination_interface_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mac-address-table/aging-time",
+			.cbs = {
+				.modify = zebra_fdb_nb_aging_time_modify,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mac-address-table/static",
+			.cbs = {
+				.create = zebra_fdb_nb_static_create,
+				.destroy = zebra_fdb_nb_static_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mac-address-table/static/interface",
+			.cbs = {
+				.modify = zebra_fdb_nb_static_modify,
 			}
 		},
 		{

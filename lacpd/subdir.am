@@ -11,6 +11,7 @@ endif
 lacpd_lacpd_SOURCES = \
 	lacpd/lacpd.c \
 	lacpd/lacp_proto.c \
+	lacpd/lag_bond.c \
 	lacpd/lacpd_vty.c \
 	# end
 
@@ -24,3 +25,5 @@ noinst_HEADERS += \
 	lacpd/lacpd.h \
 	lacpd/lacp_proto.h \
 	# end
+
+# lag_bond.c uses IFNAMSIZ from net/if.h via lacpd.h.

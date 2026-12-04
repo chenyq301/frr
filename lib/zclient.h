@@ -242,6 +242,9 @@ typedef enum {
 	ZEBRA_STP_STATE,
 	ZEBRA_STP_VLAN_MAP,
 	ZEBRA_STP_FDB_FLUSH,
+	ZEBRA_LLDP_REGISTER,
+	ZEBRA_LLDP_PORT,
+	ZEBRA_LAG_REJECT,
 } zebra_message_types_t;
 /* Zebra message types. Please update the corresponding
  * command_types array with any changes!

@@ -12,6 +12,7 @@
 #include "if.h"
 #include "northbound.h"
 #include "northbound_cli.h"
+#include "prefix.h"
 #include "vrf.h"
 #include "vty.h"
 #include "yang.h"
@@ -489,6 +490,172 @@ DEFPY_YANG(no_switchport_trunk_pvlan, no_switchport_trunk_pvlan_cmd,
  * Configuration write callbacks
  * ------------------------------------------------------------------------- */
 
+static int switch_cli_mac_parse(const char *str, struct ethaddr *mac)
+{
+	unsigned int a[6], b[3];
+	int i;
+
+	if (!str || !mac)
+		return -1;
+
+	if (sscanf(str, "%4x.%4x.%4x", &b[0], &b[1], &b[2]) == 3) {
+		a[0] = (b[0] >> 8) & 0xff;
+		a[1] = b[0] & 0xff;
+		a[2] = (b[1] >> 8) & 0xff;
+		a[3] = b[1] & 0xff;
+		a[4] = (b[2] >> 8) & 0xff;
+		a[5] = b[2] & 0xff;
+	} else if (sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x", &a[0], &a[1],
+			  &a[2], &a[3], &a[4], &a[5]) != 6 &&
+		   sscanf(str, "%2x-%2x-%2x-%2x-%2x-%2x", &a[0], &a[1],
+			  &a[2], &a[3], &a[4], &a[5]) != 6) {
+		return -1;
+	}
+
+	for (i = 0; i < 6; i++)
+		mac->octet[i] = a[i] & 0xff;
+
+	if (is_zero_mac(mac) || is_mcast_mac(mac))
+		return -1;
+
+	return 0;
+}
+
+static void switch_cli_mac_cisco(const struct ethaddr *mac, char *buf,
+				 size_t len)
+{
+	snprintf(buf, len, "%02x%02x.%02x%02x.%02x%02x", mac->octet[0],
+		 mac->octet[1], mac->octet[2], mac->octet[3], mac->octet[4],
+		 mac->octet[5]);
+}
+
+DEFPY_YANG(mac_address_table_aging_time, mac_address_table_aging_time_cmd,
+	   "mac address-table aging-time (0-1000000)$seconds",
+	   "MAC address table\n"
+	   "MAC address table configuration\n"
+	   "Aging time\n"
+	   "Aging time in seconds (0 disables aging)\n")
+{
+	char value[16];
+
+	if (seconds != 0 && seconds < 10) {
+		vty_out(vty, "%% Aging time must be 0 or 10..1000000 seconds\n");
+		return CMD_WARNING;
+	}
+
+	snprintf(value, sizeof(value), "%u", (unsigned)seconds);
+	nb_cli_enqueue_change(vty,
+			      "/frr-zebra:zebra/switch/mac-address-table/aging-time",
+			      NB_OP_MODIFY, value);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_mac_address_table_aging_time,
+	   no_mac_address_table_aging_time_cmd,
+	   "no mac address-table aging-time",
+	   NO_STR
+	   "MAC address table\n"
+	   "MAC address table configuration\n"
+	   "Aging time\n")
+{
+	nb_cli_enqueue_change(vty,
+			      "/frr-zebra:zebra/switch/mac-address-table/aging-time",
+			      NB_OP_DESTROY, NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(mac_address_table_static, mac_address_table_static_cmd,
+	   "mac address-table static WORD$mac vlan (1-4094)$vlan interface IFNAME$ifname",
+	   "MAC address table\n"
+	   "MAC address table configuration\n"
+	   "Static MAC address entry\n"
+	   "MAC address (xxxx.xxxx.xxxx or xx:xx:xx:xx:xx:xx)\n"
+	   "VLAN configuration\n"
+	   "VLAN identifier\n"
+	   "Interface\n"
+	   "Switchport interface name\n")
+{
+	char macbuf[ETHER_ADDR_STRLEN];
+	char xpath[XPATH_MAXLEN];
+	char ifpath[XPATH_MAXLEN + 16];
+	struct ethaddr addr;
+
+	if (switch_cli_mac_parse(mac, &addr) < 0) {
+		vty_out(vty, "%% Invalid unicast MAC address: %s\n", mac);
+		return CMD_WARNING;
+	}
+
+	if (!switch_cli_vlan_exists(vty, (unsigned)vlan)) {
+		vty_out(vty,
+			"%% VLAN %u does not exist, use 'switch vlan add %u' first\n",
+			(unsigned)vlan, (unsigned)vlan);
+		return CMD_WARNING;
+	}
+
+	prefix_mac2str(&addr, macbuf, sizeof(macbuf));
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/mac-address-table/static[mac='%s'][vlan='%u']",
+		 macbuf, (unsigned)vlan);
+	snprintf(ifpath, sizeof(ifpath), "%s/interface", xpath);
+
+	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	nb_cli_enqueue_change(vty, ifpath, NB_OP_MODIFY, ifname);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_mac_address_table_static, no_mac_address_table_static_cmd,
+	   "no mac address-table static WORD$mac vlan (1-4094)$vlan",
+	   NO_STR
+	   "MAC address table\n"
+	   "MAC address table configuration\n"
+	   "Static MAC address entry\n"
+	   "MAC address (xxxx.xxxx.xxxx or xx:xx:xx:xx:xx:xx)\n"
+	   "VLAN configuration\n"
+	   "VLAN identifier\n")
+{
+	char macbuf[ETHER_ADDR_STRLEN];
+	char xpath[XPATH_MAXLEN];
+	struct ethaddr addr;
+
+	if (switch_cli_mac_parse(mac, &addr) < 0) {
+		vty_out(vty, "%% Invalid unicast MAC address: %s\n", mac);
+		return CMD_WARNING;
+	}
+
+	prefix_mac2str(&addr, macbuf, sizeof(macbuf));
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/mac-address-table/static[mac='%s'][vlan='%u']",
+		 macbuf, (unsigned)vlan);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+void zebra_switch_cli_show_aging_time(struct vty *vty,
+				      const struct lyd_node *dnode,
+				      bool show_defaults)
+{
+	vty_out(vty, "mac address-table aging-time %u\n",
+		yang_dnode_get_uint32(dnode, NULL));
+}
+
+void zebra_switch_cli_show_static(struct vty *vty,
+				  const struct lyd_node *dnode,
+				  bool show_defaults)
+{
+	struct ethaddr mac;
+	char macbuf[ETHER_ADDR_STRLEN];
+
+	yang_dnode_get_mac(&mac, dnode, "mac");
+	switch_cli_mac_cisco(&mac, macbuf, sizeof(macbuf));
+	vty_out(vty, "mac address-table static %s vlan %u interface %s\n",
+		macbuf, yang_dnode_get_uint16(dnode, "vlan"),
+		yang_dnode_get_string(dnode, "interface"));
+}
+
 void zebra_switch_cli_show_vlan(struct vty *vty, const struct lyd_node *dnode,
 				bool show_defaults)
 {
@@ -552,4 +719,9 @@ void zebra_switch_cli_init(void)
 	install_element(INTERFACE_NODE, &no_switchport_trunk_allow_vlan_cmd);
 	install_element(INTERFACE_NODE, &switchport_trunk_pvlan_cmd);
 	install_element(INTERFACE_NODE, &no_switchport_trunk_pvlan_cmd);
+
+	install_element(CONFIG_NODE, &mac_address_table_aging_time_cmd);
+	install_element(CONFIG_NODE, &no_mac_address_table_aging_time_cmd);
+	install_element(CONFIG_NODE, &mac_address_table_static_cmd);
+	install_element(CONFIG_NODE, &no_mac_address_table_static_cmd);
 }

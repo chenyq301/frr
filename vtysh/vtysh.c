@@ -137,6 +137,7 @@ struct vtysh_client vtysh_client[] = {
 	{.name = "pim6d", .flag = VTYSH_PIM6D},
 	{.name = "lacpd", .flag = VTYSH_LACPD},
 	{.name = "mstpd", .flag = VTYSH_MSTPD},
+	{.name = "lldpd", .flag = VTYSH_LLDPD},
 	{.name = "watchfrr", .flag = VTYSH_WATCHFRR},
 };
 

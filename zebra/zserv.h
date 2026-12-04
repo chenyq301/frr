@@ -134,6 +134,9 @@ struct zserv {
 
 	bool notify_owner;
 
+	/* lldpd registered for ZEBRA_LLDP_PORT updates. */
+	bool lldp_registered;
+
 	/* Indicates if client is synchronous. */
 	bool synchronous;
 

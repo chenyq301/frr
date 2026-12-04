@@ -21,6 +21,7 @@ extern "C" {
 #define ZEBRA_SWITCH_VLAN_MAX 4094
 
 struct interface;
+struct ethaddr;
 struct json_object;
 struct vty;
 struct zebra_if;
@@ -144,6 +145,14 @@ void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,
 /* STP/RSTP/MSTP dataplane programming. */
 int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
 			       const struct zebra_switch_stp_state *st);
+
+/* L2 FDB dataplane programming. */
+uint32_t zebra_switch_hal_bridge_ifindex(void);
+int zebra_switch_hal_fdb_ageing_time(uint32_t seconds);
+int zebra_switch_hal_fdb_flush(uint32_t ifindex, uint16_t vlan,
+			       bool dynamic_only);
+int zebra_switch_hal_fdb_delete(uint32_t ifindex, uint16_t vlan,
+				const struct ethaddr *mac);
 
 /* LACP dataplane programming. */
 int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,

@@ -3875,7 +3875,7 @@ static ssize_t netlink_neigh_update_msg_encode(
 	if (nhg_id) {
 		if (!nl_attr_put32(&req->n, datalen, NDA_NH_ID, nhg_id))
 			return 0;
-	} else {
+	} else if (ip && ip->ipa_type != IPADDR_NONE) {
 		ipa_len =
 			IS_IPADDR_V4(ip) ? IPV4_MAX_BYTELEN : IPV6_MAX_BYTELEN;
 		if (!nl_attr_put(&req->n, datalen, NDA_DST, &ip->ip.addr,
@@ -3977,6 +3977,8 @@ static int netlink_macfdb_change(struct nlmsghdr *h, int len, ns_id_t ns_id)
 	bool dp_static = false;
 	vni_t vni = 0;
 	uint32_t nhg_id = 0;
+	ifindex_t br_ifindex = 0;
+	uint8_t protocol = 0;
 	enum dplane_op_e op;
 
 	ndm = NLMSG_DATA(h);
@@ -4050,6 +4052,12 @@ static int netlink_macfdb_change(struct nlmsghdr *h, int len, ns_id_t ns_id)
 	if (tb[NDA_SRC_VNI])
 		vni = *(vni_t *)RTA_DATA(tb[NDA_SRC_VNI]);
 
+	if (tb[NDA_MASTER])
+		br_ifindex = *(ifindex_t *)RTA_DATA(tb[NDA_MASTER]);
+
+	if (tb[NDA_PROTOCOL])
+		protocol = *(uint8_t *)RTA_DATA(tb[NDA_PROTOCOL]);
+
 	if (IS_ZEBRA_DEBUG_KERNEL)
 		zlog_debug(
 			"Rx %s AF_BRIDGE IF %u%s st 0x%x fl 0x%x MAC %pEA%s nhg %d vni %d",
@@ -4085,6 +4093,8 @@ static int netlink_macfdb_change(struct nlmsghdr *h, int len, ns_id_t ns_id)
 	dplane_ctx_mac_set_dst_present(ctx, dst_present);
 	dplane_ctx_mac_set_vtep_ip(ctx, &vtep_ip);
 	dplane_ctx_mac_set_vid(ctx, vid);
+	dplane_ctx_mac_set_br_ifindex(ctx, br_ifindex);
+	dplane_ctx_mac_set_protocol(ctx, protocol);
 	dplane_ctx_mac_set_nhg_id(ctx, nhg_id);
 	dplane_ctx_mac_set_dp_static(ctx, dp_static);
 	dplane_ctx_mac_set_local_inactive(ctx, local_inactive);
@@ -4123,19 +4133,21 @@ static int netlink_request_macs(struct nlsock *netlink_cmd, int family,
 {
 	struct {
 		struct nlmsghdr n;
-		struct ifinfomsg ifm;
+		struct ndmsg ndm;
 		char buf[256];
 	} req;
 
 	/* Form the request, specifying filter (rtattr) if needed. */
 	memset(&req, 0, sizeof(req));
 	req.n.nlmsg_type = type;
-	req.n.nlmsg_flags = NLM_F_ROOT | NLM_F_MATCH | NLM_F_REQUEST;
-	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-	req.ifm.ifi_family = family;
+	req.n.nlmsg_flags = NLM_F_DUMP | NLM_F_REQUEST;
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.ndm.ndm_family = family;
 	if (master_ifindex)
-		if (!nl_attr_put32(&req.n, sizeof(req), IFLA_MASTER, master_ifindex)) {
-			zlog_err("%s: Failed to put IFLA_MASTER nl attribute", __func__);
+		if (!nl_attr_put32(&req.n, sizeof(req), NDA_MASTER,
+				   master_ifindex)) {
+			zlog_err("%s: Failed to put NDA_MASTER nl attribute",
+				 __func__);
 			return -1;
 		}
 
@@ -4346,7 +4358,14 @@ ssize_t netlink_macfdb_update_ctx(struct zebra_dplane_ctx *ctx, void *data,
 	state = NUD_REACHABLE;
 
 	update_flags = dplane_ctx_mac_get_update_flags(ctx);
-	if (update_flags & DPLANE_MAC_REMOTE) {
+	if (update_flags & DPLANE_MAC_FDB_STATIC) {
+		/* Static L2 FDB entry owned by zebra.  Keep NUD_NOARP only:
+		 * NUD_PERMANENT entries are not forwarded by the Linux bridge
+		 * when installed on a bridge port. */
+		flags = NTF_MASTER;
+		state = NUD_NOARP;
+		nfy = false;
+	} else if (update_flags & DPLANE_MAC_REMOTE) {
 		flags |= NTF_SELF;
 		if (dplane_ctx_mac_is_sticky(ctx)) {
 			/* NUD_NOARP prevents the entry from expiring */

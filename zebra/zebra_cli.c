@@ -11,6 +11,7 @@
 #include "vrf.h"
 
 #include "zebra/rtadv.h"
+#include "zebra/zebra_mirror.h"
 #include "zebra_cli.h"
 #include "zebra/zebra_cli_clippy.c"
 
@@ -1165,6 +1166,14 @@ DEFPY_YANG (ip_address,
 {
 	char ip[INET_ADDRSTRLEN + 3];
 	char *mask;
+	struct interface *ifp = VTY_GET_CONTEXT(interface);
+
+	if (ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) {
+		vty_out(vty,
+			"%% %s is a member of a Port-channel; L3 configuration is not allowed\n",
+			ifp->name);
+		return CMD_WARNING;
+	}
 
 	if (no) {
 		nb_cli_enqueue_change(vty, ".", NB_OP_DESTROY, NULL);
@@ -1293,6 +1302,14 @@ DEFPY_YANG (ipv6_address,
 {
 	char ip[INET6_ADDRSTRLEN + 4];
 	char *mask;
+	struct interface *ifp = VTY_GET_CONTEXT(interface);
+
+	if (ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) {
+		vty_out(vty,
+			"%% %s is a member of a Port-channel; L3 configuration is not allowed\n",
+			ifp->name);
+		return CMD_WARNING;
+	}
 
 	if (no)
 		nb_cli_enqueue_change(vty, ".", NB_OP_DESTROY, NULL);
@@ -3433,6 +3450,18 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 			.cbs.cli_show = zebra_switch_cli_show_vlan,
 		},
 		{
+			.xpath = "/frr-zebra:zebra/switch/mac-address-table/aging-time",
+			.cbs.cli_show = zebra_switch_cli_show_aging_time,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mac-address-table/static",
+			.cbs.cli_show = zebra_switch_cli_show_static,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/mirror/session",
+			.cbs.cli_show = zebra_mirror_cli_show_session,
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport",
 			.cbs.cli_show = zebra_switch_cli_show_switchport,
 		},
@@ -3469,6 +3498,7 @@ void zebra_cli_init(void)
 {
 	install_node(&link_params_node);
 	zebra_switch_cli_init();
+	zebra_mirror_cli_init();
 
 	install_element(INTERFACE_NODE, &multicast_new_cmd);
 	install_element(INTERFACE_NODE, &multicast_cmd);

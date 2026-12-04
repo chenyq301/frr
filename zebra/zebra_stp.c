@@ -12,6 +12,7 @@
 #include "vrf.h"
 
 #include "zebra/interface.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zebra_stp.h"
 #include "zebra/zebra_switch.h"
 #include "zebra/zapi_msg.h"
@@ -164,6 +165,8 @@ void zread_stp_state(ZAPI_HANDLER_ARGS)
 		if (!zebra_stp_should_send(port, mstid, vlan, state, role))
 			continue;
 		st.vlan = vlan;
+		if (state != 3)
+			zebra_fdb_flush_port_vlan(ifindex, vlan);
 		(void)zebra_switch_hal_stp_apply(
 			ZEBRA_SWITCH_HAL_STP_PORT_VLAN_STATE, &st);
 	}
@@ -200,6 +203,10 @@ void zread_stp_fdb_flush(ZAPI_HANDLER_ARGS)
 	snprintf(st.port, sizeof(st.port), "%s", port);
 	st.ifindex = ifindex;
 	st.mstid = mstid;
+	if (ifindex)
+		zebra_fdb_flush_port(ifindex);
+	else
+		zebra_fdb_flush_all_dynamic();
 	(void)zebra_switch_hal_stp_apply(ZEBRA_SWITCH_HAL_STP_FDB_FLUSH, &st);
 	return;
 

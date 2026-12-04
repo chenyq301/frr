@@ -123,7 +123,9 @@ struct lacp_group {
 	uint16_t sys_priority;
 	bool active;
 	bool fast;
+	bool static_mode;
 	bool negotiated;
+	bool up;
 	bool dirty;
 	bool changed;
 	bool zebra_present;
@@ -135,8 +137,8 @@ struct lacp_group {
 
 /* Group lifecycle. */
 struct lacp_group *lacp_group_new(const char *name, const uint8_t sys_id[6],
-				  uint16_t sys_priority, bool active,
-				  bool fast);
+				  uint16_t sys_priority, bool active, bool fast,
+				  bool static_mode);
 void lacp_group_free(struct lacp_group *group);
 void lacp_group_set_system(struct lacp_group *group,
 			   const uint8_t sys_id[6], uint16_t sys_priority);

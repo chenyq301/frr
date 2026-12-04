@@ -27,6 +27,7 @@
 #include "zebra/rt.h"
 #include "zebra/zebra_errors.h"
 #include "zebra/interface.h"
+#include "zebra/zebra_fdb.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_arp.h"
 #include "zebra/zebra_pbr.h"
@@ -623,6 +624,9 @@ static void zebra_neigh_macfdb_update(struct zebra_dplane_ctx *ctx)
 	int dst_present;
 	uint16_t ndm_state;
 	uint8_t ndm_flags;
+
+	/* Keep the generic L2 MAC address table in sync for switchports. */
+	zebra_fdb_kernel_update(ctx);
 
 	/* We only process macfdb notifications if EVPN is enabled */
 	if (!is_evpn_enabled())

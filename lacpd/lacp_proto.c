@@ -139,6 +139,10 @@ bool lacp_member_may_enable(const struct lacp_member *member)
 	if (!member)
 		return false;
 
+	/* Static groups have no negotiation: carrier up is enough. */
+	if (member->group && member->group->static_mode)
+		return member->carrier_up;
+
 	/* A member may pass traffic only after it is attached to the
 	 * aggregator and the partner has advertised synchronization. */
 	return member->attached && (member->partner.state & LACP_STATE_SYNC);
@@ -270,8 +274,8 @@ static void lacp_group_update_attached(struct lacp_group *group)
 }
 
 struct lacp_group *lacp_group_new(const char *name, const uint8_t sys_id[6],
-				  uint16_t sys_priority, bool active,
-				  bool fast)
+				  uint16_t sys_priority, bool active, bool fast,
+				  bool static_mode)
 {
 	struct lacp_group *group;
 
@@ -284,6 +288,7 @@ struct lacp_group *lacp_group_new(const char *name, const uint8_t sys_id[6],
 	group->sys_priority = sys_priority;
 	group->active = active;
 	group->fast = fast;
+	group->static_mode = static_mode;
 	group->dirty = true;
 
 	return group;
@@ -442,6 +447,7 @@ void lacp_member_carrier_changed(struct lacp_member *member, bool carrier_up)
 		member->carrier_up = carrier_up;
 		member->carrier_changed++;
 		member->group->dirty = true;
+		member->group->changed = true;
 	}
 }
 
@@ -496,6 +502,10 @@ void lacp_group_tick(struct lacp_group *group, uint64_t now_ms,
 
 	(void)arg;
 	if (!group)
+		return;
+
+	/* Static aggregation has no protocol timers. */
+	if (group->static_mode)
 		return;
 
 	for (member = group->members; member; member = member->next) {

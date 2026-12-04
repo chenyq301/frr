@@ -13,7 +13,10 @@
 #include "yang.h"
 
 #include "zebra/interface.h"
+#include "zebra/zebra_fdb.h"
+#include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch.h"
+#include "zebra/zebra_lldp.h"
 
 static struct zebra_switchport *
 switchport_of(struct interface *ifp)
@@ -26,6 +29,33 @@ switchport_of(struct interface *ifp)
 	zif = ifp->info;
 	return &zif->switchport;
 }
+
+static bool switchport_locked(struct interface *ifp)
+{
+	if (!zebra_if_is_lag_member(ifp))
+		return false;
+
+	zlog_warn("zebra: %s is a member of %s; L2 configuration is locked",
+		  ifp->name,
+		  ((struct zebra_if *)ifp->info)->lag_group);
+	return true;
+}
+
+#define SWITCHPORT_NB_LAG_CHECK(args)                                          \
+	do {                                                                   \
+		if ((args)->event == NB_EV_VALIDATE) {                         \
+			struct interface *ifp = nb_running_get_entry(          \
+				(args)->dnode, NULL, false);                   \
+			if (ifp && zebra_if_is_lag_member(ifp)) {              \
+				snprintfrr(                                     \
+					(args)->errmsg, (args)->errmsg_len,     \
+					"%s is a member of %s; L2 configuration is not allowed", \
+					ifp->name,                             \
+					zebra_if_lag_group(ifp));              \
+				return NB_ERR_VALIDATION;                      \
+			}                                                      \
+		}                                                              \
+	} while (0)
 
 void zebra_switchport_init(struct zebra_switchport *cfg)
 {
@@ -176,6 +206,7 @@ static int switchport_commit(struct interface *ifp,
 
 	/* Membership of one or more VLANs might have changed. */
 	zebra_switch_vlan_members_update_all();
+	zebra_lldp_port_update(ifp);
 
 	return 0;
 }
@@ -187,6 +218,11 @@ int zebra_switchport_enable(struct interface *ifp, bool enable)
 
 	if (!cfg)
 		return -ENODEV;
+	if (switchport_locked(ifp))
+		return -EBUSY;
+
+	if (enable && zebra_mirror_is_dest(ifp))
+		return -EBUSY;
 
 	if (enable == cfg->enabled)
 		return 0;
@@ -197,10 +233,19 @@ int zebra_switchport_enable(struct interface *ifp, bool enable)
 	newcfg.access_vlan = ZEBRA_SWITCH_VLAN_MIN;
 	switchport_reset_trunk(&newcfg);
 
-	return switchport_commit(ifp, &newcfg,
-				 enable ? ZEBRA_SWITCH_HAL_PORT_ENABLE
-					: ZEBRA_SWITCH_HAL_PORT_DISABLE,
-				 0);
+	int ret = switchport_commit(ifp, &newcfg,
+				    enable ? ZEBRA_SWITCH_HAL_PORT_ENABLE
+					   : ZEBRA_SWITCH_HAL_PORT_DISABLE,
+				    0);
+
+	if (!ret) {
+		if (enable)
+			zebra_fdb_reconcile_all();
+		else
+			zebra_fdb_flush_port(ifp->ifindex);
+	}
+
+	return ret;
 }
 
 int zebra_switchport_set_mode(struct interface *ifp,
@@ -211,6 +256,8 @@ int zebra_switchport_set_mode(struct interface *ifp,
 
 	if (!cfg)
 		return -ENODEV;
+	if (switchport_locked(ifp))
+		return -EBUSY;
 	if (!cfg->enabled)
 		return -EINVAL;
 	if (mode != ZEBRA_SWITCHPORT_MODE_ACCESS &&
@@ -229,7 +276,12 @@ int zebra_switchport_set_mode(struct interface *ifp,
 	if (mode == ZEBRA_SWITCHPORT_MODE_ACCESS)
 		switchport_reset_trunk(&newcfg);
 
-	return switchport_commit(ifp, &newcfg, ZEBRA_SWITCH_HAL_PORT_MODE, 0);
+	int ret = switchport_commit(ifp, &newcfg, ZEBRA_SWITCH_HAL_PORT_MODE, 0);
+
+	if (!ret)
+		zebra_fdb_flush_port(ifp->ifindex);
+
+	return ret;
 }
 
 int zebra_switchport_set_access_vlan(struct interface *ifp, uint16_t vlan_id)
@@ -239,6 +291,8 @@ int zebra_switchport_set_access_vlan(struct interface *ifp, uint16_t vlan_id)
 
 	if (!cfg)
 		return -ENODEV;
+	if (switchport_locked(ifp))
+		return -EBUSY;
 	if (!cfg->enabled)
 		return -EINVAL;
 	if (vlan_id < ZEBRA_SWITCH_VLAN_MIN ||
@@ -250,8 +304,20 @@ int zebra_switchport_set_access_vlan(struct interface *ifp, uint16_t vlan_id)
 	switchport_copy(&newcfg, cfg);
 	newcfg.access_vlan = vlan_id;
 
-	return switchport_commit(ifp, &newcfg, ZEBRA_SWITCH_HAL_ACCESS_VLAN,
-				 vlan_id);
+	{
+		uint16_t old_vlan = cfg->access_vlan;
+		int ret = switchport_commit(ifp, &newcfg,
+					    ZEBRA_SWITCH_HAL_ACCESS_VLAN,
+					    vlan_id);
+
+		if (!ret) {
+			if (old_vlan != vlan_id)
+				zebra_fdb_flush_port_vlan(ifp->ifindex,
+							  old_vlan);
+			zebra_fdb_reconcile_all();
+		}
+		return ret;
+	}
 }
 
 int zebra_switchport_set_trunk_allow(struct interface *ifp, uint16_t vlan_id,
@@ -262,6 +328,8 @@ int zebra_switchport_set_trunk_allow(struct interface *ifp, uint16_t vlan_id,
 
 	if (!cfg)
 		return -ENODEV;
+	if (switchport_locked(ifp))
+		return -EBUSY;
 	if (!cfg->enabled)
 		return -EINVAL;
 	if (cfg->mode != ZEBRA_SWITCHPORT_MODE_TRUNK)
@@ -279,10 +347,17 @@ int zebra_switchport_set_trunk_allow(struct interface *ifp, uint16_t vlan_id,
 	else
 		bf_release_index(newcfg.trunk_allow, vlan_id);
 
-	return switchport_commit(ifp, &newcfg,
-				 add ? ZEBRA_SWITCH_HAL_TRUNK_ALLOW_ADD
-				     : ZEBRA_SWITCH_HAL_TRUNK_ALLOW_DEL,
-				 vlan_id);
+	int ret = switchport_commit(ifp, &newcfg,
+				    add ? ZEBRA_SWITCH_HAL_TRUNK_ALLOW_ADD
+					: ZEBRA_SWITCH_HAL_TRUNK_ALLOW_DEL,
+				    vlan_id);
+
+	if (!ret && !add)
+		zebra_fdb_flush_port_vlan(ifp->ifindex, vlan_id);
+	else if (!ret && add)
+		zebra_fdb_reconcile_all();
+
+	return ret;
 }
 
 int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
@@ -293,6 +368,8 @@ int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
 
 	if (!cfg)
 		return -ENODEV;
+	if (switchport_locked(ifp))
+		return -EBUSY;
 	if (!cfg->enabled)
 		return -EINVAL;
 	if (cfg->mode != ZEBRA_SWITCHPORT_MODE_TRUNK)
@@ -307,8 +384,20 @@ int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
 	switchport_copy(&newcfg, cfg);
 	newcfg.native_vlan = set ? vlan_id : 0;
 
-	return switchport_commit(ifp, &newcfg,
-				 ZEBRA_SWITCH_HAL_TRUNK_NATIVE_VLAN, vlan_id);
+	{
+		uint16_t old_vlan = cfg->native_vlan;
+		int ret = switchport_commit(
+			ifp, &newcfg, ZEBRA_SWITCH_HAL_TRUNK_NATIVE_VLAN,
+			vlan_id);
+
+		if (!ret) {
+			if (old_vlan && old_vlan != vlan_id)
+				zebra_fdb_flush_port_vlan(ifp->ifindex,
+							  old_vlan);
+			zebra_fdb_reconcile_all();
+		}
+		return ret;
+	}
 }
 
 int zebra_switchport_clear_trunk(struct interface *ifp)
@@ -318,6 +407,8 @@ int zebra_switchport_clear_trunk(struct interface *ifp)
 
 	if (!cfg || !cfg->enabled)
 		return 0;
+	if (switchport_locked(ifp))
+		return -EBUSY;
 
 	if (!cfg->native_vlan && switchport_trunk_empty(cfg))
 		return 0;
@@ -325,7 +416,16 @@ int zebra_switchport_clear_trunk(struct interface *ifp)
 	switchport_copy(&newcfg, cfg);
 	switchport_reset_trunk(&newcfg);
 
-	return switchport_commit(ifp, &newcfg, ZEBRA_SWITCH_HAL_TRUNK_CLEAR, 0);
+	{
+		int ret = switchport_commit(
+			ifp, &newcfg, ZEBRA_SWITCH_HAL_TRUNK_CLEAR, 0);
+
+		if (!ret) {
+			zebra_fdb_flush_port(ifp->ifindex);
+			zebra_fdb_reconcile_all();
+		}
+		return ret;
+	}
 }
 
 void zebra_switch_if_init(struct interface *ifp, struct zebra_if *zif)
@@ -372,6 +472,7 @@ static int switchport_nb_error(char *errmsg, size_t errmsg_len,
 
 int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	int ret;
 
@@ -393,6 +494,7 @@ int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 
 int lib_interface_zebra_switchport_destroy(struct nb_cb_destroy_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -408,6 +510,7 @@ int lib_interface_zebra_switchport_destroy(struct nb_cb_destroy_args *args)
 
 int lib_interface_zebra_switchport_mode_modify(struct nb_cb_modify_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	enum zebra_switchport_mode mode;
 	int ret;
@@ -432,6 +535,7 @@ int lib_interface_zebra_switchport_mode_modify(struct nb_cb_modify_args *args)
 int lib_interface_zebra_switchport_mode_destroy(
 	struct nb_cb_destroy_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -448,6 +552,7 @@ int lib_interface_zebra_switchport_mode_destroy(
 int lib_interface_zebra_switchport_access_vlan_modify(
 	struct nb_cb_modify_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 	int ret;
@@ -472,6 +577,7 @@ int lib_interface_zebra_switchport_access_vlan_modify(
 int lib_interface_zebra_switchport_access_vlan_destroy(
 	struct nb_cb_destroy_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -487,6 +593,7 @@ int lib_interface_zebra_switchport_access_vlan_destroy(
 
 int lib_interface_zebra_switchport_trunk_create(struct nb_cb_create_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
@@ -496,6 +603,7 @@ int lib_interface_zebra_switchport_trunk_create(struct nb_cb_create_args *args)
 int lib_interface_zebra_switchport_trunk_destroy(
 	struct nb_cb_destroy_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -512,6 +620,7 @@ int lib_interface_zebra_switchport_trunk_destroy(
 int lib_interface_zebra_switchport_trunk_native_vlan_modify(
 	struct nb_cb_modify_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 	int ret;
@@ -536,6 +645,7 @@ int lib_interface_zebra_switchport_trunk_native_vlan_modify(
 int lib_interface_zebra_switchport_trunk_native_vlan_destroy(
 	struct nb_cb_destroy_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -552,6 +662,7 @@ int lib_interface_zebra_switchport_trunk_native_vlan_destroy(
 int lib_interface_zebra_switchport_trunk_allow_vlan_create(
 	struct nb_cb_create_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 	int ret;
@@ -576,6 +687,7 @@ int lib_interface_zebra_switchport_trunk_allow_vlan_create(
 int lib_interface_zebra_switchport_trunk_allow_vlan_destroy(
 	struct nb_cb_destroy_args *args)
 {
+	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 

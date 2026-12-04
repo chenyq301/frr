@@ -3232,6 +3232,105 @@ module frr-zebra {
             "VLAN identifier.";
         }
       }
+
+      container mirror {
+        description
+          "Local port mirroring (SPAN) configuration.";
+
+        list session {
+          key "id";
+          description
+            "A local SPAN session.";
+
+          leaf id {
+            type uint8 {
+              range "1..16";
+            }
+            description
+              "Session identifier.";
+          }
+
+          list source {
+            key "interface";
+            description
+              "Source interfaces mirrored by this session.";
+
+            leaf interface {
+              type string {
+                length "1..64";
+              }
+              description
+                "Source interface name.";
+            }
+
+            leaf direction {
+              type enumeration {
+                enum rx;
+                enum tx;
+                enum both;
+              }
+              default "both";
+              description
+                "Mirror direction.";
+            }
+          }
+
+          container destination {
+            presence
+              "Destination interface for this mirror session.";
+
+            leaf interface {
+              type string {
+                length "1..64";
+              }
+              description
+                "Destination (monitor) interface name.";
+            }
+          }
+        }
+      }
+
+      container mac-address-table {
+        description
+          "Layer 2 MAC address table configuration.";
+
+        leaf aging-time {
+          type uint32 {
+            range "0 | 10..1000000";
+          }
+          units "seconds";
+          default "300";
+          description
+            "Dynamic MAC aging time. 0 disables aging.";
+        }
+
+        list static {
+          key "mac vlan";
+          description
+            "Static MAC address entries.";
+
+          leaf mac {
+            type yang:mac-address;
+            description
+              "Unicast MAC address.";
+          }
+
+          leaf vlan {
+            type uint16 {
+              range "1..4094";
+            }
+            description
+              "VLAN identifier.";
+          }
+
+          leaf interface {
+            type string;
+            mandatory true;
+            description
+              "Switchport interface name.";
+          }
+        }
+      }
     }
 
     leaf workqueue-hold-timer {

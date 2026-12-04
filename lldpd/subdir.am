@@ -1,0 +1,32 @@
+#
+# lldpd
+#
+
+if LLDPD
+sbin_PROGRAMS += lldpd/lldpd
+vtysh_daemons += lldpd
+rt_enabled += --enabled lldpd
+endif
+
+lldpd_lldpd_SOURCES = \
+	lldpd/lldpd_main.c \
+	lldpd/lldpd.c \
+	lldpd/lldp_proto.c \
+	lldpd/lldp_structs.c \
+	lldpd/lldpd_netdev.c \
+	lldpd/lldpd_zebra.c \
+	lldpd/lldpd_vty.c \
+	# end
+
+lldpd_lldpd_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+clippy_scan += \
+	lldpd/lldpd_vty.c \
+	# end
+
+noinst_HEADERS += \
+	lldpd/lldpd.h \
+	lldpd/lldp_const.h \
+	lldpd/lldp_tlv.h \
+	lldpd/lldp_frame.h \
+	# end

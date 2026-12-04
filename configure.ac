@@ -849,6 +849,8 @@ AC_ARG_ENABLE([lacpd],
   AS_HELP_STRING([--disable-lacpd], [do not build lacpd]))
 AC_ARG_ENABLE([mstpd],
   AS_HELP_STRING([--disable-mstpd], [do not build mstpd]))
+AC_ARG_ENABLE([lldpd],
+  AS_HELP_STRING([--disable-lldpd], [do not build lldpd]))
 AC_ARG_ENABLE([address-sanitizer],
   AS_HELP_STRING([--enable-address-sanitizer], [enable AddressSanitizer support for detecting a wide variety of memory allocation and deallocation errors]))
 AC_ARG_ENABLE([thread-sanitizer],
@@ -1907,6 +1909,10 @@ AS_IF([test "$enable_mstpd" != "no"], [
   AC_DEFINE([HAVE_MSTPD], [1], [mstpd])
 ])
 
+AS_IF([test "$enable_lldpd" != "no"], [
+  AC_DEFINE([HAVE_LLDPD], [1], [lldpd])
+])
+
 AS_IF([test "$enable_fabricd" != "no"], [
   AC_DEFINE([HAVE_FABRICD], [1], [fabricd])
 ])
@@ -2840,6 +2846,7 @@ AM_CONDITIONAL([LDPD], [test "$enable_ldpd" != "no"])
 AM_CONDITIONAL([BFDD], [test "$BFDD" = "bfdd"])
 AM_CONDITIONAL([LACPD], [test "$enable_lacpd" != "no"])
 AM_CONDITIONAL([MSTPD], [test "$enable_mstpd" != "no"])
+AM_CONDITIONAL([LLDPD], [test "$enable_lldpd" != "no"])
 AM_CONDITIONAL([NHRPD], [test "$NHRPD" = "nhrpd"])
 AM_CONDITIONAL([EIGRPD], [test "$enable_eigrpd" != "no"])
 AM_CONDITIONAL([WATCHFRR], [test "$WATCHFRR" = "watchfrr"])

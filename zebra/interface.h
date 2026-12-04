@@ -162,6 +162,10 @@ struct zebra_if {
 	enum zebra_iftype zif_type;
 	enum zebra_slave_iftype zif_slave_type;
 
+	/* Member of a link aggregation group (Port-channel). */
+	bool lag_member;
+	char lag_group[IFNAMSIZ];
+
 	/* Additional L2 info, depends on zif_type */
 	union zebra_l2if_info l2info;
 
@@ -269,6 +273,8 @@ DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, json_object *json_if, struc
 	 == ZEBRA_IF_SLAVE_BOND)
 
 extern void zebra_if_init(void);
+extern bool zebra_if_is_lag_member(const struct interface *ifp);
+extern const char *zebra_if_lag_group(const struct interface *ifp);
 
 extern struct interface *if_lookup_by_index_per_ns(struct zebra_ns *ns, uint32_t ifindex);
 extern struct interface *if_lookup_by_name_per_ns(struct zebra_ns *ns, const char *ifname);

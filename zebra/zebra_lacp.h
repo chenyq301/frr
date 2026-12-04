@@ -45,6 +45,7 @@ struct zebra_lacp_member {
 struct zebra_lacp_group {
 	struct zebra_lacp_group *next;
 	char name[IFNAMSIZ];
+	uint8_t mode; /* 0=static, 1=LACP active, 2=LACP passive */
 	bool created;
 	bool up;
 	struct zebra_lacp_member *members;
@@ -66,6 +67,7 @@ struct zebra_lacp_member_msg {
 struct zebra_lacp_msg {
 	char group[IFNAMSIZ];
 	uint8_t op;
+	uint8_t mode; /* 0=static, 1=LACP active, 2=LACP passive */
 	uint16_t member_count;
 	struct zebra_lacp_member_msg members[ZEBRA_LACP_MAX_MEMBERS];
 };
