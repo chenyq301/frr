@@ -53,6 +53,7 @@
 #include "zebra/zebra_script.h"
 #include "zebra/rtadv.h"
 #include "zebra/zebra_neigh.h"
+#include "zebra/zebra_arp.h"
 #include "zebra/zebra_ptm.h"
 
 /* context to manage dumps in multiple tables or vrfs */
@@ -3853,6 +3854,8 @@ static int config_write_protocol(struct vty *vty)
 
 	zebra_pbr_config_write(vty);
 
+	zebra_arp_config_write(vty);
+
 	if (!zebra_vxlan_get_accept_bgp_seq())
 		vty_out(vty, "no evpn accept-bgp-seq\n");
 
@@ -4443,4 +4446,5 @@ void zebra_vty_init(void)
 #endif /* HAVE_SCRIPTING */
 
 	install_element(VIEW_NODE, &zebra_show_routing_tables_summary_cmd);
+	zebra_arp_vty_init();
 }

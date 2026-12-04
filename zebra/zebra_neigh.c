@@ -28,6 +28,7 @@
 #include "zebra/zebra_errors.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_neigh.h"
+#include "zebra/zebra_arp.h"
 #include "zebra/zebra_pbr.h"
 #include "zebra/zebra_vxlan_if.h"
 #include "zebra/zebra_vxlan.h"
@@ -199,6 +200,7 @@ void zebra_neigh_del(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip)
 		zlog_debug("zebra neigh del if %s/%d %pIA", ifp->name,
 			   ifp->ifindex, ip);
 
+	zebra_arp_neigh_del(ifp, ip);
 	n = zebra_neigh_find(ns_id, ifp->ifindex, ip);
 	if (!n)
 		return;
@@ -215,6 +217,7 @@ void zebra_neigh_del_all(struct interface *ifp)
 	if (IS_ZEBRA_DEBUG_NEIGH)
 		zlog_debug("zebra neigh delete all for interface %s/%d",
 			   ifp->name, ifp->ifindex);
+	zebra_arp_neigh_del_all(ifp);
 
 	/* The tree is ordered on ns_id then ifindex, so this interface's
 	 * entries are contiguous. Seek to the first one and stop at the end of
@@ -249,6 +252,7 @@ void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 	n = zebra_neigh_find(ns_id, ifp->ifindex, ip);
 	if (n) {
 		n->neigh_state = ndm_state;
+		zebra_arp_neigh_add(ifp, ip, mac, ndm_state);
 
 		if (!memcmp(&n->mac, mac, sizeof(*mac)))
 			return;
@@ -260,6 +264,7 @@ void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 		zebra_neigh_pbr_rules_update(n);
 	} else {
 		zebra_neigh_new(ns_id, ifp->ifindex, ip, mac, ndm_state);
+		zebra_arp_neigh_add(ifp, ip, mac, ndm_state);
 	}
 }
 

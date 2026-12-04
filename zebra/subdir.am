@@ -120,6 +120,7 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_switch_show.c \
 	zebra/zebra_lacp.c \
 	zebra/zebra_stp.c \
+	zebra/zebra_arp.c \
 	zebra/zserv.c \
 	# end
 
@@ -138,6 +139,7 @@ clippy_scan += \
 	zebra/label_manager.c \
 	zebra/zebra_cli.c \
 	zebra/zebra_switch_show.c \
+	zebra/zebra_arp.c \
 	# end
 
 nobase_pkginclude_HEADERS += \
@@ -180,6 +182,7 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_switch.h \
 	zebra/zebra_lacp.h \
 	zebra/zebra_stp.h \
+	zebra/zebra_arp.h \
 	zebra/zebra_mroute.h \
 	zebra/zebra_nb.h \
 	zebra/zebra_netns_id.h \
