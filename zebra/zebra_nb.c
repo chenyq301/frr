@@ -11,6 +11,7 @@
 #include "zebra_nb.h"
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_mirror.h"
+#include "zebra/zebra_switch_policy.h"
 
 const char *features[] = {
 #if HAVE_BFDD == 0
@@ -1296,6 +1297,198 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.cbs = {
 				.modify = zebra_mirror_destination_interface_modify,
 				.destroy = zebra_mirror_destination_interface_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip",
+			.cbs = {
+				.create = zebra_policy_acl_ip_create,
+				.destroy = zebra_policy_acl_ip_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry",
+			.cbs = {
+				.create = zebra_policy_acl_ip_entry_create,
+				.destroy = zebra_policy_acl_ip_entry_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry/src-ip",
+			.cbs = { .modify = zebra_policy_acl_ip_entry_field_modify, .destroy = zebra_policy_acl_ip_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry/dst-ip",
+			.cbs = { .modify = zebra_policy_acl_ip_entry_field_modify, .destroy = zebra_policy_acl_ip_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry/protocol",
+			.cbs = { .modify = zebra_policy_acl_ip_entry_field_modify, .destroy = zebra_policy_acl_ip_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry/src-port",
+			.cbs = { .modify = zebra_policy_acl_ip_entry_field_modify, .destroy = zebra_policy_acl_ip_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry/dst-port",
+			.cbs = { .modify = zebra_policy_acl_ip_entry_field_modify, .destroy = zebra_policy_acl_ip_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip/entry/action",
+			.cbs = { .modify = zebra_policy_acl_ip_entry_field_modify, .destroy = zebra_policy_acl_ip_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac",
+			.cbs = {
+				.create = zebra_policy_acl_mac_create,
+				.destroy = zebra_policy_acl_mac_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac/entry",
+			.cbs = {
+				.create = zebra_policy_acl_mac_entry_create,
+				.destroy = zebra_policy_acl_mac_entry_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac/entry/src-mac",
+			.cbs = { .modify = zebra_policy_acl_mac_entry_field_modify, .destroy = zebra_policy_acl_mac_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac/entry/dst-mac",
+			.cbs = { .modify = zebra_policy_acl_mac_entry_field_modify, .destroy = zebra_policy_acl_mac_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac/entry/vlan",
+			.cbs = { .modify = zebra_policy_acl_mac_entry_field_modify, .destroy = zebra_policy_acl_mac_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac/entry/ether-type",
+			.cbs = { .modify = zebra_policy_acl_mac_entry_field_modify, .destroy = zebra_policy_acl_mac_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac/entry/action",
+			.cbs = { .modify = zebra_policy_acl_mac_entry_field_modify, .destroy = zebra_policy_acl_mac_entry_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/class-map",
+			.cbs = {
+				.create = zebra_policy_class_map_create,
+				.destroy = zebra_policy_class_map_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/class-map/access-list",
+			.cbs = { .modify = zebra_policy_class_map_access_list_modify, .destroy = zebra_policy_class_map_access_list_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/policy-map",
+			.cbs = {
+				.create = zebra_policy_policy_map_create,
+				.destroy = zebra_policy_policy_map_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/policy-map/class-map",
+			.cbs = { .modify = zebra_policy_policy_map_class_modify, .destroy = zebra_policy_policy_map_class_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/enabled",
+			.cbs = {
+				.modify = zebra_policy_qos_enabled_modify,
+				.destroy = zebra_policy_qos_enabled_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/policer-profile",
+			.cbs = {
+				.create = zebra_policy_policer_create,
+				.destroy = zebra_policy_policer_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/policer-profile/cir",
+			.cbs = { .modify = zebra_policy_policer_field_modify, .destroy = zebra_policy_policer_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/policer-profile/cbs",
+			.cbs = { .modify = zebra_policy_policer_field_modify, .destroy = zebra_policy_policer_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/policer-profile/eir",
+			.cbs = { .modify = zebra_policy_policer_field_modify, .destroy = zebra_policy_policer_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/policer-profile/ebs",
+			.cbs = { .modify = zebra_policy_policer_field_modify, .destroy = zebra_policy_policer_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/port-shape-profile",
+			.cbs = {
+				.create = zebra_policy_shape_create,
+				.destroy = zebra_policy_shape_destroy,
+				.apply_finish = zebra_policy_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/port-shape-profile/pir",
+			.cbs = { .modify = zebra_policy_shape_pir_modify, .destroy = zebra_policy_shape_pir_destroy }
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/service-policy/input",
+			.cbs = {
+				.modify = zebra_policy_service_input_modify,
+				.destroy = zebra_policy_service_input_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/service-policy/output",
+			.cbs = {
+				.modify = zebra_policy_service_output_modify,
+				.destroy = zebra_policy_service_output_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/trust",
+			.cbs = {
+				.modify = zebra_policy_if_trust_modify,
+				.destroy = zebra_policy_if_trust_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/set-cos",
+			.cbs = {
+				.modify = zebra_policy_if_set_cos_modify,
+				.destroy = zebra_policy_if_set_cos_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-shape-profile",
+			.cbs = {
+				.modify = zebra_policy_if_shape_modify,
+				.destroy = zebra_policy_if_shape_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-policer-input",
+			.cbs = {
+				.modify = zebra_policy_if_policer_in_modify,
+				.destroy = zebra_policy_if_policer_in_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-policer-output",
+			.cbs = {
+				.modify = zebra_policy_if_policer_out_modify,
+				.destroy = zebra_policy_if_policer_out_destroy,
 			}
 		},
 		{

@@ -724,4 +724,6 @@ void zebra_switch_cli_init(void)
 	install_element(CONFIG_NODE, &no_mac_address_table_aging_time_cmd);
 	install_element(CONFIG_NODE, &mac_address_table_static_cmd);
 	install_element(CONFIG_NODE, &no_mac_address_table_static_cmd);
+
+
 }

@@ -27,6 +27,7 @@
 #include "zebra/debug.h"
 #include "zebra/kernel_netlink.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_mcast.h"
 #include "zebra/zebra_ns.h"
 #include "zebra/zebra_switch.h"
 
@@ -233,6 +234,7 @@ static bool switch_hal_bridge_ready(void)
 	if (ifindex) {
 		(void)switch_hal_link_set_state(ifindex, true);
 		zebra_fdb_bridge_ready();
+		zebra_mcast_apply_all();
 		return true;
 	}
 
@@ -274,8 +276,10 @@ static bool switch_hal_bridge_ready(void)
 		(void)switch_hal_link_set_state(ifindex, true);
 	zlog_info("SWITCH-HAL: bridge %s ifindex=%u", SWITCH_HAL_BRIDGE,
 		  ifindex);
-	if (ifindex)
+	if (ifindex) {
 		zebra_fdb_bridge_ready();
+		zebra_mcast_apply_all();
+	}
 	return ifindex != 0;
 }
 
@@ -716,6 +720,236 @@ void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,
 }
 
 /* -------------------------------------------------------------------------
+ * IGMP snooping dataplane
+ * ------------------------------------------------------------------------- */
+
+#ifndef IFLA_BRPORT_MCAST_ROUTER
+#define IFLA_BRPORT_MCAST_ROUTER 25
+#endif
+
+int zebra_switch_hal_mcast_set_global(bool enabled, bool querier,
+				      uint8_t igmp_version,
+				      uint16_t max_member)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ifinfomsg ifm;
+		char buf[NL_PKT_BUF_SIZE];
+	} req;
+	struct rtattr *linkinfo, *infodata;
+	uint32_t ifindex = zebra_switch_hal_bridge_ifindex();
+	uint8_t one = 1, zero = 0;
+
+	if (!ifindex)
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.n.nlmsg_type = RTM_NEWLINK;
+	req.ifm.ifi_family = AF_UNSPEC;
+	req.ifm.ifi_index = ifindex;
+	req.ifm.ifi_change = 0;
+
+	linkinfo = switch_hal_nest_plain(&req.n, sizeof(req), IFLA_LINKINFO);
+	if (!linkinfo)
+		return -1;
+	if (!nl_attr_put(&req.n, sizeof(req), IFLA_INFO_KIND, "bridge", 7))
+		return -1;
+	infodata = switch_hal_nest_plain(&req.n, sizeof(req), IFLA_INFO_DATA);
+	if (!infodata)
+		return -1;
+	(void)nl_attr_put8(&req.n, sizeof(req), IFLA_BR_MCAST_SNOOPING,
+			   enabled ? one : zero);
+	(void)nl_attr_put8(&req.n, sizeof(req), IFLA_BR_MCAST_QUERIER,
+			   querier ? one : zero);
+	if (igmp_version >= 2 && igmp_version <= 3)
+		(void)nl_attr_put8(&req.n, sizeof(req),
+				   IFLA_BR_MCAST_IGMP_VERSION, igmp_version);
+	if (max_member)
+		(void)nl_attr_put32(&req.n, sizeof(req),
+				    IFLA_BR_MCAST_HASH_MAX, max_member);
+	if (querier)
+		(void)nl_attr_put8(&req.n, sizeof(req),
+				   IFLA_BR_MCAST_QUERY_USE_IFADDR, one);
+	nl_attr_nest_end(&req.n, infodata);
+	nl_attr_nest_end(&req.n, linkinfo);
+
+	{
+		int ret = switch_hal_nl_talk(&req.n);
+
+		if (ret >= 0)
+			return ret;
+	}
+	switch_hal_run("ip link set dev br0 type bridge mcast_snooping %d",
+		       enabled ? 1 : 0);
+	switch_hal_run("ip link set dev br0 type bridge mcast_querier %d",
+		       querier ? 1 : 0);
+	if (igmp_version >= 2 && igmp_version <= 3)
+		switch_hal_run("ip link set dev br0 type bridge mcast_igmp_version %u",
+			       igmp_version);
+	if (max_member)
+		switch_hal_run("ip link set dev br0 type bridge mcast_hash_max %u",
+			       max_member);
+	if (querier)
+		switch_hal_run("ip link set dev br0 type bridge mcast_query_use_ifaddr 1");
+	return 0;
+}
+
+int zebra_switch_hal_mcast_set_mrouter(uint32_t port_ifindex, bool enable)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ifinfomsg ifm;
+		char buf[NL_PKT_BUF_SIZE];
+	} req;
+	struct rtattr *linkinfo, *slavedata;
+	uint32_t value = enable ? 2 : 1;
+
+	if (!port_ifindex)
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.n.nlmsg_type = RTM_NEWLINK;
+	req.ifm.ifi_family = AF_UNSPEC;
+	req.ifm.ifi_index = port_ifindex;
+	req.ifm.ifi_change = 0;
+
+	linkinfo = switch_hal_nest_plain(&req.n, sizeof(req), IFLA_LINKINFO);
+	if (!linkinfo)
+		return -1;
+	if (!nl_attr_put(&req.n, sizeof(req), IFLA_INFO_KIND, "bridge_slave",
+			 strlen("bridge_slave") + 1))
+		return -1;
+	slavedata = switch_hal_nest_plain(&req.n, sizeof(req),
+					  IFLA_INFO_SLAVE_DATA);
+	if (!slavedata)
+		return -1;
+	(void)nl_attr_put32(&req.n, sizeof(req), IFLA_BRPORT_MCAST_ROUTER,
+			    value);
+	nl_attr_nest_end(&req.n, slavedata);
+	nl_attr_nest_end(&req.n, linkinfo);
+
+	{
+		int ret = switch_hal_nl_talk(&req.n);
+		char name[IFNAMSIZ] = {0};
+
+		if (ret >= 0)
+			return ret;
+		if (if_indextoname(port_ifindex, name))
+			return switch_hal_run(
+				"ip link set dev %s type bridge_slave mcast_router %u",
+				name, value);
+		return ret;
+	}
+}
+
+static int mcast_mdb_update(uint16_t nl_type, uint32_t br_ifindex,
+			    uint32_t port_ifindex, uint16_t vid,
+			    struct in_addr group,
+			    const struct in_addr *source, bool permanent)
+{
+	struct {
+		struct nlmsghdr n;
+		struct br_port_msg bpm;
+		char buf[NL_PKT_BUF_SIZE];
+	} req;
+	struct br_mdb_entry entry;
+	struct rtattr *attrs;
+
+	if (!br_ifindex || !port_ifindex)
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct br_port_msg));
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	if (nl_type == RTM_NEWMDB)
+		req.n.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+	req.n.nlmsg_type = nl_type;
+	req.bpm.family = AF_BRIDGE;
+	req.bpm.ifindex = br_ifindex;
+
+	memset(&entry, 0, sizeof(entry));
+	entry.ifindex = port_ifindex;
+	entry.state = permanent ? MDB_PERMANENT : MDB_TEMPORARY;
+	entry.vid = vid;
+	entry.addr.proto = htons(ETH_P_IP);
+	entry.addr.u.ip4 = group.s_addr;
+
+	if (!nl_attr_put(&req.n, sizeof(req), MDBA_SET_ENTRY, &entry,
+			 sizeof(entry)))
+		return -1;
+
+	if (source) {
+		attrs = switch_hal_nest_plain(&req.n, sizeof(req),
+					      MDBA_SET_ENTRY_ATTRS);
+		if (!attrs)
+			return -1;
+		(void)nl_attr_put(&req.n, sizeof(req), MDBE_ATTR_SOURCE,
+				  source, sizeof(*source));
+		nl_attr_nest_end(&req.n, attrs);
+	}
+
+	return switch_hal_nl_talk(&req.n);
+}
+
+static int mcast_mdb_fallback(bool add, uint32_t port_ifindex, uint16_t vid,
+			      struct in_addr group,
+			      const struct in_addr *source)
+{
+	char port[IFNAMSIZ] = {0};
+	char grp[INET_ADDRSTRLEN];
+	char src[INET_ADDRSTRLEN];
+
+	if (!if_indextoname(port_ifindex, port))
+		return -1;
+	inet_ntop(AF_INET, &group, grp, sizeof(grp));
+	if (source) {
+		inet_ntop(AF_INET, source, src, sizeof(src));
+		if (add)
+			return switch_hal_run(
+				"/sbin/bridge mdb add dev br0 port %s grp %s src %s permanent vid %u",
+				port, grp, src, vid);
+		return switch_hal_run(
+			"/sbin/bridge mdb del dev br0 port %s grp %s src %s vid %u",
+			port, grp, src, vid);
+	}
+	if (add)
+		return switch_hal_run(
+			"/sbin/bridge mdb add dev br0 port %s grp %s permanent vid %u",
+			port, grp, vid);
+	return switch_hal_run(
+		"/sbin/bridge mdb del dev br0 port %s grp %s vid %u", port,
+		grp, vid);
+}
+
+int zebra_switch_hal_mcast_mdb_add(uint32_t br_ifindex, uint32_t port_ifindex,
+				   uint16_t vid, struct in_addr group,
+				   const struct in_addr *source, bool permanent)
+{
+	int ret = mcast_mdb_update(RTM_NEWMDB, br_ifindex, port_ifindex, vid,
+				   group, source, permanent);
+
+	if (ret >= 0)
+		return ret;
+	return mcast_mdb_fallback(true, port_ifindex, vid, group, source);
+}
+
+int zebra_switch_hal_mcast_mdb_del(uint32_t br_ifindex, uint32_t port_ifindex,
+				   uint16_t vid, struct in_addr group,
+				   const struct in_addr *source)
+{
+	int ret = mcast_mdb_update(RTM_DELMDB, br_ifindex, port_ifindex, vid,
+				   group, source, false);
+
+	if (ret >= 0)
+		return ret;
+	return mcast_mdb_fallback(false, port_ifindex, vid, group, source);
+}
+
+/* -------------------------------------------------------------------------
  * LACP dataplane
  * ------------------------------------------------------------------------- */
 
@@ -851,4 +1085,100 @@ int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
 	}
 
 	return 0;
+}
+
+
+#define SWITCH_HAL_DOT1X_BLOCKED_VLAN 4094
+
+static int switch_hal_dot1x_lock(const char *port, bool lock)
+{
+	uint32_t ifindex = if_nametoindex(port);
+	int ret;
+
+	if (!ifindex)
+		return -1;
+	if (lock) {
+		ret = switch_hal_run(
+			"bridge link set dev %s learning off locked on 2>/dev/null",
+			port);
+		if (ret == 0)
+			return 0;
+		/*
+		 * iproute2 < 6.x has no 'locked' keyword.  Fall back to a
+		 * dedicated blocked VLAN: unauthorised traffic is isolated
+		 * while EAPOL still reaches the local stack.
+		 */
+		return switch_hal_vlan(ifindex,
+				       SWITCH_HAL_DOT1X_BLOCKED_VLAN, true, true,
+				       true, false, 0);
+	}
+	(void)switch_hal_run(
+		"bridge link set dev %s learning on locked off 2>/dev/null",
+		port);
+	return 0;
+}
+
+int zebra_switch_hal_dot1x_apply(enum zebra_switch_hal_dot1x_op op,
+			       const struct zebra_switch_dot1x_state *st)
+{
+	const char *opname;
+
+	if (!st)
+		return -1;
+
+	switch (op) {
+	case ZEBRA_SWITCH_HAL_DOT1X_PORT_UNAUTH:
+		opname = "PORT_UNAUTH";
+		break;
+	case ZEBRA_SWITCH_HAL_DOT1X_PORT_AUTH:
+		opname = "PORT_AUTH";
+		break;
+	case ZEBRA_SWITCH_HAL_DOT1X_PORT_VLAN:
+		opname = "PORT_VLAN";
+		break;
+	case ZEBRA_SWITCH_HAL_DOT1X_FDB_ADD:
+		opname = "FDB_ADD";
+		break;
+	case ZEBRA_SWITCH_HAL_DOT1X_FDB_DEL:
+		opname = "FDB_DEL";
+		break;
+	case ZEBRA_SWITCH_HAL_DOT1X_ACL:
+		opname = "ACL";
+		break;
+	default:
+		opname = "UNKNOWN";
+		break;
+	}
+
+	zlog_debug("SWITCH-HAL: DOT1X op=%s port=%s ifindex=%u mode=%u auth=%s vlan=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+		   opname, st->port, st->ifindex, st->mode,
+		   st->authorized ? "yes" : "no", st->vlan,
+		   st->mac.octet[0], st->mac.octet[1], st->mac.octet[2],
+		   st->mac.octet[3], st->mac.octet[4], st->mac.octet[5]);
+
+	switch (op) {
+	case ZEBRA_SWITCH_HAL_DOT1X_PORT_UNAUTH:
+		return switch_hal_dot1x_lock(st->port, true);
+	case ZEBRA_SWITCH_HAL_DOT1X_PORT_AUTH:
+		return switch_hal_dot1x_lock(st->port, st->mode != 0);
+	case ZEBRA_SWITCH_HAL_DOT1X_PORT_VLAN:
+		return switch_hal_vlan(if_nametoindex(st->port), st->vlan, true,
+				       true, true, false, 0);
+	case ZEBRA_SWITCH_HAL_DOT1X_FDB_ADD:
+		return switch_hal_run(
+			"bridge fdb replace %02x:%02x:%02x:%02x:%02x:%02x dev %s master static",
+			st->mac.octet[0], st->mac.octet[1], st->mac.octet[2],
+			st->mac.octet[3], st->mac.octet[4], st->mac.octet[5],
+			st->port);
+	case ZEBRA_SWITCH_HAL_DOT1X_FDB_DEL:
+		return switch_hal_run(
+			"bridge fdb del %02x:%02x:%02x:%02x:%02x:%02x dev %s master",
+			st->mac.octet[0], st->mac.octet[1], st->mac.octet[2],
+			st->mac.octet[3], st->mac.octet[4], st->mac.octet[5],
+			st->port);
+	case ZEBRA_SWITCH_HAL_DOT1X_ACL:
+		/* v1: ACL programming is a no-op. */
+		return 0;
+	}
+	return -1;
 }

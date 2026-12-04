@@ -215,6 +215,7 @@ include staticd/subdir.am
 include bfdd/subdir.am
 include lacpd/subdir.am
 include mstpd/subdir.am
+include dot1x/subdir.am
 include lldpd/subdir.am
 include yang/subdir.am
 include yang/libyang_plugins/subdir.am

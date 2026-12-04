@@ -1,0 +1,27 @@
+#
+# dot1xd
+#
+
+if DOT1XD
+sbin_PROGRAMS += dot1x/dot1xd
+vtysh_daemons += dot1xd
+rt_enabled += --enabled dot1xd
+endif
+
+dot1x_dot1xd_SOURCES = \
+	dot1x/dot1xd_main.c \
+	dot1x/dot1xd_vty.c \
+	dot1x/dot1xd_eapol.c \
+	dot1x/dot1xd_radius.c \
+	dot1x/dot1xd_zebra.c \
+	# end
+
+dot1x_dot1xd_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+clippy_scan += \
+	dot1x/dot1xd_vty.c \
+	# end
+
+noinst_HEADERS += \
+	dot1x/dot1xd.h \
+	# end

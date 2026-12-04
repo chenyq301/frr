@@ -12,6 +12,7 @@
 
 #include "zebra/rtadv.h"
 #include "zebra/zebra_mirror.h"
+#include "zebra/zebra_switch_policy.h"
 #include "zebra_cli.h"
 #include "zebra/zebra_cli_clippy.c"
 
@@ -3462,6 +3463,62 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 			.cbs.cli_show = zebra_mirror_cli_show_session,
 		},
 		{
+			.xpath = "/frr-zebra:zebra/switch/acl/ip",
+			.cbs.cli_show = zebra_policy_cli_show_acl_ip,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/mac",
+			.cbs.cli_show = zebra_policy_cli_show_acl_mac,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/class-map",
+			.cbs.cli_show = zebra_policy_cli_show_class_map,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/policy-map",
+			.cbs.cli_show = zebra_policy_cli_show_policy_map,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/enabled",
+			.cbs.cli_show = zebra_policy_cli_show_qos_global,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/policer-profile",
+			.cbs.cli_show = zebra_policy_cli_show_policer,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/port-shape-profile",
+			.cbs.cli_show = zebra_policy_cli_show_shape,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/service-policy/input",
+			.cbs.cli_show = zebra_policy_cli_show_service_input,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/service-policy/output",
+			.cbs.cli_show = zebra_policy_cli_show_service_output,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/trust",
+			.cbs.cli_show = zebra_policy_cli_show_qos_trust,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/set-cos",
+			.cbs.cli_show = zebra_policy_cli_show_qos_set_cos,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-shape-profile",
+			.cbs.cli_show = zebra_policy_cli_show_qos_shape,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-policer-input",
+			.cbs.cli_show = zebra_policy_cli_show_qos_policer_in,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-policer-output",
+			.cbs.cli_show = zebra_policy_cli_show_qos_policer_out,
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport",
 			.cbs.cli_show = zebra_switch_cli_show_switchport,
 		},
@@ -3499,6 +3556,7 @@ void zebra_cli_init(void)
 	install_node(&link_params_node);
 	zebra_switch_cli_init();
 	zebra_mirror_cli_init();
+	zebra_policy_cli_init();
 
 	install_element(INTERFACE_NODE, &multicast_new_cmd);
 	install_element(INTERFACE_NODE, &multicast_cmd);

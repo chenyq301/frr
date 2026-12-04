@@ -25,8 +25,11 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_lacp.h"
 #include "zebra/zebra_mirror.h"
+#include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_mcast.h"
 #include "zebra/zebra_stp.h"
+#include "zebra/zebra_dot1x.h"
 #include "zebra/zebra_lldp.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
@@ -4261,8 +4264,12 @@ void zebra_if_init(void)
 	zebra_switch_show_init();
 	zebra_mirror_init();
 	zebra_mirror_show_init();
+	zebra_policy_init();
+	zebra_policy_show_init();
 	zebra_lacp_init();
 	zebra_stp_init();
+	zebra_dot1x_init();
 	zebra_fdb_init();
+	zebra_mcast_init();
 	zebra_lldp_init();
 }

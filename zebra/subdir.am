@@ -115,6 +115,8 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_evpn_mh.c \
 	zebra/zebra_neigh.c \
 	zebra/zebra_fdb.c \
+	zebra/zebra_mcast.c \
+	zebra/zebra_mcast_cli.c \
 	zebra/zebra_switchport.c \
 	zebra/zebra_switch_vlan.c \
 	zebra/zebra_switch_hal.c \
@@ -122,8 +124,11 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_mirror.c \
 	zebra/zebra_mirror_show.c \
 	zebra/zebra_mirror_hal.c \
+	zebra/zebra_switch_policy.c \
+	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_lacp.c \
 	zebra/zebra_stp.c \
+	zebra/zebra_dot1x.c \
 	zebra/zebra_lldp.c \
 	zebra/zebra_arp.c \
 	zebra/zserv.c \
@@ -144,7 +149,9 @@ clippy_scan += \
 	zebra/label_manager.c \
 	zebra/zebra_cli.c \
 	zebra/zebra_switch_show.c \
+	zebra/zebra_mcast_cli.c \
 	zebra/zebra_mirror_show.c \
+	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_arp.c \
 	# end
 
@@ -186,10 +193,13 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_srv6.h \
 	zebra/zebra_srv6_vty.h \
 	zebra/zebra_switch.h \
+	zebra/zebra_mcast.h \
 	zebra/zebra_mirror.h \
+	zebra/zebra_switch_policy.h \
 	zebra/zebra_fdb.h \
 	zebra/zebra_lacp.h \
 	zebra/zebra_stp.h \
+	zebra/zebra_dot1x.h \
 	zebra/zebra_lldp.h \
 	zebra/zebra_arp.h \
 	zebra/zebra_mroute.h \

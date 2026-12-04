@@ -15,6 +15,7 @@
 
 #include "zebra/interface.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_mcast.h"
 #include "zebra/zebra_ns.h"
 #include "zebra/zebra_switch.h"
 #include "zebra/zebra_switch_show_clippy.c"
@@ -783,6 +784,132 @@ DEFPY(clear_mac_address_table_dynamic, clear_mac_address_table_dynamic_cmd,
 	return CMD_SUCCESS;
 }
 
+
+/* -------------------------------------------------------------------------
+ * IGMP snooping show / clear
+ * ------------------------------------------------------------------------- */
+
+static const char *mcast_group_arg(struct in_addr group)
+{
+	static char buf[INET_ADDRSTRLEN];
+
+	if (!group.s_addr)
+		return NULL;
+	inet_ntop(AF_INET, &group, buf, sizeof(buf));
+	return buf;
+}
+
+DEFPY(show_igmp_snooping, show_igmp_snooping_cmd,
+      "show ip igmp snooping [json$json]",
+      SHOW_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      JSON_STR)
+{
+	zebra_mcast_show_global(vty, json);
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_igmp_snooping_vlan, show_igmp_snooping_vlan_cmd,
+      "show ip igmp snooping vlan [(1-4094)$vid] [json$json]",
+      SHOW_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      JSON_STR)
+{
+	zebra_mcast_show_vlans(vty, (int)vid, json);
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_igmp_snooping_groups, show_igmp_snooping_groups_cmd,
+      "show ip igmp snooping groups [vlan (1-4094)$vid] [group A.B.C.D$group] [detail$detail] [json$json]",
+      SHOW_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      "Multicast groups\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      "Group address\n"
+      "IPv4 multicast group address\n"
+      "Detailed output\n"
+      JSON_STR)
+{
+	zebra_mcast_show_groups(vty, (int)vid, mcast_group_arg(group),
+				!!detail, json);
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_igmp_snooping_join_groups,
+      show_igmp_snooping_join_groups_cmd,
+      "show ip igmp snooping join-groups [vlan (1-4094)$vid] [detail$detail] [json$json]",
+      SHOW_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      "Host join groups\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      "Detailed output\n"
+      JSON_STR)
+{
+	zebra_mcast_show_join_groups(vty, (int)vid, !!detail, json);
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_igmp_snooping_mrouter, show_igmp_snooping_mrouter_cmd,
+      "show ip igmp snooping mrouter [vlan (1-4094)$vid] [json$json]",
+      SHOW_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      "Multicast router ports\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      JSON_STR)
+{
+	zebra_mcast_show_mrouter(vty, (int)vid, json);
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_igmp_snooping_querier, show_igmp_snooping_querier_cmd,
+      "show ip igmp snooping querier [vlan (1-4094)$vid] [json$json]",
+      SHOW_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      "IGMP snooping querier\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      JSON_STR)
+{
+	zebra_mcast_show_querier(vty, (int)vid, json);
+	return CMD_SUCCESS;
+}
+
+DEFPY(clear_igmp_snooping_groups, clear_igmp_snooping_groups_cmd,
+      "clear ip igmp snooping groups [vlan (1-4094)$vid] [group A.B.C.D$group] [interface IFNAME$ifname]",
+      CLEAR_STR
+      "IP information\n"
+      "IGMP information\n"
+      "IGMP snooping\n"
+      "Multicast groups\n"
+      "VLAN\n"
+      "VLAN identifier\n"
+      "Group address\n"
+      "IPv4 multicast group address\n"
+      "Interface\n"
+      "Interface name\n")
+{
+	(void)zebra_mcast_clear_dynamic(vty, (int)vid,
+					mcast_group_arg(group), ifname);
+	return CMD_SUCCESS;
+}
+
 void zebra_switch_show_init(void)
 {
 	install_element(VIEW_NODE, &show_switchport_interface_cmd);
@@ -791,5 +918,16 @@ void zebra_switch_show_init(void)
 	install_element(VIEW_NODE, &show_mac_address_table_count_cmd);
 	install_element(VIEW_NODE, &show_mac_address_table_aging_time_cmd);
 	install_element(ENABLE_NODE, &clear_mac_address_table_dynamic_cmd);
+
+	install_element(VIEW_NODE, &show_igmp_snooping_cmd);
+	install_element(VIEW_NODE, &show_igmp_snooping_vlan_cmd);
+	install_element(VIEW_NODE, &show_igmp_snooping_groups_cmd);
+	install_element(VIEW_NODE, &show_igmp_snooping_join_groups_cmd);
+	install_element(VIEW_NODE, &show_igmp_snooping_mrouter_cmd);
+	install_element(VIEW_NODE, &show_igmp_snooping_querier_cmd);
+	install_element(ENABLE_NODE, &clear_igmp_snooping_groups_cmd);
+
+	zebra_mcast_cli_init();
+
 	hook_register(zebra_if_extra_info, zebra_switch_if_extra_info);
 }

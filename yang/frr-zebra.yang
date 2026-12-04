@@ -2285,6 +2285,74 @@ module frr-zebra {
         }
       }
 
+      container service-policy {
+        description
+          "Dataplane policy-map binding for this interface.";
+
+        leaf input {
+          type string {
+            length "1..32";
+          }
+          description
+            "Policy-map applied to ingress traffic.";
+        }
+
+        leaf output {
+          type string {
+            length "1..32";
+          }
+          description
+            "Policy-map applied to egress traffic.";
+        }
+      }
+
+      container qos {
+        description
+          "Per-interface QoS configuration.";
+
+        leaf trust {
+          type enumeration {
+            enum port;
+            enum cos;
+            enum dscp;
+          }
+          description
+            "Ingress trust mode.";
+        }
+
+        leaf set-cos {
+          type uint8 {
+            range "0..7";
+          }
+          description
+            "Port default CoS, used when trust is port.";
+        }
+
+        leaf port-shape-profile {
+          type string {
+            length "1..32";
+          }
+          description
+            "Egress port shaper profile.";
+        }
+
+        leaf port-policer-input {
+          type string {
+            length "1..32";
+          }
+          description
+            "Ingress port policer profile.";
+        }
+
+        leaf port-policer-output {
+          type string {
+            length "1..32";
+          }
+          description
+            "Egress port policer profile.";
+        }
+      }
+
       container link-params {
         presence "Activates link parameters on this interface.";
         description
@@ -3286,6 +3354,204 @@ module frr-zebra {
               description
                 "Destination (monitor) interface name.";
             }
+          }
+        }
+      }
+
+      container acl {
+        description
+          "Dataplane ACL configuration (Centec-style).";
+
+        list ip {
+          key "name";
+          description
+            "IPv4 ACL.";
+
+          leaf name {
+            type string {
+              length "1..32";
+            }
+          }
+
+          list entry {
+            key "seq";
+            description
+              "IPv4 ACL entry.";
+
+            leaf seq {
+              type uint16 {
+                range "1..65535";
+              }
+            }
+            leaf action {
+              type enumeration {
+                enum permit;
+                enum deny;
+              }
+            }
+            leaf src-ip {
+              type string;
+              description
+                "Source prefix or any.";
+            }
+            leaf dst-ip {
+              type string;
+              description
+                "Destination prefix or any.";
+            }
+            leaf protocol {
+              type string;
+              description
+                "tcp, udp, icmp, or protocol number.";
+            }
+            leaf src-port {
+              type uint16 {
+                range "0..65535";
+              }
+            }
+            leaf dst-port {
+              type uint16 {
+                range "0..65535";
+              }
+            }
+          }
+        }
+
+        list mac {
+          key "name";
+          description
+            "MAC ACL.";
+
+          leaf name {
+            type string {
+              length "1..32";
+            }
+          }
+
+          list entry {
+            key "seq";
+            description
+              "MAC ACL entry.";
+
+            leaf seq {
+              type uint16 {
+                range "1..65535";
+              }
+            }
+            leaf action {
+              type enumeration {
+                enum permit;
+                enum deny;
+              }
+            }
+            leaf src-mac {
+              type string;
+              description
+                "Source MAC address.";
+            }
+            leaf dst-mac {
+              type string;
+              description
+                "Destination MAC address.";
+            }
+            leaf vlan {
+              type uint16 {
+                range "1..4094";
+              }
+            }
+            leaf ether-type {
+              type uint16 {
+                range "1536..65535";
+              }
+            }
+          }
+        }
+
+        list class-map {
+          key "name";
+          description
+            "ACL class map.";
+
+          leaf name {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf access-list {
+            type string {
+              length "1..32";
+            }
+          }
+        }
+
+        list policy-map {
+          key "name";
+          description
+            "Policy map.";
+
+          leaf name {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf class-map {
+            type string {
+              length "1..32";
+            }
+          }
+        }
+      }
+
+      container qos {
+        description
+          "Global QoS configuration (Centec-style subset).";
+
+        leaf enabled {
+          type boolean;
+          default "true";
+        }
+
+        list policer-profile {
+          key "name";
+          description
+            "Policer profile.";
+
+          leaf name {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf cir {
+            type uint32;
+            units "kbps";
+          }
+          leaf cbs {
+            type uint32;
+            units "bytes";
+          }
+          leaf eir {
+            type uint32;
+            units "kbps";
+          }
+          leaf ebs {
+            type uint32;
+            units "bytes";
+          }
+        }
+
+        list port-shape-profile {
+          key "name";
+          description
+            "Port shaper profile.";
+
+          leaf name {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf pir {
+            type uint32;
+            units "kbps";
           }
         }
       }

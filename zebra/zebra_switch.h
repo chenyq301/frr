@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <net/if.h>
+#include <netinet/in.h>
 
 #include "bitfield.h"
 
@@ -84,6 +85,27 @@ struct zebra_switch_stp_state {
 	bool topology_change;
 };
 
+enum zebra_switch_hal_dot1x_op {
+	ZEBRA_SWITCH_HAL_DOT1X_PORT_UNAUTH,
+	ZEBRA_SWITCH_HAL_DOT1X_PORT_AUTH,
+	ZEBRA_SWITCH_HAL_DOT1X_PORT_VLAN,
+	ZEBRA_SWITCH_HAL_DOT1X_FDB_ADD,
+	ZEBRA_SWITCH_HAL_DOT1X_FDB_DEL,
+	ZEBRA_SWITCH_HAL_DOT1X_ACL,
+};
+
+struct zebra_switch_dot1x_state {
+	char port[IFNAMSIZ];
+	uint32_t ifindex;
+	uint8_t mode;
+	bool authorized;
+	uint16_t session_count;
+	uint16_t vlan;
+	struct ethaddr mac;
+	char acl[64];
+	uint8_t acl_dir;
+};
+
 enum zebra_switch_hal_lacp_op {
 	ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE,
 	ZEBRA_SWITCH_HAL_LACP_GROUP_DELETE,
@@ -146,6 +168,11 @@ void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,
 int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
 			       const struct zebra_switch_stp_state *st);
 
+/* 802.1X dataplane programming. */
+int zebra_switch_hal_dot1x_apply(
+	enum zebra_switch_hal_dot1x_op op,
+	const struct zebra_switch_dot1x_state *st);
+
 /* L2 FDB dataplane programming. */
 uint32_t zebra_switch_hal_bridge_ifindex(void);
 int zebra_switch_hal_fdb_ageing_time(uint32_t seconds);
@@ -153,6 +180,21 @@ int zebra_switch_hal_fdb_flush(uint32_t ifindex, uint16_t vlan,
 			       bool dynamic_only);
 int zebra_switch_hal_fdb_delete(uint32_t ifindex, uint16_t vlan,
 				const struct ethaddr *mac);
+
+/* IGMP snooping dataplane programming. */
+int zebra_switch_hal_mcast_set_global(bool enabled, bool querier,
+				      uint8_t igmp_version,
+				      uint16_t max_member);
+int zebra_switch_hal_mcast_set_mrouter(uint32_t port_ifindex, bool enable);
+int zebra_switch_hal_mcast_mdb_add(uint32_t br_ifindex,
+				   uint32_t port_ifindex, uint16_t vid,
+				   struct in_addr group,
+				   const struct in_addr *source,
+				   bool permanent);
+int zebra_switch_hal_mcast_mdb_del(uint32_t br_ifindex,
+				   uint32_t port_ifindex, uint16_t vid,
+				   struct in_addr group,
+				   const struct in_addr *source);
 
 /* LACP dataplane programming. */
 int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,

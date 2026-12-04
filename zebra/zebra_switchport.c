@@ -14,6 +14,7 @@
 
 #include "zebra/interface.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_mcast.h"
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch.h"
 #include "zebra/zebra_lldp.h"
@@ -207,6 +208,7 @@ static int switchport_commit(struct interface *ifp,
 	/* Membership of one or more VLANs might have changed. */
 	zebra_switch_vlan_members_update_all();
 	zebra_lldp_port_update(ifp);
+	zebra_mcast_apply_all();
 
 	return 0;
 }
