@@ -118,6 +118,12 @@ static bool radius_pkt_add_msg_auth(struct radius_pkt *pkt, const char *key)
 	if (!radius_pkt_add(pkt, RADIUS_ATTR_MESSAGE_AUTHENTICATOR, zero,
 			    sizeof(zero)))
 		return false;
+	/* The RADIUS Length field must be final before HMAC calculation. */
+	{
+		uint16_t netlen = htons(pkt->len);
+
+		memcpy(pkt->buf + 2, &netlen, sizeof(netlen));
+	}
 	hmac_md5(pkt->buf, pkt->len, (unsigned char *)key, strlen(key),
 		 digest);
 	memcpy(pkt->buf + off + 2, digest, sizeof(digest));
@@ -171,7 +177,8 @@ static int radius_send_raw(const struct radius_pkt *pkt, uint16_t port)
 		      (struct sockaddr *)&dst, sizeof(dst));
 }
 
-static bool radius_verify_msg_auth(const uint8_t *buf, size_t len)
+static bool radius_verify_msg_auth(const uint8_t *buf, size_t len,
+				   const uint8_t *request_auth)
 {
 	uint8_t copy[DOT1X_MAX_RADIUS_LEN];
 	uint8_t digest[16];
@@ -180,6 +187,8 @@ static bool radius_verify_msg_auth(const uint8_t *buf, size_t len)
 	if (len > sizeof(copy))
 		return false;
 	memcpy(copy, buf, len);
+	/* RFC 3579: for responses, HMAC uses the Request Authenticator. */
+	memcpy(copy + 4, request_auth, 16);
 	while (off + 2 <= len) {
 		uint8_t type = copy[off];
 		uint8_t alen = copy[off + 1];
@@ -367,10 +376,14 @@ static void radius_handle_response(const uint8_t *buf, size_t len)
 	sess = radius_find_session(id);
 	if (!sess)
 		return;
-	if (!radius_verify_response(buf, len, sess->radius_auth) ||
-	    !radius_verify_msg_auth(buf, len)) {
-		sess->port->radius_invalid++;
-		return;
+	{
+		bool ra_ok = radius_verify_response(buf, len, sess->radius_auth);
+		bool ma_ok = radius_verify_msg_auth(buf, len, sess->radius_auth);
+
+		if (!ra_ok || !ma_ok) {
+			sess->port->radius_invalid++;
+			return;
+		}
 	}
 
 	while (off + 2 <= len) {
