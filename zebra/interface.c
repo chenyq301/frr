@@ -23,6 +23,8 @@
 #include "zebra_ns.h"
 #include "zebra_vrf.h"
 #include "zebra/interface.h"
+#include "zebra/zebra_lacp.h"
+#include "zebra/zebra_stp.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/zebra_router.h"
@@ -177,6 +179,8 @@ static int if_zebra_new_hook(struct interface *ifp)
 
 	ifp->info = zebra_if;
 
+	zebra_switch_if_init(ifp, zebra_if);
+
 	return 0;
 }
 
@@ -263,6 +267,8 @@ static int if_zebra_delete_hook(struct interface *ifp)
 		XFREE(MTYPE_ZIF_DESC, zebra_if->desc);
 
 		event_cancel(&zebra_if->speed_update);
+
+		zebra_switch_if_fini(ifp, zebra_if);
 
 		XFREE(MTYPE_ZINFO, zebra_if);
 	}
@@ -2635,15 +2641,22 @@ static void ifs_dump_brief_vty(struct vty *vty, struct vrf *vrf)
 
 	FOR_ALL_INTERFACES (vrf, ifp) {
 		bool first_pfx_printed = false;
+		char l2mode[16];
+		char l2detail[128];
 
 		if (print_header) {
-			vty_out(vty, "%-16s%-8s%-16s%s\n", "Interface",
-				"Status", "VRF", "Addresses");
-			vty_out(vty, "%-16s%-8s%-16s%s\n", "---------",
-				"------", "---", "---------");
+			vty_out(vty, "%-16s%-8s%-16s%-10s%-40s%s\n",
+				"Interface", "Status", "VRF", "L2 Mode",
+				"L2 Details", "Addresses");
+			vty_out(vty, "%-16s%-8s%-16s%-10s%-40s%s\n",
+				"---------", "------", "---", "-------",
+				"----------", "---------");
 			print_header = false; /* We have at least 1 iface */
 		}
 		zebra_if = ifp->info;
+
+		zebra_switch_if_brief_vty(ifp, l2mode, sizeof(l2mode), l2detail,
+					  sizeof(l2detail));
 
 		vty_out(vty, "%-16s", ifp->name);
 
@@ -2652,7 +2665,7 @@ static void ifs_dump_brief_vty(struct vty *vty, struct vrf *vrf)
 		else
 			vty_out(vty, "%-8s", "down");
 
-		vty_out(vty, "%-16s", vrf->name);
+		vty_out(vty, "%-16s%-10s%-40s", vrf->name, l2mode, l2detail);
 
 		for (rn = route_top(zebra_if->ipv4_subnets); rn;
 		     rn = route_next(rn)) {
@@ -2668,7 +2681,7 @@ static void ifs_dump_brief_vty(struct vty *vty, struct vrf *vrf)
 					if (first_pfx_printed) {
 						/* padding to prepare row only
 						 * for ip addr */
-						vty_out(vty, "%-40s", "");
+						vty_out(vty, "%-90s", "");
 						if (list_size > 1)
 							vty_out(vty, "+ ");
 						vty_out(vty, "%pFX\n", p);
@@ -2694,7 +2707,7 @@ static void ifs_dump_brief_vty(struct vty *vty, struct vrf *vrf)
 			    (connected->address->family == AF_INET6)) {
 				p = connected->address;
 				if (first_pfx_printed) {
-					vty_out(vty, "%-40s", "");
+					vty_out(vty, "%-90s", "");
 					if (v6_list_size > 1)
 						vty_out(vty, "+ ");
 					vty_out(vty, "%pFX\n", p);
@@ -2728,6 +2741,8 @@ static void ifs_dump_brief_vty_json(json_object *json, struct vrf *vrf)
 		json_object_string_add(json_if, "status",
 				       if_is_up(ifp) ? "up" : "down");
 		json_object_string_add(json_if, "vrfName", vrf->name);
+
+		zebra_switch_if_brief_json(json_if, ifp);
 
 		json_addrs = json_object_new_array();
 		json_object_object_add(json_if, "addresses", json_addrs);
@@ -4215,4 +4230,9 @@ void zebra_if_init(void)
 
 	install_element(ENABLE_NODE, &show_interface_desc_cmd);
 	install_element(ENABLE_NODE, &show_interface_desc_vrf_all_cmd);
+
+	zebra_switch_vlan_init();
+	zebra_switch_show_init();
+	zebra_lacp_init();
+	zebra_stp_init();
 }

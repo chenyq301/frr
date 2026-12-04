@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Zebra switchport / VLAN support.
+ */
+
+#ifndef _ZEBRA_SWITCH_H
+#define _ZEBRA_SWITCH_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <net/if.h>
+
+#include "bitfield.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ZEBRA_SWITCH_VLAN_MIN 1
+#define ZEBRA_SWITCH_VLAN_MAX 4094
+
+struct interface;
+struct json_object;
+struct vty;
+struct zebra_if;
+struct nb_cb_create_args;
+struct nb_cb_destroy_args;
+struct nb_cb_modify_args;
+
+enum zebra_switchport_mode {
+	ZEBRA_SWITCHPORT_MODE_ACCESS = 0,
+	ZEBRA_SWITCHPORT_MODE_TRUNK = 1,
+};
+
+struct zebra_switchport {
+	bool enabled;
+	enum zebra_switchport_mode mode;
+	uint16_t access_vlan; /* default VLAN 1 */
+	uint16_t native_vlan; /* 0 means unset, CLI name is pvlan */
+	bitfield_t trunk_allow;
+};
+
+enum zebra_switch_hal_port_op {
+	ZEBRA_SWITCH_HAL_PORT_ENABLE,
+	ZEBRA_SWITCH_HAL_PORT_DISABLE,
+	ZEBRA_SWITCH_HAL_PORT_MODE,
+	ZEBRA_SWITCH_HAL_ACCESS_VLAN,
+	ZEBRA_SWITCH_HAL_TRUNK_ALLOW_ADD,
+	ZEBRA_SWITCH_HAL_TRUNK_ALLOW_DEL,
+	ZEBRA_SWITCH_HAL_TRUNK_NATIVE_VLAN,
+	ZEBRA_SWITCH_HAL_TRUNK_CLEAR,
+};
+
+enum zebra_switch_hal_vlan_op {
+	ZEBRA_SWITCH_HAL_VLAN_CREATE,
+	ZEBRA_SWITCH_HAL_VLAN_DELETE,
+};
+
+enum zebra_switch_hal_svi_op {
+	ZEBRA_SWITCH_HAL_SVI_CREATE,
+	ZEBRA_SWITCH_HAL_SVI_DELETE,
+	ZEBRA_SWITCH_HAL_SVI_MEMBERS_UPDATE,
+};
+
+enum zebra_switch_hal_stp_op {
+	ZEBRA_SWITCH_HAL_STP_PORT_VLAN_STATE,
+	ZEBRA_SWITCH_HAL_STP_FDB_FLUSH,
+	ZEBRA_SWITCH_HAL_STP_AGEING_TIME,
+	ZEBRA_SWITCH_HAL_STP_BRIDGE_STATE,
+};
+
+struct zebra_switch_stp_state {
+	char bridge[IFNAMSIZ];
+	char port[IFNAMSIZ];
+	uint32_t ifindex;
+	uint16_t vlan;
+	uint16_t mstid;
+	uint8_t role;
+	uint8_t state;
+	bool edge;
+	bool p2p;
+	bool topology_change;
+};
+
+enum zebra_switch_hal_lacp_op {
+	ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE,
+	ZEBRA_SWITCH_HAL_LACP_GROUP_DELETE,
+	ZEBRA_SWITCH_HAL_LACP_GROUP_UP,
+	ZEBRA_SWITCH_HAL_LACP_GROUP_DOWN,
+	ZEBRA_SWITCH_HAL_LACP_MEMBER_ADD,
+	ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL,
+	ZEBRA_SWITCH_HAL_LACP_MEMBER_UPDATE,
+};
+
+/* switchport state */
+void zebra_switchport_init(struct zebra_switchport *cfg);
+void zebra_switchport_fini(struct zebra_switchport *cfg);
+const char *zebra_switchport_mode_str(enum zebra_switchport_mode mode);
+bool zebra_switchport_vlan_contains(const struct zebra_switchport *cfg,
+				    uint16_t vlan_id);
+void zebra_switchport_vlans_string(const struct zebra_switchport *cfg,
+				   char *buf, size_t len);
+
+int zebra_switchport_enable(struct interface *ifp, bool enable);
+int zebra_switchport_set_mode(struct interface *ifp,
+			      enum zebra_switchport_mode mode);
+int zebra_switchport_set_access_vlan(struct interface *ifp, uint16_t vlan_id);
+int zebra_switchport_set_trunk_allow(struct interface *ifp, uint16_t vlan_id,
+				     bool add);
+int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
+					   uint16_t vlan_id, bool set);
+int zebra_switchport_clear_trunk(struct interface *ifp);
+
+/* switch VLAN database and SVI helpers */
+void zebra_switch_vlan_init(void);
+void zebra_switch_vlan_fini(void);
+bool zebra_switch_vlan_exists(uint16_t vlan_id);
+int zebra_switch_vlan_add(uint16_t vlan_id);
+int zebra_switch_vlan_del(uint16_t vlan_id);
+void zebra_switch_vlan_members_string(uint16_t vlan_id, char *buf, size_t len);
+void zebra_switch_vlan_members_update_all(void);
+
+bool zebra_switch_svi_parse(const char *ifname, uint16_t *vlan_id);
+bool zebra_switch_svi_name(uint16_t vlan_id, char *buf, size_t len);
+bool zebra_switch_svi_exists(uint16_t vlan_id);
+struct interface *zebra_switch_interface_lookup(const char *ifname);
+
+/* interface integration */
+void zebra_switch_if_init(struct interface *ifp, struct zebra_if *zif);
+void zebra_switch_if_fini(struct interface *ifp, struct zebra_if *zif);
+
+/* HAL adaptation */
+int zebra_switch_hal_port_apply(const struct interface *ifp,
+				const struct zebra_switchport *cfg,
+				enum zebra_switch_hal_port_op op,
+				uint16_t vlan_id);
+void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
+				 uint16_t vlan_id);
+void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,
+				const struct interface *ifp, uint16_t vlan_id,
+				const char *members);
+
+/* STP/RSTP/MSTP dataplane programming. */
+int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
+			       const struct zebra_switch_stp_state *st);
+
+/* LACP dataplane programming. */
+int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,
+				const char *group, const char *member,
+				uint32_t ifindex, bool enabled,
+				uint8_t actor_state, uint8_t partner_state,
+				const uint8_t local_sysid[6],
+				const uint8_t remote_sysid[6]);
+
+/* show helpers */
+void zebra_switch_if_brief_vty(const struct interface *ifp, char *mode,
+			       size_t mode_len, char *detail,
+			       size_t detail_len);
+void zebra_switch_if_brief_json(struct json_object *json_if,
+				const struct interface *ifp);
+void zebra_switch_show_init(void);
+
+/* northbound callbacks */
+int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_switchport_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_switchport_mode_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_switchport_mode_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_switchport_access_vlan_modify(
+	struct nb_cb_modify_args *args);
+int lib_interface_zebra_switchport_access_vlan_destroy(
+	struct nb_cb_destroy_args *args);
+int lib_interface_zebra_switchport_trunk_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_switchport_trunk_destroy(
+	struct nb_cb_destroy_args *args);
+int lib_interface_zebra_switchport_trunk_native_vlan_modify(
+	struct nb_cb_modify_args *args);
+int lib_interface_zebra_switchport_trunk_native_vlan_destroy(
+	struct nb_cb_destroy_args *args);
+int lib_interface_zebra_switchport_trunk_allow_vlan_create(
+	struct nb_cb_create_args *args);
+int lib_interface_zebra_switchport_trunk_allow_vlan_destroy(
+	struct nb_cb_destroy_args *args);
+
+int zebra_switch_vlan_create(struct nb_cb_create_args *args);
+int zebra_switch_vlan_destroy(struct nb_cb_destroy_args *args);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _ZEBRA_SWITCH_H */

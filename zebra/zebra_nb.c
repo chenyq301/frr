@@ -1255,6 +1255,55 @@ const struct frr_yang_module_info frr_zebra_info = {
 			}
 		},
 		{
+			.xpath = "/frr-zebra:zebra/switch/vlan",
+			.cbs = {
+				.create = zebra_switch_vlan_create,
+				.destroy = zebra_switch_vlan_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport",
+			.cbs = {
+				.create = lib_interface_zebra_switchport_create,
+				.destroy = lib_interface_zebra_switchport_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/mode",
+			.cbs = {
+				.modify = lib_interface_zebra_switchport_mode_modify,
+				.destroy = lib_interface_zebra_switchport_mode_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/access-vlan",
+			.cbs = {
+				.modify = lib_interface_zebra_switchport_access_vlan_modify,
+				.destroy = lib_interface_zebra_switchport_access_vlan_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/trunk",
+			.cbs = {
+				.create = lib_interface_zebra_switchport_trunk_create,
+				.destroy = lib_interface_zebra_switchport_trunk_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/trunk/native-vlan",
+			.cbs = {
+				.modify = lib_interface_zebra_switchport_trunk_native_vlan_modify,
+				.destroy = lib_interface_zebra_switchport_trunk_native_vlan_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/trunk/allow-vlan",
+			.cbs = {
+				.create = lib_interface_zebra_switchport_trunk_allow_vlan_create,
+				.destroy = lib_interface_zebra_switchport_trunk_allow_vlan_destroy,
+			}
+		},
+		{
 			.xpath = NULL,
 		},
 	}

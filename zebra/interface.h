@@ -21,6 +21,7 @@
 #include "zebra/zebra_nhg_private.h"
 #include "zebra/zebra_router.h"
 #include "zebra/rtadv.h"
+#include "zebra/zebra_switch.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -215,6 +216,9 @@ struct zebra_if {
 
 	/* The description of the interface */
 	char *desc;
+
+	/* Layer 2 switchport configuration */
+	struct zebra_switchport switchport;
 };
 
 DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, json_object *json_if, struct interface *ifp),

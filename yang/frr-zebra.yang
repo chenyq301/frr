@@ -2230,6 +2230,61 @@ module frr-zebra {
         description
           "Link bandwidth informational parameter, in megabits.";
       }
+
+      container switchport {
+        presence "Enable Layer 2 switchport mode on this interface.";
+
+        leaf mode {
+          type enumeration {
+            enum access;
+            enum trunk;
+          }
+          description
+            "Switchport mode. The default is access.";
+        }
+
+        leaf access-vlan {
+          type uint16 {
+            range "1..4094";
+          }
+          description
+            "Access VLAN / PVID. The default is VLAN 1.";
+        }
+
+        container trunk {
+          presence "Trunk-specific configuration.";
+          description
+            "Trunk attributes are only valid when switchport mode is trunk.";
+
+          must "../mode = 'trunk'" {
+            error-message
+              "Trunk attributes require 'switchport mode trunk'.";
+          }
+
+          leaf native-vlan {
+            type uint16 {
+              range "1..4094";
+            }
+            description
+              "Trunk native VLAN. The CLI name is 'switchport trunk pvlan'.";
+          }
+
+          list allow-vlan {
+            key "vlan-id";
+            description
+              "VLANs allowed on the trunk port.";
+
+            leaf vlan-id {
+              type uint16 {
+                range "1..4094";
+              }
+              description
+                "Allowed VLAN identifier.";
+            }
+          }
+        }
+      }
+
       container link-params {
         presence "Activates link parameters on this interface.";
         description
@@ -3159,6 +3214,26 @@ module frr-zebra {
        description
         "IPv6 forwarding status.";
     }
+
+    container switch {
+      description
+        "Switch global configuration.";
+
+      list vlan {
+        key "vlan-id";
+        description
+          "VLAN database.";
+
+        leaf vlan-id {
+          type uint16 {
+            range "1..4094";
+          }
+          description
+            "VLAN identifier.";
+        }
+      }
+    }
+
     leaf workqueue-hold-timer {
       type uint32 {
         range "0..10000";

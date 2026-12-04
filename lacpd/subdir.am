@@ -1,0 +1,26 @@
+#
+# lacpd
+#
+
+if LACPD
+sbin_PROGRAMS += lacpd/lacpd
+vtysh_daemons += lacpd
+rt_enabled += --enabled lacpd
+endif
+
+lacpd_lacpd_SOURCES = \
+	lacpd/lacpd.c \
+	lacpd/lacp_proto.c \
+	lacpd/lacpd_vty.c \
+	# end
+
+lacpd_lacpd_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+clippy_scan += \
+	lacpd/lacpd_vty.c \
+	# end
+
+noinst_HEADERS += \
+	lacpd/lacpd.h \
+	lacpd/lacp_proto.h \
+	# end

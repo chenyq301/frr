@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Zebra switch VLAN database and VLAN interface helpers.
+ */
+
+#include <zebra.h>
+
+#include "if.h"
+#include "log.h"
+#include "northbound.h"
+#include "vrf.h"
+#include "yang.h"
+
+#include "zebra/interface.h"
+#include "zebra/zebra_switch.h"
+
+static bitfield_t zebra_switch_vlans;
+static bool zebra_switch_vlans_inited;
+
+void zebra_switch_vlan_init(void)
+{
+	if (zebra_switch_vlans_inited)
+		return;
+
+	bf_init(zebra_switch_vlans, ZEBRA_SWITCH_VLAN_MAX + 1);
+	bf_set_bit(zebra_switch_vlans, ZEBRA_SWITCH_VLAN_MIN);
+	zebra_switch_vlans_inited = true;
+}
+
+void zebra_switch_vlan_fini(void)
+{
+	if (!zebra_switch_vlans_inited)
+		return;
+
+	bf_free(zebra_switch_vlans);
+	zebra_switch_vlans_inited = false;
+}
+
+bool zebra_switch_vlan_exists(uint16_t vlan_id)
+{
+	if (vlan_id < ZEBRA_SWITCH_VLAN_MIN ||
+	    vlan_id > ZEBRA_SWITCH_VLAN_MAX)
+		return false;
+
+	/* VLAN 1 is always present and cannot be removed. */
+	if (vlan_id == ZEBRA_SWITCH_VLAN_MIN)
+		return true;
+
+	if (!zebra_switch_vlans_inited)
+		return false;
+
+	return !!bf_test_index(zebra_switch_vlans, vlan_id);
+}
+
+int zebra_switch_vlan_add(uint16_t vlan_id)
+{
+	if (vlan_id < ZEBRA_SWITCH_VLAN_MIN ||
+	    vlan_id > ZEBRA_SWITCH_VLAN_MAX)
+		return -EINVAL;
+
+	if (vlan_id == ZEBRA_SWITCH_VLAN_MIN)
+		return 0;
+
+	if (!zebra_switch_vlans_inited)
+		return -ENODEV;
+
+	if (bf_test_index(zebra_switch_vlans, vlan_id))
+		return 0;
+
+	bf_set_bit(zebra_switch_vlans, vlan_id);
+	zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_CREATE, vlan_id);
+
+	return 0;
+}
+
+int zebra_switch_vlan_del(uint16_t vlan_id)
+{
+	if (vlan_id == ZEBRA_SWITCH_VLAN_MIN)
+		return -EPERM;
+
+	if (!zebra_switch_vlan_exists(vlan_id))
+		return 0;
+
+	bf_release_index(zebra_switch_vlans, vlan_id);
+	zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_DELETE, vlan_id);
+
+	return 0;
+}
+
+bool zebra_switch_svi_name(uint16_t vlan_id, char *buf, size_t len)
+{
+	if (!buf || !len || vlan_id < ZEBRA_SWITCH_VLAN_MIN ||
+	    vlan_id > ZEBRA_SWITCH_VLAN_MAX)
+		return false;
+
+	snprintf(buf, len, "vlan%u", vlan_id);
+	return true;
+}
+
+bool zebra_switch_svi_parse(const char *ifname, uint16_t *vlan_id)
+{
+	const char *p;
+	uint32_t vid = 0;
+
+	if (!ifname || strncmp(ifname, "vlan", 4) != 0)
+		return false;
+
+	p = ifname + 4;
+	if (!*p)
+		return false;
+
+	for (; *p; p++) {
+		if (!isdigit((unsigned char)*p))
+			return false;
+
+		vid = vid * 10 + (uint32_t)(*p - '0');
+		if (vid > ZEBRA_SWITCH_VLAN_MAX)
+			return false;
+	}
+
+	if (vid < ZEBRA_SWITCH_VLAN_MIN)
+		return false;
+
+	if (vlan_id)
+		*vlan_id = (uint16_t)vid;
+
+	return true;
+}
+
+bool zebra_switch_svi_exists(uint16_t vlan_id)
+{
+	char ifname[IFNAMSIZ];
+
+	if (!zebra_switch_svi_name(vlan_id, ifname, sizeof(ifname)))
+		return false;
+
+	return zebra_switch_interface_lookup(ifname) != NULL;
+}
+
+struct interface *zebra_switch_interface_lookup(const char *ifname)
+{
+	struct interface *ifp;
+	struct vrf *vrf;
+
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		ifp = if_lookup_by_name_vrf(ifname, vrf);
+		if (ifp)
+			return ifp;
+	}
+
+	return NULL;
+}
+
+static void members_append(char *buf, size_t len, const char *name)
+{
+	size_t used;
+
+	if (!buf || !len)
+		return;
+
+	used = strlen(buf);
+	if (used >= len - 1)
+		return;
+
+	if (used)
+		strlcat(buf, ",", len);
+	strlcat(buf, name, len);
+}
+
+void zebra_switch_vlan_members_string(uint16_t vlan_id, char *buf, size_t len)
+{
+	struct interface *ifp;
+	struct vrf *vrf;
+
+	if (!buf || !len)
+		return;
+	buf[0] = '\0';
+
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		FOR_ALL_INTERFACES (vrf, ifp) {
+			struct zebra_if *zif = ifp->info;
+
+			if (!zif)
+				continue;
+
+			if (zebra_switchport_vlan_contains(&zif->switchport,
+							   vlan_id))
+				members_append(buf, len, ifp->name);
+		}
+	}
+}
+
+void zebra_switch_vlan_members_update_all(void)
+{
+	char members[512];
+	char ifname[IFNAMSIZ];
+
+	for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
+	     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++) {
+		if (!zebra_switch_vlan_exists(vid))
+			continue;
+
+		if (!zebra_switch_svi_name(vid, ifname, sizeof(ifname)))
+			continue;
+
+		if (!zebra_switch_interface_lookup(ifname))
+			continue;
+
+		zebra_switch_vlan_members_string(vid, members, sizeof(members));
+		zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_MEMBERS_UPDATE,
+					   NULL, vid, members);
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * Northbound callbacks
+ * ------------------------------------------------------------------------- */
+
+int zebra_switch_vlan_create(struct nb_cb_create_args *args)
+{
+	uint16_t vlan_id;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
+	(void)zebra_switch_vlan_add(vlan_id);
+
+	return NB_OK;
+}
+
+int zebra_switch_vlan_destroy(struct nb_cb_destroy_args *args)
+{
+	uint16_t vlan_id;
+
+	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
+
+	if (args->event == NB_EV_VALIDATE) {
+		if (vlan_id == ZEBRA_SWITCH_VLAN_MIN) {
+			snprintf(args->errmsg, args->errmsg_len,
+				 "VLAN %u is the default VLAN and cannot be deleted",
+				 vlan_id);
+			return NB_ERR_VALIDATION;
+		}
+
+		if (zebra_switch_svi_exists(vlan_id)) {
+			char ifname[IFNAMSIZ];
+
+			zebra_switch_svi_name(vlan_id, ifname, sizeof(ifname));
+			snprintf(args->errmsg, args->errmsg_len,
+				 "VLAN %u is used by L3 interface %s; delete the VLAN interface first (no interface vlan %u)",
+				 vlan_id, ifname, vlan_id);
+			return NB_ERR_VALIDATION;
+		}
+	}
+
+	if (args->event == NB_EV_APPLY)
+		(void)zebra_switch_vlan_del(vlan_id);
+
+	return NB_OK;
+}

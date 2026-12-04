@@ -3429,6 +3429,30 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 			.cbs.cli_show = lib_vrf_zebra_l3vni_id_cli_write,
 		},
 		{
+			.xpath = "/frr-zebra:zebra/switch/vlan",
+			.cbs.cli_show = zebra_switch_cli_show_vlan,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport",
+			.cbs.cli_show = zebra_switch_cli_show_switchport,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/mode",
+			.cbs.cli_show = zebra_switch_cli_show_mode,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/access-vlan",
+			.cbs.cli_show = zebra_switch_cli_show_access_vlan,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/trunk/native-vlan",
+			.cbs.cli_show = zebra_switch_cli_show_native_vlan,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/trunk/allow-vlan",
+			.cbs.cli_show = zebra_switch_cli_show_allow_vlan,
+		},
+		{
 			.xpath = NULL,
 		},
 	}
@@ -3444,6 +3468,7 @@ struct cmd_node link_params_node = {
 void zebra_cli_init(void)
 {
 	install_node(&link_params_node);
+	zebra_switch_cli_init();
 
 	install_element(INTERFACE_NODE, &multicast_new_cmd);
 	install_element(INTERFACE_NODE, &multicast_cmd);

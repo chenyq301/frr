@@ -1,0 +1,33 @@
+#
+# mstpd
+#
+
+if MSTPD
+sbin_PROGRAMS += mstpd/mstpd
+vtysh_daemons += mstpd
+rt_enabled += --enabled mstpd
+endif
+
+mstpd_mstpd_SOURCES = \
+	mstpd/mstpd_main.c \
+	mstpd/mstpd_core.c \
+	mstpd/mstpd_zebra.c \
+	mstpd/mstpd_vty.c \
+	mstpd/mstp.c \
+	mstpd/hmac_md5.c \
+	# end
+
+mstpd_mstpd_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+clippy_scan += \
+	mstpd/mstpd_vty.c \
+	# end
+
+noinst_HEADERS += \
+	mstpd/mstpd.h \
+	mstpd/mstp.h \
+	mstpd/bridge_ctl.h \
+	mstpd/list.h \
+	mstpd/log.h \
+	mstpd/clock_gettime.h \
+	# end

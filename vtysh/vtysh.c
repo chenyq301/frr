@@ -135,6 +135,8 @@ struct vtysh_client vtysh_client[] = {
 	{.name = "vrrpd", .flag = VTYSH_VRRPD},
 	{.name = "pathd", .flag = VTYSH_PATHD},
 	{.name = "pim6d", .flag = VTYSH_PIM6D},
+	{.name = "lacpd", .flag = VTYSH_LACPD},
+	{.name = "mstpd", .flag = VTYSH_MSTPD},
 	{.name = "watchfrr", .flag = VTYSH_WATCHFRR},
 };
 
@@ -3049,6 +3051,16 @@ DEFUNSH(VTYSH_INTERFACE, vtysh_interface, vtysh_interface_cmd,
 	"interface IFNAME [vrf NAME]",
 	"Select an interface to configure\n"
 	"Interface's name\n" VRF_CMD_HELP_STR)
+{
+	vty->node = INTERFACE_NODE;
+	return CMD_SUCCESS;
+}
+
+DEFUNSH(VTYSH_MGMTD, vtysh_interface_vlan, vtysh_interface_vlan_cmd,
+	"interface vlan (1-4094)",
+	"Select an interface to configure\n"
+	"VLAN interface\n"
+	"VLAN ID\n")
 {
 	vty->node = INTERFACE_NODE;
 	return CMD_SUCCESS;
@@ -6000,6 +6012,7 @@ void vtysh_init_vty(void)
 
 	/* zebra and all */
 	install_element(CONFIG_NODE, &vtysh_interface_cmd);
+	install_element(CONFIG_NODE, &vtysh_interface_vlan_cmd);
 	install_element(INTERFACE_NODE, &vtysh_end_all_cmd);
 	install_element(INTERFACE_NODE, &vtysh_exit_interface_cmd);
 	install_element(INTERFACE_NODE, &vtysh_quit_interface_cmd);

@@ -35,6 +35,8 @@
 #include "zebra/debug.h"
 #include "zebra/zebra_rnh.h"
 #include "zebra/interface.h"
+#include "zebra/zebra_lacp.h"
+#include "zebra/zebra_stp.h"
 #include "zebra/zebra_ptm.h"
 #include "zebra/rtadv.h"
 #include "zebra/zebra_mpls.h"
@@ -4124,6 +4126,10 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_INTERFACE_ADD] = zread_interface_add,
 	[ZEBRA_INTERFACE_DELETE] = zread_interface_delete,
 	[ZEBRA_INTERFACE_SET_PROTODOWN] = zread_interface_set_protodown,
+	[ZEBRA_LACP_UPDATE] = zread_lacp_update,
+	[ZEBRA_STP_STATE] = zread_stp_state,
+	[ZEBRA_STP_VLAN_MAP] = zread_stp_vlan_map,
+	[ZEBRA_STP_FDB_FLUSH] = zread_stp_fdb_flush,
 	[ZEBRA_ROUTE_ADD] = zread_route_add,
 	[ZEBRA_ROUTE_DELETE] = zread_route_del,
 	[ZEBRA_REDISTRIBUTE_ADD] = zebra_redistribute_add,
