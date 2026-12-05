@@ -554,6 +554,340 @@ DEFPY_YANG(no_if_qos_policer, no_if_qos_policer_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+
+DEFPY_YANG(qos_domain_cos, qos_domain_cos_cmd,
+	   "qos domain (0-6)$id cos (0-7)$cos tc (0-7)$tc color <green|yellow|red>$color",
+	   "QoS configuration\n"
+	   "QoS domain\n"
+	   "Domain ID\n"
+	   "CoS value\n"
+	   "CoS\n"
+	   "Traffic class\n"
+	   "TC value\n"
+	   "Color\n"
+	   "Green\n"
+	   "Yellow\n"
+	   "Red\n")
+{
+	char domain[XPATH_MAXLEN];
+	char cmap[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+	char v[8];
+
+	snprintf(domain, sizeof(domain),
+		 "/frr-zebra:zebra/switch/qos/domains/domain[id='%u']", id);
+	if (!policy_cfg_exists(vty, domain))
+		nb_cli_enqueue_change(vty, domain, NB_OP_CREATE, NULL);
+	snprintf(cmap, sizeof(cmap), "%s/cos-map[cos='%u']", domain, cos);
+	if (!policy_cfg_exists(vty, cmap))
+		nb_cli_enqueue_change(vty, cmap, NB_OP_CREATE, NULL);
+	snprintf(v, sizeof(v), "%u", (unsigned)tc);
+	snprintf(leaf, sizeof(leaf), "%s/tc", cmap);
+	policy_cfg_leaf(vty, leaf, v);
+	snprintf(leaf, sizeof(leaf), "%s/color", cmap);
+	policy_cfg_leaf(vty, leaf, color);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_qos_domain_cos, no_qos_domain_cos_cmd,
+	   "no qos domain (0-6)$id cos (0-7)$cos",
+	   NO_STR
+	   "QoS configuration\n"
+	   "QoS domain\n"
+	   "Domain ID\n"
+	   "CoS value\n"
+	   "CoS\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/qos/domains/domain[id='%u']/cos-map[cos='%u']",
+		 id, cos);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+
+DEFPY_YANG(no_qos_domain, no_qos_domain_cmd,
+	   "no qos domain (0-6)$id",
+	   NO_STR
+	   "QoS configuration\n"
+	   "QoS domain\n"
+	   "Domain ID\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/qos/domains/domain[id='%u']", id);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(qos_scheduler_profile, qos_scheduler_profile_cmd,
+	   "qos scheduler-profile WORD$name mode <sp|dwrr>$mode [weight (1-100)$weight] [pir (0-100000000)$pir]",
+	   "QoS configuration\n"
+	   "Scheduler profile\n"
+	   "Profile name\n"
+	   "Scheduling mode\n"
+	   "Strict priority\n"
+	   "Deficit weighted round robin\n"
+	   "Mode\n"
+	   "DWRR weight\n"
+	   "Weight\n"
+	   "Peak information rate\n"
+	   "PIR (kbps)\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+	char v_weight[16], v_pir[16];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/qos/scheduler-profile[name='%s']",
+		 name);
+	if (!policy_cfg_exists(vty, xpath))
+		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/mode", xpath);
+	policy_cfg_leaf(vty, leaf, mode);
+	if (weight) {
+		snprintf(leaf, sizeof(leaf), "%s/weight", xpath);
+		snprintf(v_weight, sizeof(v_weight), "%u",
+			 (unsigned)weight);
+		policy_cfg_leaf(vty, leaf, v_weight);
+	}
+	if (pir) {
+		snprintf(leaf, sizeof(leaf), "%s/pir", xpath);
+		snprintf(v_pir, sizeof(v_pir), "%u", (unsigned)pir);
+		policy_cfg_leaf(vty, leaf, v_pir);
+	}
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_qos_scheduler_profile, no_qos_scheduler_profile_cmd,
+	   "no qos scheduler-profile WORD$name",
+	   NO_STR
+	   "QoS configuration\n"
+	   "Scheduler profile\n"
+	   "Profile name\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/qos/scheduler-profile[name='%s']",
+		 name);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(qos_drop_profile, qos_drop_profile_cmd,
+	   "qos drop-profile WORD$name <green|yellow|red>$color maximum (12-30000)$max probability (0-100)$prob",
+	   "QoS configuration\n"
+	   "Drop profile\n"
+	   "Profile name\n"
+	   "Green threshold\n"
+	   "Yellow threshold\n"
+	   "Red threshold\n"
+	   "Color\n"
+	   "Maximum threshold\n"
+	   "Threshold\n"
+	   "Drop probability\n"
+	   "Probability\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+	char v_max[16], v_prob[16];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/qos/drop-profile[name='%s']", name);
+	if (!policy_cfg_exists(vty, xpath))
+		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/%s/maximum", xpath, color);
+	snprintf(v_max, sizeof(v_max), "%u", (unsigned)max);
+	policy_cfg_leaf(vty, leaf, v_max);
+	snprintf(leaf, sizeof(leaf), "%s/%s/probability", xpath, color);
+	snprintf(v_prob, sizeof(v_prob), "%u", (unsigned)prob);
+	policy_cfg_leaf(vty, leaf, v_prob);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_qos_drop_profile, no_qos_drop_profile_cmd,
+	   "no qos drop-profile WORD$name",
+	   NO_STR
+	   "QoS configuration\n"
+	   "Drop profile\n"
+	   "Profile name\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/qos/drop-profile[name='%s']", name);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(if_qos_domain, if_qos_domain_cmd,
+	   "qos domain (0-6)$id",
+	   "QoS configuration\n"
+	   "QoS domain\n"
+	   "Domain ID\n")
+{
+	char v[8];
+
+	snprintf(v, sizeof(v), "%u", (unsigned)id);
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/qos/domain",
+			      NB_OP_MODIFY, v);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_if_qos_domain, no_if_qos_domain_cmd,
+	   "no qos domain",
+	   NO_STR
+	   "QoS configuration\n"
+	   "QoS domain\n")
+{
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/qos/domain",
+			      NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(if_qos_queue_drop, if_qos_queue_drop_cmd,
+	   "qos queue (0-7)$q drop-profile WORD$name",
+	   "QoS configuration\n"
+	   "Queue configuration\n"
+	   "Queue ID\n"
+	   "Drop profile\n"
+	   "Profile name\n")
+{
+	char queue[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+
+	snprintf(queue, sizeof(queue),
+		 "./frr-zebra:zebra/qos/queue[queue-id='%u']", q);
+	if (!policy_cfg_exists(vty, queue))
+		nb_cli_enqueue_change(vty, queue, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/drop-profile", queue);
+	policy_cfg_leaf(vty, leaf, name);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(if_qos_queue_sched, if_qos_queue_sched_cmd,
+	   "qos queue (0-7)$q scheduler-profile WORD$name",
+	   "QoS configuration\n"
+	   "Queue configuration\n"
+	   "Queue ID\n"
+	   "Scheduler profile\n"
+	   "Profile name\n")
+{
+	char queue[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+
+	snprintf(queue, sizeof(queue),
+		 "./frr-zebra:zebra/qos/queue[queue-id='%u']", q);
+	if (!policy_cfg_exists(vty, queue))
+		nb_cli_enqueue_change(vty, queue, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/scheduler-profile", queue);
+	policy_cfg_leaf(vty, leaf, name);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(if_qos_queue_red, if_qos_queue_red_cmd,
+	   "qos queue (0-7)$q random-detect enable",
+	   "QoS configuration\n"
+	   "Queue configuration\n"
+	   "Queue ID\n"
+	   "Random detect\n"
+	   "Enable\n")
+{
+	char queue[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+
+	snprintf(queue, sizeof(queue),
+		 "./frr-zebra:zebra/qos/queue[queue-id='%u']", q);
+	if (!policy_cfg_exists(vty, queue))
+		nb_cli_enqueue_change(vty, queue, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/random-detect", queue);
+	policy_cfg_leaf(vty, leaf, "true");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_if_qos_queue, no_if_qos_queue_cmd,
+	   "no qos queue (0-7)$q",
+	   NO_STR
+	   "QoS configuration\n"
+	   "Queue configuration\n"
+	   "Queue ID\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "./frr-zebra:zebra/qos/queue[queue-id='%u']", q);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(policy_map_policer, policy_map_policer_cmd,
+	   "policy-map WORD$name class WORD$cmap policer WORD$policer",
+	   "Policy map\n"
+	   "Policy map name\n"
+	   "Class map\n"
+	   "Class map name\n"
+	   "Policer profile\n"
+	   "Policer name\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/acl/policy-map[name='%s']", name);
+	if (!policy_cfg_exists(vty, xpath))
+		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/class-map", xpath);
+	policy_cfg_leaf(vty, leaf, cmap);
+	snprintf(leaf, sizeof(leaf), "%s/policer", xpath);
+	policy_cfg_leaf(vty, leaf, policer);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(policy_map_redirect, policy_map_redirect_cmd,
+	   "policy-map WORD$name class WORD$cmap redirect IFNAME$redirect",
+	   "Policy map\n"
+	   "Policy map name\n"
+	   "Class map\n"
+	   "Class map name\n"
+	   "Redirect action\n"
+	   "Redirect interface\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/acl/policy-map[name='%s']", name);
+	if (!policy_cfg_exists(vty, xpath))
+		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintf(leaf, sizeof(leaf), "%s/class-map", xpath);
+	policy_cfg_leaf(vty, leaf, cmap);
+	snprintf(leaf, sizeof(leaf), "%s/redirect", xpath);
+	policy_cfg_leaf(vty, leaf, redirect);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_policy_map_action, no_policy_map_action_cmd,
+	   "no policy-map WORD$name <policer|redirect>$action",
+	   NO_STR
+	   "Policy map\n"
+	   "Policy map name\n"
+	   "Action\n"
+	   "Policer action\n"
+	   "Redirect action\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath),
+		 "/frr-zebra:zebra/switch/acl/policy-map[name='%s']/%s", name,
+		 action);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 /* -------------------------------------------------------------------------
  * Configuration write
  * ------------------------------------------------------------------------- */
@@ -653,9 +987,16 @@ void zebra_policy_cli_show_policy_map(struct vty *vty,
 				      bool show_defaults)
 {
 	(void)show_defaults;
-	vty_out(vty, "policy-map %s class %s\n",
+	vty_out(vty, "policy-map %s class %s",
 		yang_dnode_get_string(dnode, "name"),
 		yang_dnode_get_string(dnode, "class-map"));
+	if (yang_dnode_exists(dnode, "policer"))
+		vty_out(vty, " policer %s",
+			yang_dnode_get_string(dnode, "policer"));
+	if (yang_dnode_exists(dnode, "redirect"))
+		vty_out(vty, " redirect %s",
+			yang_dnode_get_string(dnode, "redirect"));
+	vty_out(vty, "\n");
 }
 
 void zebra_policy_cli_show_policer(struct vty *vty,
@@ -687,9 +1028,11 @@ void zebra_policy_cli_show_qos_global(struct vty *vty,
 				      const struct lyd_node *dnode,
 				      bool show_defaults)
 {
-	(void)dnode;
 	(void)show_defaults;
-	vty_out(vty, "qos enable\n");
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "qos enable\n");
+	else
+		vty_out(vty, "no qos enable\n");
 }
 
 void zebra_policy_cli_show_qos_if(struct vty *vty,
@@ -792,6 +1135,122 @@ void zebra_policy_cli_show_qos_policer_out(struct vty *vty,
 		yang_dnode_get_string(dnode, NULL));
 }
 
+void zebra_policy_cli_show_domain(struct vty *vty,
+				   const struct lyd_node *dnode,
+				   bool show_defaults)
+{
+	uint8_t id = yang_dnode_get_uint8(dnode, "id");
+
+	(void)show_defaults;
+	struct lyd_node *child;
+	LY_LIST_FOR (lyd_child(dnode), child) {
+		if (!strcmp(child->schema->name, "cos-map"))
+			vty_out(vty, "qos domain %u cos %u tc %u color %s\n",
+				id, yang_dnode_get_uint8(child, "cos"),
+				yang_dnode_get_uint8(child, "tc"),
+				yang_dnode_get_string(child, "color"));
+	}
+}
+
+void zebra_policy_cli_show_scheduler(struct vty *vty,
+				     const struct lyd_node *dnode,
+				     bool show_defaults)
+{
+	(void)show_defaults;
+	vty_out(vty, "qos scheduler-profile %s mode %s",
+		yang_dnode_get_string(dnode, "name"),
+		yang_dnode_exists(dnode, "mode")
+			? (yang_dnode_get_enum(dnode, "mode") ? "dwrr" : "sp")
+			: "sp");
+	if (yang_dnode_exists(dnode, "weight"))
+		vty_out(vty, " weight %u",
+			yang_dnode_get_uint8(dnode, "weight"));
+	if (yang_dnode_exists(dnode, "pir"))
+		vty_out(vty, " pir %u",
+			yang_dnode_get_uint32(dnode, "pir"));
+	vty_out(vty, "\n");
+}
+
+void zebra_policy_cli_show_drop(struct vty *vty, const struct lyd_node *dnode,
+				bool show_defaults)
+{
+	const char *name = yang_dnode_get_string(dnode, "name");
+	const char *colors[] = {"green", "yellow", "red"};
+
+	(void)show_defaults;
+	for (int i = 0; i < 3; i++) {
+		char path[64];
+		char prob[64];
+		snprintf(path, sizeof(path), "%s/maximum", colors[i]);
+		snprintf(prob, sizeof(prob), "%s/probability", colors[i]);
+		if (yang_dnode_exists(dnode, path))
+			vty_out(vty,
+				"qos drop-profile %s %s maximum %u probability %u\n",
+				name, colors[i],
+				yang_dnode_get_uint16(dnode, path),
+				yang_dnode_get_uint8(dnode, prob));
+	}
+}
+
+void zebra_policy_cli_show_qos_domain(struct vty *vty,
+				      const struct lyd_node *dnode,
+				      bool show_defaults)
+{
+	(void)dnode;
+	(void)vty;
+	(void)show_defaults;
+}
+
+void zebra_policy_cli_show_qos_queue(struct vty *vty,
+				     const struct lyd_node *dnode,
+				     bool show_defaults)
+{
+	(void)dnode;
+	(void)vty;
+	(void)show_defaults;
+}
+
+void zebra_policy_cli_show_if_domain(struct vty *vty,
+				     const struct lyd_node *dnode,
+				     bool show_defaults)
+{
+	(void)show_defaults;
+	vty_out(vty, " qos domain %u\n", yang_dnode_get_uint8(dnode, NULL));
+}
+
+void zebra_policy_cli_show_if_queue_drop(struct vty *vty,
+					 const struct lyd_node *dnode,
+					 bool show_defaults)
+{
+	const struct lyd_node *queue = yang_dnode_get_parent(dnode, "queue");
+	(void)show_defaults;
+	vty_out(vty, " qos queue %u drop-profile %s\n",
+		queue ? yang_dnode_get_uint8(queue, "queue-id") : 0,
+		yang_dnode_get_string(dnode, NULL));
+}
+
+void zebra_policy_cli_show_if_queue_sched(struct vty *vty,
+					  const struct lyd_node *dnode,
+					  bool show_defaults)
+{
+	const struct lyd_node *queue = yang_dnode_get_parent(dnode, "queue");
+	(void)show_defaults;
+	vty_out(vty, " qos queue %u scheduler-profile %s\n",
+		queue ? yang_dnode_get_uint8(queue, "queue-id") : 0,
+		yang_dnode_get_string(dnode, NULL));
+}
+
+void zebra_policy_cli_show_if_queue_red(struct vty *vty,
+					const struct lyd_node *dnode,
+					bool show_defaults)
+{
+	const struct lyd_node *queue = yang_dnode_get_parent(dnode, "queue");
+	(void)show_defaults;
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, " qos queue %u random-detect enable\n",
+			queue ? yang_dnode_get_uint8(queue, "queue-id") : 0);
+}
+
 void zebra_policy_cli_init(void)
 {
 	install_element(CONFIG_NODE, &ip_access_list_cmd);
@@ -808,6 +1267,16 @@ void zebra_policy_cli_init(void)
 	install_element(CONFIG_NODE, &qos_policer_profile_cmd);
 	install_element(CONFIG_NODE, &no_qos_policer_profile_cmd);
 	install_element(CONFIG_NODE, &qos_shape_profile_cmd);
+	install_element(CONFIG_NODE, &qos_domain_cos_cmd);
+	install_element(CONFIG_NODE, &no_qos_domain_cmd);
+	install_element(CONFIG_NODE, &no_qos_domain_cos_cmd);
+	install_element(CONFIG_NODE, &qos_scheduler_profile_cmd);
+	install_element(CONFIG_NODE, &no_qos_scheduler_profile_cmd);
+	install_element(CONFIG_NODE, &qos_drop_profile_cmd);
+	install_element(CONFIG_NODE, &no_qos_drop_profile_cmd);
+	install_element(CONFIG_NODE, &policy_map_policer_cmd);
+	install_element(CONFIG_NODE, &policy_map_redirect_cmd);
+	install_element(CONFIG_NODE, &no_policy_map_action_cmd);
 	install_element(CONFIG_NODE, &no_qos_shape_profile_cmd);
 
 	install_element(INTERFACE_NODE, &service_policy_input_cmd);
@@ -820,6 +1289,12 @@ void zebra_policy_cli_init(void)
 	install_element(INTERFACE_NODE, &no_if_qos_set_cos_cmd);
 	install_element(INTERFACE_NODE, &if_qos_shape_cmd);
 	install_element(INTERFACE_NODE, &no_if_qos_shape_cmd);
+	install_element(INTERFACE_NODE, &if_qos_domain_cmd);
+	install_element(INTERFACE_NODE, &no_if_qos_domain_cmd);
+	install_element(INTERFACE_NODE, &if_qos_queue_drop_cmd);
+	install_element(INTERFACE_NODE, &if_qos_queue_sched_cmd);
+	install_element(INTERFACE_NODE, &if_qos_queue_red_cmd);
+	install_element(INTERFACE_NODE, &no_if_qos_queue_cmd);
 	install_element(INTERFACE_NODE, &if_qos_policer_cmd);
 	install_element(INTERFACE_NODE, &no_if_qos_policer_cmd);
 }

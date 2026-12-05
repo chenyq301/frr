@@ -36,6 +36,9 @@ struct zebra_policy_map zebra_policy_maps[ZEBRA_POLICY_MAX_PMAP];
 struct zebra_policy_policer zebra_policy_policers[ZEBRA_POLICY_MAX_PROFILE];
 struct zebra_policy_shape zebra_policy_shapes[ZEBRA_POLICY_MAX_PROFILE];
 struct zebra_policy_if zebra_policy_ifs[ZEBRA_POLICY_MAX_IF];
+struct zebra_policy_domain zebra_policy_domains[ZEBRA_POLICY_MAX_DOMAIN];
+struct zebra_policy_scheduler zebra_policy_schedulers[ZEBRA_POLICY_MAX_PROFILE];
+struct zebra_policy_drop zebra_policy_drops[ZEBRA_POLICY_MAX_PROFILE];
 bool zebra_policy_qos_enabled = true;
 
 static const char *policy_tc(void)
@@ -178,6 +181,31 @@ struct zebra_policy_shape *zebra_policy_shape_lookup(const char *name)
 			return &zebra_policy_shapes[i];
 	return NULL;
 }
+struct zebra_policy_domain *zebra_policy_domain_lookup(uint8_t id)
+{
+	if (id >= ZEBRA_POLICY_MAX_DOMAIN)
+		return NULL;
+	return zebra_policy_domains[id].used ? &zebra_policy_domains[id]
+					     : NULL;
+}
+
+struct zebra_policy_scheduler *zebra_policy_scheduler_lookup(const char *name)
+{
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++)
+		if (zebra_policy_schedulers[i].used &&
+		    !strcmp(zebra_policy_schedulers[i].name, name))
+			return &zebra_policy_schedulers[i];
+	return NULL;
+}
+
+struct zebra_policy_drop *zebra_policy_drop_lookup(const char *name)
+{
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++)
+		if (zebra_policy_drops[i].used &&
+		    !strcmp(zebra_policy_drops[i].name, name))
+			return &zebra_policy_drops[i];
+	return NULL;
+}
 
 static struct zebra_policy_ace *policy_ace_lookup(struct zebra_policy_acl *acl,
 						  uint16_t seq)
@@ -282,10 +310,18 @@ static void policy_acl_build_flower(const struct zebra_policy_ace *ace,
 
 static bool policy_qos_ingress_present(const struct zebra_policy_if *cfg)
 {
-	return cfg && zebra_policy_qos_enabled &&
-	       ((cfg->policer_in[0]) ||
-		(cfg->trust[0] && !strcmp(cfg->trust, "port")) ||
-		cfg->set_cos);
+	if (!cfg || !zebra_policy_qos_enabled)
+		return false;
+	if (cfg->policer_in[0] || cfg->set_cos)
+		return true;
+	if (cfg->trust[0] && (!strcmp(cfg->trust, "port") ||
+			      !strcmp(cfg->trust, "cos")))
+		return true;
+	for (uint8_t i = 0; i < ZEBRA_POLICY_MAX_QUEUE; i++)
+		if (cfg->queue_sched[i][0] || cfg->queue_drop[i][0] ||
+		    cfg->queue_red[i])
+			return true;
+	return false;
 }
 
 static int policy_acl_apply_if(struct interface *ifp,
@@ -327,18 +363,44 @@ static int policy_acl_apply_if(struct interface *ifp,
 	for (size_t i = 0; i < ZEBRA_POLICY_MAX_ACE; i++) {
 		const struct zebra_policy_ace *ace = &acl->ace[i];
 		char match[512] = "";
-		const char *action;
+		char action[128] = "drop";
+		struct zebra_policy_policer *pol;
 
 		if (!ace->used)
 			continue;
 
 		policy_acl_build_flower(ace, acl->type, match,
 					sizeof(match));
-		action = ace->action == ZEBRA_POLICY_ACTION_PERMIT
-				 ? ((ingress && policy_qos_ingress_present(cfg))
-					    ? "goto chain 30"
-					    : "ok")
-				 : "drop";
+		if (ace->action == ZEBRA_POLICY_ACTION_PERMIT) {
+			if (pm->redirect[0]) {
+				snprintf(action, sizeof(action),
+					 "mirred egress redirect dev %s",
+					 pm->redirect);
+			} else if (pm->policer[0] &&
+				   (pol = zebra_policy_policer_lookup(
+					    pm->policer)) &&
+				   pol->cir) {
+				snprintf(action, sizeof(action),
+					 "police rate %ukbit burst %u drop",
+					 pol->cir,
+					 pol->cbs ? pol->cbs : 32000);
+			} else if (ingress &&
+				   policy_qos_ingress_present(cfg)) {
+				snprintf(action, sizeof(action),
+					 "goto chain 30");
+			} else {
+				snprintf(action, sizeof(action), "ok");
+			}
+			if (pm->redirect[0])
+				zlog_info(
+					"POLICY-HAL: ASIC policy redirect interface=%s",
+					pm->redirect);
+			else if (pm->policer[0] && pol && pol->cir)
+				zlog_info(
+					"POLICY-HAL: ASIC policy policer profile=%s cir=%u cbs=%u",
+					pm->policer, pol->cir,
+					pol->cbs ? pol->cbs : 32000);
+		}
 		if (match[0])
 			(void)policy_run(
 				"%s filter add dev %s %s chain 20 protocol %s pref %u flower%s action %s",
@@ -364,6 +426,149 @@ static int policy_acl_apply_if(struct interface *ifp,
 	return 0;
 }
 
+static bool policy_qos_has_queues(const struct zebra_policy_if *cfg)
+{
+	for (uint8_t i = 0; i < ZEBRA_POLICY_MAX_QUEUE; i++)
+		if (cfg->queue_sched[i][0] || cfg->queue_drop[i][0] ||
+		    cfg->queue_red[i])
+			return true;
+	return false;
+}
+
+static uint32_t policy_qos_port_pir(const struct zebra_policy_if *cfg)
+{
+	struct zebra_policy_shape *shape;
+
+	if (cfg->shape[0] && (shape = zebra_policy_shape_lookup(cfg->shape)) &&
+	    shape->pir)
+		return shape->pir;
+	return 100000000;
+}
+
+static void policy_qos_queue_qdisc(const char *ifname, uint8_t q,
+				   const struct zebra_policy_if *cfg)
+{
+	struct zebra_policy_drop *drop;
+	char prob[16];
+	uint32_t max = 3000, p = 10;
+
+	drop = cfg->queue_drop[q][0] ? zebra_policy_drop_lookup(cfg->queue_drop[q])
+				     : NULL;
+	if (drop && (drop->green_max || drop->green_prob)) {
+		max = drop->green_max ? drop->green_max : 3000;
+		p = drop->green_prob;
+	}
+	max *= 288; /* Centec cell = 288 bytes */
+	if (max < 12000)
+		max = 12000;
+	if (max > 30000)
+		max = 30000;
+	snprintf(prob, sizeof(prob), "%.2f", (double)p / 100.0);
+	if (drop || cfg->queue_red[q])
+		(void)policy_run(
+			"%s qdisc add dev %s parent 1:%u handle %u: red limit %u min %u max %u probability %s avpkt 1000 burst 1000",
+			policy_tc(), ifname, 10 + q, 10 + q, max * 4,
+			(max / 8 > 9000) ? max / 8 : 9000, max, prob);
+	else
+		(void)policy_run(
+			"%s qdisc add dev %s parent 1:%u handle %u: pfifo limit 1000",
+			policy_tc(), ifname, 10 + q, 10 + q);
+}
+
+static void policy_qos_build_queues(const struct zebra_policy_if *cfg)
+{
+	struct zebra_policy_domain *dom;
+	struct zebra_policy_scheduler *sched;
+	struct zebra_policy_drop *drop;
+	uint32_t pir = policy_qos_port_pir(cfg);
+	uint8_t tc;
+
+	dom = zebra_policy_domain_lookup(cfg->domain);
+	if (!dom)
+		dom = zebra_policy_domain_lookup(0);
+
+	(void)policy_run("%s qdisc replace dev %s root handle 1: htb default 10",
+			 policy_tc(), cfg->ifname);
+	(void)policy_run(
+		"%s class replace dev %s parent 1: classid 1:1 htb rate %ukbit ceil %ukbit",
+		policy_tc(), cfg->ifname, pir, pir);
+
+	for (uint8_t q = 0; q < ZEBRA_POLICY_MAX_QUEUE; q++) {
+		uint32_t rate = pir / 8 ? pir / 8 : 1000;
+		uint32_t ceil = pir;
+		uint32_t quantum = 1500;
+		uint8_t prio = q;
+
+		sched = cfg->queue_sched[q][0]
+				? zebra_policy_scheduler_lookup(cfg->queue_sched[q])
+				: NULL;
+		if (sched) {
+			if (sched->weight)
+				quantum = sched->weight * 1500;
+			if (sched->pir)
+				ceil = sched->pir;
+			if (sched->mode == 0) /* SP: lower prio = higher */
+				prio = q;
+			else
+				prio = 0;
+		}
+		(void)policy_run(
+			"%s class replace dev %s parent 1:1 classid 1:%u htb rate %ukbit ceil %ukbit prio %u quantum %u",
+			policy_tc(), cfg->ifname, 10 + q, rate, ceil, prio,
+			quantum);
+		drop = cfg->queue_drop[q][0]
+			       ? zebra_policy_drop_lookup(cfg->queue_drop[q])
+			       : NULL;
+		if (drop)
+			zlog_info(
+				"POLICY-HAL: ASIC drop-profile %s green %u/%u yellow %u/%u red %u/%u",
+				drop->name, drop->green_max, drop->green_prob,
+				drop->yellow_max, drop->yellow_prob,
+				drop->red_max, drop->red_prob);
+		policy_qos_queue_qdisc(cfg->ifname, q, cfg);
+	}
+
+	/* fw classifier: skb mark = TC + 1 */
+	for (tc = 0; tc < 8; tc++)
+		(void)policy_run(
+			"%s filter replace dev %s parent 1: protocol all handle %u fw flowid 1:%u",
+			policy_tc(), cfg->ifname, tc + 1, 10 + tc);
+
+	/* trust mapping: CoS -> TC/color -> skb mark */
+	if (cfg->trust[0] && !strcmp(cfg->trust, "cos")) {
+		for (uint8_t cos = 0; cos < 8; cos++) {
+			uint8_t map_tc = dom ? dom->cos_tc[cos] : cos;
+			uint8_t color = dom ? dom->cos_color[cos] : 0;
+
+			(void)policy_run(
+				"%s filter add dev %s ingress chain 30 protocol 802.1Q pref %u flower vlan_prio %u action skbedit mark %u action skbedit priority %u action ok",
+				policy_tc(), cfg->ifname,
+				4000 + cos, cos, map_tc + 1, map_tc);
+			zlog_info(
+				"POLICY-HAL: qos domain %u cos %u -> tc %u color %u",
+				cfg->domain, cos, map_tc, color);
+		}
+	} else if (cfg->set_cos) {
+		(void)policy_run(
+			"%s filter add dev %s ingress chain 30 protocol all pref 4000 matchall action skbedit mark %u action skbedit priority %u action ok",
+			policy_tc(), cfg->ifname, cfg->set_cos + 1,
+			cfg->set_cos);
+	}
+
+	for (uint8_t q = 0; q < ZEBRA_POLICY_MAX_QUEUE; q++) {
+		sched = cfg->queue_sched[q][0]
+				? zebra_policy_scheduler_lookup(cfg->queue_sched[q])
+				: NULL;
+		zlog_info(
+			"POLICY-HAL: ASIC queue %u sched=%s mode=%s weight=%u pir=%u drop=%s red=%s",
+			q, cfg->queue_sched[q][0] ? cfg->queue_sched[q] : "-",
+			sched ? (sched->mode == 0 ? "sp" : "dwrr") : "-",
+			sched ? sched->weight : 0, sched ? sched->pir : 0,
+			cfg->queue_drop[q][0] ? cfg->queue_drop[q] : "-",
+			cfg->queue_red[q] ? "yes" : "no");
+	}
+}
+
 static int policy_qos_apply_if(struct interface *ifp,
 			       struct zebra_policy_if *cfg)
 {
@@ -383,7 +588,9 @@ static int policy_qos_apply_if(struct interface *ifp,
 	if (!zebra_policy_qos_enabled)
 		return 0;
 
-	if (cfg->shape[0]) {
+	if (policy_qos_has_queues(cfg)) {
+		policy_qos_build_queues(cfg);
+	} else if (cfg->shape[0]) {
 		shape = zebra_policy_shape_lookup(cfg->shape);
 		if (shape && shape->pir)
 			(void)policy_run(
@@ -393,17 +600,38 @@ static int policy_qos_apply_if(struct interface *ifp,
 
 	if (cfg->policer_in[0]) {
 		pol = zebra_policy_policer_lookup(cfg->policer_in);
-		if (pol && pol->cir)
+		if (pol && pol->cir) {
 			used += snprintf(actions + used,
 					 sizeof(actions) - used,
 					 " action police rate %ukbit burst %u drop",
 					 pol->cir, pol->cbs ? pol->cbs : 32000);
+			zlog_info(
+				"POLICY-HAL: ASIC port policer input profile=%s cir=%u cbs=%u",
+				cfg->policer_in, pol->cir,
+				pol->cbs ? pol->cbs : 32000);
+		}
 	}
 
 	if ((cfg->trust[0] && !strcmp(cfg->trust, "port")) ||
 	    cfg->set_cos)
 		used += snprintf(actions + used, sizeof(actions) - used,
 				 " action skbedit priority %u", cfg->set_cos);
+
+	if (cfg->policer_out[0]) {
+		pol = zebra_policy_policer_lookup(cfg->policer_out);
+		if (pol && pol->cir) {
+			(void)policy_clsact(ifp->name);
+			(void)policy_run(
+				"%s filter add dev %s egress pref %u matchall action police rate %ukbit burst %u drop",
+				policy_tc(), ifp->name,
+				ZEBRA_POLICY_QOS_POLICER_PREF, pol->cir,
+				pol->cbs ? pol->cbs : 32000);
+			zlog_info(
+				"POLICY-HAL: ASIC port policer output profile=%s cir=%u cbs=%u",
+				cfg->policer_out, pol->cir,
+				pol->cbs ? pol->cbs : 32000);
+		}
+	}
 
 	if (used || policy_qos_ingress_present(cfg)) {
 		(void)policy_clsact(ifp->name);
@@ -463,6 +691,12 @@ void zebra_policy_init(void)
 	memset(zebra_policy_policers, 0, sizeof(zebra_policy_policers));
 	memset(zebra_policy_shapes, 0, sizeof(zebra_policy_shapes));
 	memset(zebra_policy_ifs, 0, sizeof(zebra_policy_ifs));
+	memset(zebra_policy_domains, 0, sizeof(zebra_policy_domains));
+	memset(zebra_policy_schedulers, 0, sizeof(zebra_policy_schedulers));
+	memset(zebra_policy_drops, 0, sizeof(zebra_policy_drops));
+	for (uint8_t i = 0; i < 8; i++)
+		zebra_policy_domains[0].cos_tc[i] = i;
+	zebra_policy_domains[0].used = true;
 	zebra_policy_qos_enabled = true;
 
 	hook_register_prio(if_add, 20, policy_if_event);
@@ -1292,6 +1526,402 @@ int zebra_policy_shape_pir_destroy(struct nb_cb_destroy_args *args)
 
 	if (args->event == NB_EV_APPLY && sh) {
 		sh->pir = 0;
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_domain_create(struct nb_cb_create_args *args)
+{
+	uint8_t id = yang_dnode_get_uint8(args->dnode, "id");
+
+	if (id >= ZEBRA_POLICY_MAX_DOMAIN)
+		return policy_nb_err(args->errmsg, args->errmsg_len,
+				     "invalid QoS domain");
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	if (!zebra_policy_domains[id].used) {
+		zebra_policy_domains[id].used = true;
+		zebra_policy_domains[id].id = id;
+		for (uint8_t i = 0; i < 8; i++)
+			zebra_policy_domains[id].cos_tc[i] = i;
+	}
+	return NB_OK;
+}
+
+int zebra_policy_domain_destroy(struct nb_cb_destroy_args *args)
+{
+	uint8_t id = yang_dnode_get_uint8(args->dnode, "id");
+
+	if (args->event == NB_EV_APPLY && id < ZEBRA_POLICY_MAX_DOMAIN)
+		memset(&zebra_policy_domains[id], 0,
+		       sizeof(zebra_policy_domains[id]));
+	return NB_OK;
+}
+
+int zebra_policy_domain_cos_create(struct nb_cb_create_args *args)
+{
+	const struct lyd_node *dom = yang_dnode_get_parent(args->dnode,
+							   "domain");
+	uint8_t id = dom ? yang_dnode_get_uint8(dom, "id") : 0;
+	uint8_t cos = yang_dnode_get_uint8(args->dnode, "cos");
+
+	if (id >= ZEBRA_POLICY_MAX_DOMAIN || cos > 7)
+		return policy_nb_err(args->errmsg, args->errmsg_len,
+				     "invalid CoS mapping");
+	if (args->event == NB_EV_APPLY) {
+		zebra_policy_domains[id].used = true;
+		zebra_policy_domains[id].id = id;
+		zebra_policy_domains[id].cos_tc[cos] = cos;
+		zebra_policy_domains[id].cos_color[cos] = 0;
+	}
+	return NB_OK;
+}
+
+int zebra_policy_domain_cos_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *dom = yang_dnode_get_parent(args->dnode,
+							   "domain");
+	uint8_t id = dom ? yang_dnode_get_uint8(dom, "id") : 0;
+	uint8_t cos = yang_dnode_get_uint8(args->dnode, "cos");
+
+	if (args->event == NB_EV_APPLY && id < ZEBRA_POLICY_MAX_DOMAIN &&
+	    cos < 8) {
+		zebra_policy_domains[id].cos_tc[cos] = cos;
+		zebra_policy_domains[id].cos_color[cos] = 0;
+	}
+	return NB_OK;
+}
+
+int zebra_policy_domain_cos_field_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *dom = yang_dnode_get_parent(args->dnode,
+							   "domain");
+	const struct lyd_node *cmap = yang_dnode_get_parent(args->dnode,
+							    "cos-map");
+	uint8_t id = dom ? yang_dnode_get_uint8(dom, "id") : 0;
+	uint8_t cos = cmap ? yang_dnode_get_uint8(cmap, "cos") : 0;
+	const char *leaf = args->dnode->schema->name;
+
+	if (args->event != NB_EV_APPLY || id >= ZEBRA_POLICY_MAX_DOMAIN ||
+	    cos > 7)
+		return NB_OK;
+	if (!strcmp(leaf, "tc"))
+		zebra_policy_domains[id].cos_tc[cos] =
+			yang_dnode_get_uint8(args->dnode, NULL);
+	else if (!strcmp(leaf, "color"))
+		zebra_policy_domains[id].cos_color[cos] =
+			yang_dnode_get_enum(args->dnode, NULL);
+	zebra_policy_sync_all();
+	return NB_OK;
+}
+
+int zebra_policy_domain_cos_field_destroy(struct nb_cb_destroy_args *args)
+{
+	return zebra_policy_domain_cos_destroy(args);
+}
+
+int zebra_policy_scheduler_create(struct nb_cb_create_args *args)
+{
+	const char *name = yang_dnode_get_string(args->dnode, "name");
+
+	if (!name || !name[0])
+		return policy_nb_err(args->errmsg, args->errmsg_len,
+				     "invalid scheduler profile");
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++) {
+		struct zebra_policy_scheduler *p = &zebra_policy_schedulers[i];
+
+		if (!p->used || !strcmp(p->name, name)) {
+			p->used = true;
+			snprintf(p->name, sizeof(p->name), "%s", name);
+			if (!p->mode)
+				p->mode = 0;
+			if (!p->weight)
+				p->weight = 1;
+			return NB_OK;
+		}
+	}
+	return policy_nb_err(args->errmsg, args->errmsg_len,
+			     "scheduler table full");
+}
+
+int zebra_policy_scheduler_destroy(struct nb_cb_destroy_args *args)
+{
+	const char *name = yang_dnode_get_string(args->dnode, "name");
+	struct zebra_policy_scheduler *p = zebra_policy_scheduler_lookup(name);
+
+	if (args->event == NB_EV_APPLY && p)
+		memset(p, 0, sizeof(*p));
+	return NB_OK;
+}
+
+int zebra_policy_scheduler_field_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *parent =
+		yang_dnode_get_parent(args->dnode, "scheduler-profile");
+	const char *name = parent ? yang_dnode_get_string(parent, "name") : NULL;
+	struct zebra_policy_scheduler *p = zebra_policy_scheduler_lookup(name);
+	const char *leaf = args->dnode->schema->name;
+
+	if (args->event != NB_EV_APPLY || !p)
+		return NB_OK;
+	if (!strcmp(leaf, "mode"))
+		p->mode = yang_dnode_get_enum(args->dnode, NULL);
+	else if (!strcmp(leaf, "weight"))
+		p->weight = yang_dnode_get_uint8(args->dnode, NULL);
+	else if (!strcmp(leaf, "pir"))
+		p->pir = yang_dnode_get_uint32(args->dnode, NULL);
+	zebra_policy_sync_all();
+	return NB_OK;
+}
+
+int zebra_policy_scheduler_field_destroy(struct nb_cb_destroy_args *args)
+{
+	return NB_OK;
+}
+
+int zebra_policy_drop_create(struct nb_cb_create_args *args)
+{
+	const char *name = yang_dnode_get_string(args->dnode, "name");
+
+	if (!name || !name[0])
+		return policy_nb_err(args->errmsg, args->errmsg_len,
+				     "invalid drop profile");
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++) {
+		struct zebra_policy_drop *p = &zebra_policy_drops[i];
+
+		if (!p->used || !strcmp(p->name, name)) {
+			p->used = true;
+			snprintf(p->name, sizeof(p->name), "%s", name);
+			return NB_OK;
+		}
+	}
+	return policy_nb_err(args->errmsg, args->errmsg_len,
+			     "drop table full");
+}
+
+int zebra_policy_drop_destroy(struct nb_cb_destroy_args *args)
+{
+	const char *name = yang_dnode_get_string(args->dnode, "name");
+	struct zebra_policy_drop *p = zebra_policy_drop_lookup(name);
+
+	if (args->event == NB_EV_APPLY && p)
+		memset(p, 0, sizeof(*p));
+	return NB_OK;
+}
+
+int zebra_policy_drop_field_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *parent = yang_dnode_get_parent(
+		args->dnode, "drop-profile");
+	const struct lyd_node *color = yang_dnode_get_parent(args->dnode,
+							     "green");
+	const char *name = parent ? yang_dnode_get_string(parent, "name") : NULL;
+	struct zebra_policy_drop *p = zebra_policy_drop_lookup(name);
+	const char *leaf = args->dnode->schema->name;
+	uint32_t value;
+
+	if (args->event != NB_EV_APPLY || !p)
+		return NB_OK;
+	if (!color)
+		color = yang_dnode_get_parent(args->dnode, "yellow");
+	if (!color)
+		color = yang_dnode_get_parent(args->dnode, "red");
+	if (!strcmp(leaf, "probability"))
+		value = yang_dnode_get_uint8(args->dnode, NULL);
+	else
+		value = yang_dnode_get_uint16(args->dnode, NULL);
+	if (!strcmp(leaf, "maximum")) {
+		if (color && !strcmp(color->schema->name, "green"))
+			p->green_max = value;
+		else if (color && !strcmp(color->schema->name, "yellow"))
+			p->yellow_max = value;
+		else
+			p->red_max = value;
+	} else if (!strcmp(leaf, "probability")) {
+		if (color && !strcmp(color->schema->name, "green"))
+			p->green_prob = value;
+		else if (color && !strcmp(color->schema->name, "yellow"))
+			p->yellow_prob = value;
+		else
+			p->red_prob = value;
+	}
+	zebra_policy_sync_all();
+	return NB_OK;
+}
+
+int zebra_policy_drop_field_destroy(struct nb_cb_destroy_args *args)
+{
+	return NB_OK;
+}
+
+int zebra_policy_if_domain_modify(struct nb_cb_modify_args *args)
+{
+	const char *ifname = policy_ifname_from_dnode(args->dnode);
+	struct zebra_policy_if *cfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	cfg = zebra_policy_if_get(ifname, true);
+	if (cfg) {
+		cfg->domain = yang_dnode_get_uint8(args->dnode, NULL);
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_if_domain_destroy(struct nb_cb_destroy_args *args)
+{
+	const char *ifname = policy_ifname_from_dnode(args->dnode);
+	struct zebra_policy_if *cfg = zebra_policy_if_get(ifname, false);
+
+	if (args->event == NB_EV_APPLY && cfg) {
+		cfg->domain = 0;
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_if_queue_create(struct nb_cb_create_args *args)
+{
+	const char *ifname = policy_ifname_from_dnode(args->dnode);
+	uint8_t q = yang_dnode_get_uint8(args->dnode, "queue-id");
+	struct zebra_policy_if *cfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	cfg = zebra_policy_if_get(ifname, true);
+	if (cfg && q < ZEBRA_POLICY_MAX_QUEUE) {
+		cfg->queue_sched[q][0] = ' ';
+		cfg->queue_drop[q][0] = ' ';
+		cfg->queue_red[q] = false;
+	}
+	return NB_OK;
+}
+
+int zebra_policy_if_queue_destroy(struct nb_cb_destroy_args *args)
+{
+	const char *ifname = policy_ifname_from_dnode(args->dnode);
+	uint8_t q = yang_dnode_get_uint8(args->dnode, "queue-id");
+	struct zebra_policy_if *cfg;
+
+	if (args->event == NB_EV_APPLY) {
+		cfg = zebra_policy_if_get(ifname, false);
+		if (cfg && q < ZEBRA_POLICY_MAX_QUEUE) {
+			cfg->queue_sched[q][0] = ' ';
+			cfg->queue_drop[q][0] = ' ';
+			cfg->queue_red[q] = false;
+		}
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_if_queue_field_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *queue = yang_dnode_get_parent(args->dnode,
+							     "queue");
+	const char *ifname = policy_ifname_from_dnode(args->dnode);
+	uint8_t q = queue ? yang_dnode_get_uint8(queue, "queue-id") : 0;
+	struct zebra_policy_if *cfg;
+	const char *leaf = args->dnode->schema->name;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	cfg = zebra_policy_if_get(ifname, true);
+	if (!cfg || q >= ZEBRA_POLICY_MAX_QUEUE)
+		return NB_OK;
+	if (!strcmp(leaf, "drop-profile"))
+		snprintf(cfg->queue_drop[q], sizeof(cfg->queue_drop[q]), "%s",
+			 yang_dnode_get_string(args->dnode, NULL));
+	else if (!strcmp(leaf, "scheduler-profile"))
+		snprintf(cfg->queue_sched[q], sizeof(cfg->queue_sched[q]),
+			 "%s", yang_dnode_get_string(args->dnode, NULL));
+	else if (!strcmp(leaf, "random-detect"))
+		cfg->queue_red[q] = yang_dnode_get_bool(args->dnode, NULL);
+	zebra_policy_sync_all();
+	return NB_OK;
+}
+
+int zebra_policy_if_queue_field_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *queue = yang_dnode_get_parent(args->dnode,
+							     "queue");
+	const char *ifname = policy_ifname_from_dnode(args->dnode);
+	uint8_t q = queue ? yang_dnode_get_uint8(queue, "queue-id") : 0;
+	struct zebra_policy_if *cfg = zebra_policy_if_get(ifname, false);
+	const char *leaf = args->dnode->schema->name;
+
+	if (args->event == NB_EV_APPLY && cfg &&
+	    q < ZEBRA_POLICY_MAX_QUEUE) {
+		if (!strcmp(leaf, "drop-profile"))
+			cfg->queue_drop[q][0] = ' ';
+		else if (!strcmp(leaf, "scheduler-profile"))
+			cfg->queue_sched[q][0] = ' ';
+		else if (!strcmp(leaf, "random-detect"))
+			cfg->queue_red[q] = false;
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_policy_map_policer_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *p = yang_dnode_get_parent(args->dnode,
+							 "policy-map");
+	const char *name = p ? yang_dnode_get_string(p, "name") : NULL;
+	struct zebra_policy_map *pm = zebra_policy_map_lookup(name);
+
+	if (args->event == NB_EV_APPLY && pm) {
+		snprintf(pm->policer, sizeof(pm->policer), "%s",
+			 yang_dnode_get_string(args->dnode, NULL));
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_policy_map_policer_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *p = yang_dnode_get_parent(args->dnode,
+							 "policy-map");
+	const char *name = p ? yang_dnode_get_string(p, "name") : NULL;
+	struct zebra_policy_map *pm = zebra_policy_map_lookup(name);
+
+	if (args->event == NB_EV_APPLY && pm) {
+		pm->policer[0] = ' ';
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_policy_map_redirect_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *p = yang_dnode_get_parent(args->dnode,
+							 "policy-map");
+	const char *name = p ? yang_dnode_get_string(p, "name") : NULL;
+	struct zebra_policy_map *pm = zebra_policy_map_lookup(name);
+
+	if (args->event == NB_EV_APPLY && pm) {
+		snprintf(pm->redirect, sizeof(pm->redirect), "%s",
+			 yang_dnode_get_string(args->dnode, NULL));
+		zebra_policy_sync_all();
+	}
+	return NB_OK;
+}
+
+int zebra_policy_policy_map_redirect_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *p = yang_dnode_get_parent(args->dnode,
+							 "policy-map");
+	const char *name = p ? yang_dnode_get_string(p, "name") : NULL;
+	struct zebra_policy_map *pm = zebra_policy_map_lookup(name);
+
+	if (args->event == NB_EV_APPLY && pm) {
+		pm->redirect[0] = ' ';
 		zebra_policy_sync_all();
 	}
 	return NB_OK;

@@ -215,9 +215,103 @@ DEFPY(show_qos_interface, show_qos_interface_cmd,
 			cfg->policer_in[0] ? cfg->policer_in : "-");
 		vty_out(vty, "  port-policer output   : %s\n",
 			cfg->policer_out[0] ? cfg->policer_out : "-");
+		vty_out(vty, "  qos domain            : %u\n", cfg->domain);
+		for (uint8_t q = 0; q < ZEBRA_POLICY_MAX_QUEUE; q++)
+			if (cfg->queue_sched[q][0] || cfg->queue_drop[q][0] ||
+			    cfg->queue_red[q])
+				vty_out(vty,
+					"  queue %u sched %s drop %s red %s\n",
+					q,
+					cfg->queue_sched[q][0]
+						? cfg->queue_sched[q]
+						: "-",
+					cfg->queue_drop[q][0]
+						? cfg->queue_drop[q]
+						: "-",
+					cfg->queue_red[q] ? "yes" : "no");
 	}
 	if (!found)
 		vty_out(vty, "No interface QoS configured.\n");
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_qos_domain, show_qos_domain_cmd,
+      "show qos domain [(0-6)$id]",
+      SHOW_STR
+      "QoS information\n"
+      "QoS domain\n"
+      "Domain ID\n")
+{
+	bool found = false;
+
+	for (uint8_t i = 0; i < ZEBRA_POLICY_MAX_DOMAIN; i++) {
+		struct zebra_policy_domain *d = &zebra_policy_domains[i];
+
+		if (!d->used || (id && d->id != id))
+			continue;
+		found = true;
+		vty_out(vty, "qos domain %u\n", d->id);
+		for (uint8_t cos = 0; cos < 8; cos++)
+			vty_out(vty,
+				"  cos %u -> tc %u color %s\n", cos,
+				d->cos_tc[cos],
+				d->cos_color[cos] == 0
+					? "green"
+					: (d->cos_color[cos] == 1 ? "yellow"
+								  : "red"));
+	}
+	if (!found)
+		vty_out(vty, "No QoS domain configured.\n");
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_qos_scheduler, show_qos_scheduler_cmd,
+      "show qos scheduler-profile [WORD$name]",
+      SHOW_STR
+      "QoS information\n"
+      "Scheduler profile\n"
+      "Profile name\n")
+{
+	bool found = false;
+
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++) {
+		struct zebra_policy_scheduler *p = &zebra_policy_schedulers[i];
+
+		if (!p->used || (name && strcmp(p->name, name)))
+			continue;
+		found = true;
+		vty_out(vty,
+			"scheduler-profile %s mode %s weight %u pir %u\n",
+			p->name, p->mode == 0 ? "sp" : "dwrr", p->weight,
+			p->pir);
+	}
+	if (!found)
+		vty_out(vty, "No scheduler profile configured.\n");
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_qos_drop, show_qos_drop_cmd,
+      "show qos drop-profile [WORD$name]",
+      SHOW_STR
+      "QoS information\n"
+      "Drop profile\n"
+      "Profile name\n")
+{
+	bool found = false;
+
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++) {
+		struct zebra_policy_drop *p = &zebra_policy_drops[i];
+
+		if (!p->used || (name && strcmp(p->name, name)))
+			continue;
+		found = true;
+		vty_out(vty,
+			"drop-profile %s green %u/%u yellow %u/%u red %u/%u\n",
+			p->name, p->green_max, p->green_prob, p->yellow_max,
+			p->yellow_prob, p->red_max, p->red_prob);
+	}
+	if (!found)
+		vty_out(vty, "No drop profile configured.\n");
 	return CMD_SUCCESS;
 }
 
@@ -229,4 +323,7 @@ void zebra_policy_show_init(void)
 	install_element(VIEW_NODE, &show_qos_policer_cmd);
 	install_element(VIEW_NODE, &show_qos_shape_cmd);
 	install_element(VIEW_NODE, &show_qos_interface_cmd);
+	install_element(VIEW_NODE, &show_qos_domain_cmd);
+	install_element(VIEW_NODE, &show_qos_scheduler_cmd);
+	install_element(VIEW_NODE, &show_qos_drop_cmd);
 }

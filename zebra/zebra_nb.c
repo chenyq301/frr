@@ -1400,6 +1400,14 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.cbs = { .modify = zebra_policy_policy_map_class_modify, .destroy = zebra_policy_policy_map_class_destroy }
 		},
 		{
+			.xpath = "/frr-zebra:zebra/switch/acl/policy-map/policer",
+			.cbs = { .modify = zebra_policy_policy_map_policer_modify, .destroy = zebra_policy_policy_map_policer_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/acl/policy-map/redirect",
+			.cbs = { .modify = zebra_policy_policy_map_redirect_modify, .destroy = zebra_policy_policy_map_redirect_destroy }
+		},
+		{
 			.xpath = "/frr-zebra:zebra/switch/qos/enabled",
 			.cbs = {
 				.modify = zebra_policy_qos_enabled_modify,
@@ -1441,6 +1449,66 @@ const struct frr_yang_module_info frr_zebra_info = {
 		{
 			.xpath = "/frr-zebra:zebra/switch/qos/port-shape-profile/pir",
 			.cbs = { .modify = zebra_policy_shape_pir_modify, .destroy = zebra_policy_shape_pir_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/domains/domain",
+			.cbs = { .create = zebra_policy_domain_create, .destroy = zebra_policy_domain_destroy, .apply_finish = zebra_policy_apply_finish }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/domains/domain/cos-map",
+			.cbs = { .create = zebra_policy_domain_cos_create, .destroy = zebra_policy_domain_cos_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/domains/domain/cos-map/tc",
+			.cbs = { .modify = zebra_policy_domain_cos_field_modify, .destroy = zebra_policy_domain_cos_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/domains/domain/cos-map/color",
+			.cbs = { .modify = zebra_policy_domain_cos_field_modify, .destroy = zebra_policy_domain_cos_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/scheduler-profile",
+			.cbs = { .create = zebra_policy_scheduler_create, .destroy = zebra_policy_scheduler_destroy, .apply_finish = zebra_policy_apply_finish }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/scheduler-profile/mode",
+			.cbs = { .modify = zebra_policy_scheduler_field_modify, .destroy = zebra_policy_scheduler_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/scheduler-profile/weight",
+			.cbs = { .modify = zebra_policy_scheduler_field_modify, .destroy = zebra_policy_scheduler_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/scheduler-profile/pir",
+			.cbs = { .modify = zebra_policy_scheduler_field_modify, .destroy = zebra_policy_scheduler_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile",
+			.cbs = { .create = zebra_policy_drop_create, .destroy = zebra_policy_drop_destroy, .apply_finish = zebra_policy_apply_finish }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile/green/maximum",
+			.cbs = { .modify = zebra_policy_drop_field_modify, .destroy = zebra_policy_drop_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile/green/probability",
+			.cbs = { .modify = zebra_policy_drop_field_modify, .destroy = zebra_policy_drop_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile/yellow/maximum",
+			.cbs = { .modify = zebra_policy_drop_field_modify, .destroy = zebra_policy_drop_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile/yellow/probability",
+			.cbs = { .modify = zebra_policy_drop_field_modify, .destroy = zebra_policy_drop_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile/red/maximum",
+			.cbs = { .modify = zebra_policy_drop_field_modify, .destroy = zebra_policy_drop_field_destroy }
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile/red/probability",
+			.cbs = { .modify = zebra_policy_drop_field_modify, .destroy = zebra_policy_drop_field_destroy }
 		},
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/service-policy/input",
@@ -1490,6 +1558,26 @@ const struct frr_yang_module_info frr_zebra_info = {
 				.modify = zebra_policy_if_policer_out_modify,
 				.destroy = zebra_policy_if_policer_out_destroy,
 			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/domain",
+			.cbs = { .modify = zebra_policy_if_domain_modify, .destroy = zebra_policy_if_domain_destroy }
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue",
+			.cbs = { .create = zebra_policy_if_queue_create, .destroy = zebra_policy_if_queue_destroy, .apply_finish = zebra_policy_apply_finish }
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue/drop-profile",
+			.cbs = { .modify = zebra_policy_if_queue_field_modify, .destroy = zebra_policy_if_queue_field_destroy }
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue/scheduler-profile",
+			.cbs = { .modify = zebra_policy_if_queue_field_modify, .destroy = zebra_policy_if_queue_field_destroy }
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue/random-detect",
+			.cbs = { .modify = zebra_policy_if_queue_field_modify, .destroy = zebra_policy_if_queue_field_destroy }
 		},
 		{
 			.xpath = "/frr-zebra:zebra/switch/mac-address-table/aging-time",

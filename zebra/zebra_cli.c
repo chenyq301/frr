@@ -3491,6 +3491,18 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 			.cbs.cli_show = zebra_policy_cli_show_shape,
 		},
 		{
+			.xpath = "/frr-zebra:zebra/switch/qos/domains/domain",
+			.cbs.cli_show = zebra_policy_cli_show_domain,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/scheduler-profile",
+			.cbs.cli_show = zebra_policy_cli_show_scheduler,
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/qos/drop-profile",
+			.cbs.cli_show = zebra_policy_cli_show_drop,
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/service-policy/input",
 			.cbs.cli_show = zebra_policy_cli_show_service_input,
 		},
@@ -3517,6 +3529,22 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/port-policer-output",
 			.cbs.cli_show = zebra_policy_cli_show_qos_policer_out,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/domain",
+			.cbs.cli_show = zebra_policy_cli_show_if_domain,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue/drop-profile",
+			.cbs.cli_show = zebra_policy_cli_show_if_queue_drop,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue/scheduler-profile",
+			.cbs.cli_show = zebra_policy_cli_show_if_queue_sched,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/qos/queue/random-detect",
+			.cbs.cli_show = zebra_policy_cli_show_if_queue_red,
 		},
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport",

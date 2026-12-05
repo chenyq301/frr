@@ -26,6 +26,8 @@ extern "C" {
 #define ZEBRA_POLICY_ACL_DEFAULT_PREF 4999
 #define ZEBRA_POLICY_QOS_POLICER_PREF 5000
 #define ZEBRA_POLICY_QOS_TRUST_PREF 5100
+#define ZEBRA_POLICY_MAX_DOMAIN 7
+#define ZEBRA_POLICY_MAX_QUEUE 8
 
 enum zebra_policy_acl_type {
 	ZEBRA_POLICY_ACL_IP = 0,
@@ -69,6 +71,31 @@ struct zebra_policy_map {
 	bool used;
 	char name[33];
 	char class_map[33];
+	char policer[33];
+	char redirect[IFNAMSIZ];
+};
+
+struct zebra_policy_domain {
+	bool used;
+	uint8_t id;
+	uint8_t cos_tc[8];
+	uint8_t cos_color[8]; /* 0 green, 1 yellow, 2 red */
+};
+
+struct zebra_policy_scheduler {
+	bool used;
+	char name[33];
+	uint8_t mode; /* 0 sp, 1 dwrr */
+	uint32_t weight;
+	uint32_t pir;
+};
+
+struct zebra_policy_drop {
+	bool used;
+	char name[33];
+	uint32_t green_max, green_prob;
+	uint32_t yellow_max, yellow_prob;
+	uint32_t red_max, red_prob;
 };
 
 struct zebra_policy_policer {
@@ -96,6 +123,10 @@ struct zebra_policy_if {
 	char shape[33];
 	char policer_in[33];
 	char policer_out[33];
+	uint8_t domain;
+	char queue_sched[ZEBRA_POLICY_MAX_QUEUE][33];
+	char queue_drop[ZEBRA_POLICY_MAX_QUEUE][33];
+	bool queue_red[ZEBRA_POLICY_MAX_QUEUE];
 };
 
 struct interface;
@@ -116,6 +147,10 @@ extern struct zebra_policy_shape
 	zebra_policy_shapes[ZEBRA_POLICY_MAX_PROFILE];
 extern bool zebra_policy_qos_enabled;
 extern struct zebra_policy_if zebra_policy_ifs[ZEBRA_POLICY_MAX_IF];
+extern struct zebra_policy_domain zebra_policy_domains[ZEBRA_POLICY_MAX_DOMAIN];
+extern struct zebra_policy_scheduler
+	zebra_policy_schedulers[ZEBRA_POLICY_MAX_PROFILE];
+extern struct zebra_policy_drop zebra_policy_drops[ZEBRA_POLICY_MAX_PROFILE];
 
 void zebra_policy_init(void);
 void zebra_policy_fini(void);
@@ -129,6 +164,9 @@ struct zebra_policy_class *zebra_policy_class_lookup(const char *name);
 struct zebra_policy_map *zebra_policy_map_lookup(const char *name);
 struct zebra_policy_policer *zebra_policy_policer_lookup(const char *name);
 struct zebra_policy_shape *zebra_policy_shape_lookup(const char *name);
+struct zebra_policy_domain *zebra_policy_domain_lookup(uint8_t id);
+struct zebra_policy_scheduler *zebra_policy_scheduler_lookup(const char *name);
+struct zebra_policy_drop *zebra_policy_drop_lookup(const char *name);
 
 /* config write */
 void zebra_policy_cli_show_acl_ip(struct vty *vty, const struct lyd_node *dnode,
@@ -153,6 +191,15 @@ void zebra_policy_cli_show_service_policy(struct vty *vty,
 					  const struct lyd_node *dnode,
 					  bool show_defaults);
 void zebra_policy_cli_show_policer(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_domain(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_scheduler(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_drop(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_qos_domain(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_qos_queue(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_if_domain(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_if_queue_drop(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_if_queue_sched(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
+void zebra_policy_cli_show_if_queue_red(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
 void zebra_policy_cli_show_shape(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
 void zebra_policy_cli_show_qos_global(struct vty *vty,
 				      const struct lyd_node *dnode,
@@ -206,6 +253,30 @@ int zebra_policy_class_map_access_list_destroy(struct nb_cb_destroy_args *args);
 int zebra_policy_policy_map_class_destroy(struct nb_cb_destroy_args *args);
 int zebra_policy_policer_field_destroy(struct nb_cb_destroy_args *args);
 int zebra_policy_shape_pir_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_domain_create(struct nb_cb_create_args *args);
+int zebra_policy_domain_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_domain_cos_create(struct nb_cb_create_args *args);
+int zebra_policy_domain_cos_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_scheduler_create(struct nb_cb_create_args *args);
+int zebra_policy_scheduler_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_scheduler_field_modify(struct nb_cb_modify_args *args);
+int zebra_policy_drop_create(struct nb_cb_create_args *args);
+int zebra_policy_drop_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_drop_field_modify(struct nb_cb_modify_args *args);
+int zebra_policy_if_domain_modify(struct nb_cb_modify_args *args);
+int zebra_policy_if_domain_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_if_queue_create(struct nb_cb_create_args *args);
+int zebra_policy_if_queue_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_if_queue_field_modify(struct nb_cb_modify_args *args);
+int zebra_policy_if_queue_field_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_policy_map_policer_modify(struct nb_cb_modify_args *args);
+int zebra_policy_policy_map_policer_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_policy_map_redirect_modify(struct nb_cb_modify_args *args);
+int zebra_policy_policy_map_redirect_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_domain_cos_field_modify(struct nb_cb_modify_args *args);
+int zebra_policy_domain_cos_field_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_scheduler_field_destroy(struct nb_cb_destroy_args *args);
+int zebra_policy_drop_field_destroy(struct nb_cb_destroy_args *args);
 void zebra_policy_apply_finish(struct nb_cb_apply_finish_args *args);
 
 #ifdef __cplusplus

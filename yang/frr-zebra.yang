@@ -2351,6 +2351,39 @@ module frr-zebra {
           description
             "Egress port policer profile.";
         }
+
+        leaf domain {
+          type uint8 {
+            range "0..6";
+          }
+          description
+            "QoS domain identifier.";
+        }
+
+        list queue {
+          key "queue-id";
+          description
+            "Per-queue QoS configuration.";
+
+          leaf queue-id {
+            type uint8 {
+              range "0..7";
+            }
+          }
+          leaf drop-profile {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf scheduler-profile {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf random-detect {
+            type boolean;
+          }
+        }
       }
 
       container link-params {
@@ -3499,6 +3532,16 @@ module frr-zebra {
               length "1..32";
             }
           }
+          leaf policer {
+            type string {
+              length "1..32";
+            }
+          }
+          leaf redirect {
+            type string {
+              length "1..64";
+            }
+          }
         }
       }
 
@@ -3554,6 +3597,91 @@ module frr-zebra {
             units "kbps";
           }
         }
+
+        container domains {
+        description
+          "QoS domain mapping tables.";
+
+        list domain {
+          key "id";
+          leaf id {
+            type uint8 {
+              range "0..6";
+            }
+          }
+          list cos-map {
+            key "cos";
+            leaf cos {
+              type uint8 {
+                range "0..7";
+              }
+            }
+            leaf tc {
+              type uint8 {
+                range "0..7";
+              }
+            }
+            leaf color {
+              type enumeration {
+                enum green;
+                enum yellow;
+                enum red;
+              }
+            }
+          }
+        }
+      }
+
+      list scheduler-profile {
+        key "name";
+        description
+          "Queue scheduler profile.";
+
+        leaf name {
+          type string {
+            length "1..32";
+          }
+        }
+        leaf mode {
+          type enumeration {
+            enum sp;
+            enum dwrr;
+          }
+        }
+        leaf weight {
+          type uint8 {
+            range "1..100";
+          }
+        }
+        leaf pir {
+          type uint32;
+          units "kbps";
+        }
+      }
+
+      list drop-profile {
+        key "name";
+        description
+          "Queue drop profile.";
+
+        leaf name {
+          type string {
+            length "1..32";
+          }
+        }
+        container green {
+          leaf maximum { type uint16 { range "12..30000"; } }
+          leaf probability { type uint8 { range "0..100"; } }
+        }
+        container yellow {
+          leaf maximum { type uint16 { range "12..30000"; } }
+          leaf probability { type uint8 { range "0..100"; } }
+        }
+        container red {
+          leaf maximum { type uint16 { range "12..30000"; } }
+          leaf probability { type uint8 { range "0..100"; } }
+        }
+      }
       }
 
       container mac-address-table {
