@@ -87,6 +87,11 @@ struct ptpd_port {
 	int8_t log_sync;
 	int8_t log_delay;
 	enum ptpd_delay delay;
+	bool announce_set;
+	bool sync_set;
+	bool delay_set;
+	bool local_priority_set;
+	bool asymmetry_set;
 	int32_t asymmetry_ns;
 	uint32_t ingress_latency_ns;
 	uint32_t egress_latency_ns;
@@ -107,6 +112,7 @@ struct ptpd_config {
 	uint8_t clock_class;
 	uint8_t clock_accuracy;
 	uint16_t variance;
+	uint8_t minor_version;
 	bool slave_only;
 	bool two_step;
 	bool unicast;
@@ -170,6 +176,7 @@ void ptpd_schedule_apply(void);
 struct ptpd_port *ptpd_port_get(const char *ifname, bool create);
 void ptpd_port_delete(const char *ifname);
 struct ptpd_port *ptpd_port_lookup(const char *ifname);
+bool ptpd_link_is_up(const char *ifname);
 const char *ptpd_mode_str(enum ptpd_mode mode);
 const char *ptpd_profile_str(enum ptpd_profile profile);
 const char *ptpd_transport_str(enum ptpd_transport transport);

@@ -39,6 +39,7 @@ extern struct event_loop *master;
 #define VTYSH_MSTPD 0x800000
 #define VTYSH_LLDPD 0x1000000
 #define VTYSH_DOT1XD 0x2000000
+#define VTYSH_PTPD 0x4000000
 
 #define VTYSH_RCV_BUF_MAX 16777216
 
@@ -55,7 +56,7 @@ extern struct event_loop *master;
 		VTYSH_PIM6D | VTYSH_NHRPD | VTYSH_EIGRPD | VTYSH_BABELD |      \
 		VTYSH_SHARPD | VTYSH_PBRD | VTYSH_STATICD | VTYSH_BFDD |       \
 		VTYSH_FABRICD | VTYSH_VRRPD | VTYSH_PATHD | VTYSH_MGMTD |      \
-		VTYSH_LACPD | VTYSH_MSTPD | VTYSH_LLDPD | VTYSH_DOT1XD
+		VTYSH_LACPD | VTYSH_MSTPD | VTYSH_LLDPD | VTYSH_DOT1XD | VTYSH_PTPD
 #define VTYSH_ACL_CONFIG                                                       \
 	VTYSH_BABELD | VTYSH_BGPD | VTYSH_EIGRPD | VTYSH_ISISD |               \
 		VTYSH_FABRICD | VTYSH_LDPD | VTYSH_NHRPD | VTYSH_OSPF6D |      \
@@ -87,7 +88,7 @@ extern struct event_loop *master;
 	VTYSH_OSPFD | VTYSH_OSPF6D | \
 		VTYSH_ISISD | VTYSH_PIMD | VTYSH_PIM6D | VTYSH_NHRPD |         \
 		VTYSH_EIGRPD | VTYSH_BABELD | VTYSH_PBRD | VTYSH_FABRICD |     \
-		VTYSH_VRRPD | VTYSH_MGMTD | VTYSH_LACPD | VTYSH_MSTPD | VTYSH_LLDPD | VTYSH_DOT1XD
+		VTYSH_VRRPD | VTYSH_MGMTD | VTYSH_LACPD | VTYSH_MSTPD | VTYSH_LLDPD | VTYSH_DOT1XD | VTYSH_PTPD
 #define VTYSH_INTERFACE VTYSH_INTERFACE_SUBSET | VTYSH_BGPD
 #define VTYSH_VRF	VTYSH_INTERFACE_SUBSET | VTYSH_BGPD
 #define VTYSH_KEYS                                                                                \
@@ -183,6 +184,6 @@ struct vtysh_client {
 	uint32_t lost_msgs;
 };
 
-extern struct vtysh_client vtysh_client[26];
+extern struct vtysh_client vtysh_client[27];
 
 #endif /* VTYSH_H */

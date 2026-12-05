@@ -6,6 +6,9 @@
 #include <zebra.h>
 
 #include <errno.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,6 +58,7 @@ static void ptpd_defaults(struct ptpd_config *cfg)
 	cfg->clock_class = 248;
 	cfg->clock_accuracy = 0xFE;
 	cfg->variance = 0xFFFF;
+	cfg->minor_version = 0; /* IEEE 1588-2008 default; 1 = 1588-2019 */
 	cfg->slave_only = false;
 	cfg->two_step = true;
 	cfg->unicast = false;
@@ -146,6 +150,26 @@ struct ptpd_port *ptpd_port_lookup(const char *ifname)
 	return NULL;
 }
 
+bool ptpd_link_is_up(const char *ifname)
+{
+	struct ifreq ifr;
+	int fd;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return false;
+
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+	if (ioctl(fd, SIOCGIFFLAGS, &ifr) < 0) {
+		close(fd);
+		return false;
+	}
+	close(fd);
+
+	return !!(ifr.ifr_flags & IFF_UP);
+}
+
 struct ptpd_port *ptpd_port_get(const char *ifname, bool create)
 {
 	struct ptpd_port *port;
@@ -176,6 +200,8 @@ struct ptpd_port *ptpd_port_get(const char *ifname, bool create)
 		port->ifindex = ifp->ifindex;
 		port->up = if_is_up(ifp);
 	}
+	if (!port->up)
+		port->up = ptpd_link_is_up(ifname);
 
 	listnode_add(ptpd->cfg.ports, port);
 	return port;
@@ -203,6 +229,7 @@ void ptpd_schedule_apply(void)
 	if (!ptpd_master)
 		return;
 
+	ptpd->restart_count = 0;
 	event_cancel(&ptpd->apply_ev);
 	event_add_timer_msec(ptpd_master, ptpd_apply_timer, NULL,
 			     PTPD_APPLY_DELAY_MS, &ptpd->apply_ev);
@@ -235,7 +262,6 @@ void ptpd_apply_config(void)
 	}
 
 	ptpd_engine_stop();
-	ptpd->restart_count = 0;
 	ptpd->state = PTPD_ENGINE_STARTING;
 	if (ptpd_engine_start() < 0) {
 		ptpd->state = PTPD_ENGINE_ERROR;
@@ -333,9 +359,9 @@ const char *ptpd_profile_str(enum ptpd_profile profile)
 	case PTPD_PROFILE_DEFAULT:
 		return "default";
 	case PTPD_PROFILE_G8275_1:
-		return "g8275.1";
+		return "g8275-1";
 	case PTPD_PROFILE_G8275_2:
-		return "g8275.2";
+		return "g8275-2";
 	}
 	return "unknown";
 }

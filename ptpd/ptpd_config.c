@@ -232,11 +232,15 @@ int ptpd_render_config(void)
 	fprintf(fp, "clockAccuracy\t\t0x%02X\n", ptpd->cfg.clock_accuracy);
 	fprintf(fp, "offsetScaledLogVariance\t0x%04X\n", ptpd->cfg.variance);
 	fprintf(fp, "clientOnly\t\t%d\n", ptpd->cfg.slave_only ? 1 : 0);
+	fprintf(fp, "ptp_minor_version\t%u\n", ptpd->cfg.minor_version);
 	fprintf(fp, "time_stamping\t\t%s\n", ptpd_time_stamping());
 	fprintf(fp, "twoStepFlag\t\t%d\n",
 		ptpd->cfg.timestamp == PTPD_TIMESTAMP_SOFTWARE
 			? 1
 			: (ptpd->cfg.two_step ? 1 : 0));
+	if (ptpd->cfg.mode == PTPD_MODE_TC_E2E ||
+	    ptpd->cfg.mode == PTPD_MODE_TC_P2P)
+		fprintf(fp, "tc_spanning_tree\t1\n");
 	fprintf(fp, "clock_servo\t\t%s\n",
 		ptpd_servo_name(ptpd->cfg.servo));
 	fprintf(fp, "step_threshold\t\t%.9f\n",
@@ -272,17 +276,36 @@ int ptpd_render_config(void)
 	}
 
 	for (ALL_LIST_ELEMENTS_RO(ptpd->cfg.ports, node, port)) {
+		int8_t ann;
+		int8_t sync;
+		int8_t delay;
+		enum ptpd_delay mech;
+		uint8_t local_priority;
+		int32_t asym;
+
 		if (!port->enabled)
 			continue;
 
+		ann = port->announce_set ? port->log_announce
+					 : ptpd_effective_log_announce();
+		sync = port->sync_set ? port->log_sync
+				      : ptpd_effective_log_sync();
+		delay = port->delay_set ? port->log_delay
+					: ptpd_effective_log_delay();
+		mech = port->delay_set ? port->delay : ptpd->cfg.delay;
+		local_priority = port->local_priority_set
+					 ? port->local_priority
+					 : ptpd->cfg.local_priority;
+		asym = port->asymmetry_set ? port->asymmetry_ns
+					   : ptpd->cfg.asymmetry_ns;
+
 		fprintf(fp, "\n[%s]\n", port->ifname);
-		fprintf(fp, "logAnnounceInterval\t%d\n",
-			port->log_announce);
-		fprintf(fp, "logSyncInterval\t\t%d\n", port->log_sync);
-		fprintf(fp, "logMinDelayReqInterval\t%d\n", port->log_delay);
+		fprintf(fp, "logAnnounceInterval\t%d\n", ann);
+		fprintf(fp, "logSyncInterval\t\t%d\n", sync);
+		fprintf(fp, "logMinDelayReqInterval\t%d\n", delay);
 		fprintf(fp, "delay_mechanism\t\t%s\n",
-			port->delay == PTPD_DELAY_P2P ? "P2P" : "E2E");
-		fprintf(fp, "delayAsymmetry\t\t%d\n", port->asymmetry_ns);
+			mech == PTPD_DELAY_P2P ? "P2P" : "E2E");
+		fprintf(fp, "delayAsymmetry\t\t%d\n", asym);
 		fprintf(fp, "ingressLatency\t\t%u\n",
 			port->ingress_latency_ns);
 		fprintf(fp, "egressLatency\t\t%u\n",
@@ -290,7 +313,7 @@ int ptpd_render_config(void)
 		if (ptpd->cfg.profile == PTPD_PROFILE_G8275_1 ||
 		    ptpd->cfg.profile == PTPD_PROFILE_G8275_2)
 			fprintf(fp, "G.8275.portDS.localPriority %u\n",
-				port->local_priority);
+				local_priority);
 	}
 
 	if (fclose(fp) != 0) {

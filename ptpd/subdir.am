@@ -1,0 +1,29 @@
+#
+# ptpd
+#
+
+if PTPD
+sbin_PROGRAMS += ptpd/ptpd
+vtysh_daemons += ptpd
+rt_enabled += --enabled ptpd
+endif
+
+ptpd_ptpd_SOURCES = \
+	ptpd/ptpd_main.c \
+	ptpd/ptpd.c \
+	ptpd/ptpd_config.c \
+	ptpd/ptpd_engine.c \
+	ptpd/ptpd_pmc.c \
+	ptpd/ptpd_vty.c \
+	ptpd/ptpd_zebra.c \
+	# end
+
+ptpd_ptpd_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+clippy_scan += \
+	ptpd/ptpd_vty.c \
+	# end
+
+noinst_HEADERS += \
+	ptpd/ptpd.h \
+	# end
