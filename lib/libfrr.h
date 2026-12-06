@@ -111,6 +111,7 @@ DECLARE_DLIST(log_args, struct log_arg, itm);
 #define LLDPD_VTY_PORT 2626
 #define DOT1XD_VTY_PORT 2627
 #define PTPD_VTY_PORT 2628
+#define NTPD_VTY_PORT 2629
 /* Registry of daemons' port defaults */
 
 enum frr_cli_mode {

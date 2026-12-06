@@ -1,0 +1,29 @@
+#
+# ntpd
+#
+
+if NTPD
+sbin_PROGRAMS += ntpd/ntpd
+vtysh_daemons += ntpd
+rt_enabled += --enabled ntpd
+endif
+
+ntpd_ntpd_SOURCES = \
+	ntpd/ntpd_main.c \
+	ntpd/ntpd.c \
+	ntpd/ntpd_config.c \
+	ntpd/ntpd_engine.c \
+	ntpd/ntpd_ntpq.c \
+	ntpd/ntpd_vty.c \
+	ntpd/ntpd_zebra.c \
+	# end
+
+ntpd_ntpd_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+clippy_scan += \
+	ntpd/ntpd_vty.c \
+	# end
+
+noinst_HEADERS += \
+	ntpd/ntpd.h \
+	# end
