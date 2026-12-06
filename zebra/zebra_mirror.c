@@ -519,31 +519,128 @@ static void mirror_source_remove(uint8_t id, const char *ifname)
  * Interface events / init
  * ------------------------------------------------------------------------- */
 
-static void mirror_sync_all(void)
+static bool mirror_session_has_source(const struct zebra_mirror_session *s)
 {
-	for (uint8_t id = 1; id <= ZEBRA_MIRROR_MAX_SESSIONS; id++)
-		if (zebra_mirror_sessions[id].configured)
-			(void)zebra_mirror_session_sync(id);
+	for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++)
+		if (s->sources[i].ifname[0])
+			return true;
+	return false;
+}
+
+static bool mirror_session_matches_if(const struct zebra_mirror_session *s,
+				      const struct interface *ifp)
+{
+	if (!s->configured || !ifp)
+		return false;
+	if (s->dest.ifname[0] && !strcmp(s->dest.ifname, ifp->name))
+		return true;
+	for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++)
+		if (s->sources[i].ifname[0] &&
+		    !strcmp(s->sources[i].ifname, ifp->name))
+			return true;
+	return false;
+}
+
+static void mirror_session_refresh_state(struct zebra_mirror_session *s)
+{
+	struct interface *ifp;
+	bool any_down = false;
+	bool installed = true;
+	bool has_source = false;
+
+	if (!s->configured) {
+		s->state = ZEBRA_MIRROR_STATE_DOWN;
+		return;
+	}
+
+	if (!s->dest.present || !s->dest.ifname[0]) {
+		s->state = ZEBRA_MIRROR_STATE_INCOMPLETE;
+		return;
+	}
+
+	ifp = mirror_ifp_lookup(s->dest.ifname);
+	if (!ifp) {
+		s->state = ZEBRA_MIRROR_STATE_MISSING;
+		return;
+	}
+	if (!if_is_up(ifp))
+		any_down = true;
+
+	for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++) {
+		struct zebra_mirror_source *src = &s->sources[i];
+		struct interface *sifp;
+
+		if (!src->ifname[0])
+			continue;
+		has_source = true;
+		sifp = mirror_ifp_lookup(src->ifname);
+		if (!sifp || !if_is_up(sifp))
+			any_down = true;
+		if ((src->dir == ZEBRA_MIRROR_DIR_RX ||
+		     src->dir == ZEBRA_MIRROR_DIR_BOTH) &&
+		    !src->installed_rx)
+			installed = false;
+		if ((src->dir == ZEBRA_MIRROR_DIR_TX ||
+		     src->dir == ZEBRA_MIRROR_DIR_BOTH) &&
+		    !src->installed_tx)
+			installed = false;
+	}
+
+	if (!has_source) {
+		s->state = ZEBRA_MIRROR_STATE_INACTIVE;
+		zlog_debug("MIRROR: session %u state=inactive (no source)",
+			   s->id);
+		return;
+	}
+
+	if (any_down) {
+		s->state = ZEBRA_MIRROR_STATE_INACTIVE;
+		snprintf(s->last_error, sizeof(s->last_error),
+			 "mirror port is down");
+		zlog_debug("MIRROR: session %u state=inactive (port down)",
+			   s->id);
+		return;
+	}
+
+	s->state = installed ? ZEBRA_MIRROR_STATE_UP : ZEBRA_MIRROR_STATE_DOWN;
+	zlog_debug("MIRROR: session %u state=%s", s->id,
+		   zebra_mirror_state_str(s->state));
+}
+
+static void mirror_if_state_update(struct interface *ifp, bool up)
+{
+	(void)up;
+	for (uint8_t id = 1; id <= ZEBRA_MIRROR_MAX_SESSIONS; id++) {
+		struct zebra_mirror_session *s = &zebra_mirror_sessions[id];
+
+		if (mirror_session_matches_if(s, ifp))
+			mirror_session_refresh_state(s);
+	}
 }
 
 static int mirror_if_add_hook(struct interface *ifp)
 {
-	(void)ifp;
-	mirror_sync_all();
+	for (uint8_t id = 1; id <= ZEBRA_MIRROR_MAX_SESSIONS; id++) {
+		struct zebra_mirror_session *s = &zebra_mirror_sessions[id];
+
+		if (!mirror_session_matches_if(s, ifp))
+			continue;
+		/* A session may predate the interface.  Install only this
+		 * session; do not replay unrelated mirror sessions. */
+		(void)zebra_mirror_session_sync(id);
+	}
 	return 0;
 }
 
 static int mirror_if_up_hook(struct interface *ifp)
 {
-	(void)ifp;
-	mirror_sync_all();
+	mirror_if_state_update(ifp, true);
 	return 0;
 }
 
 static int mirror_if_down_hook(struct interface *ifp)
 {
-	(void)ifp;
-	mirror_sync_all();
+	mirror_if_state_update(ifp, false);
 	return 0;
 }
 

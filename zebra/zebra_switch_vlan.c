@@ -196,25 +196,49 @@ void zebra_switch_vlan_members_string(uint16_t vlan_id, char *buf, size_t len)
 	}
 }
 
-void zebra_switch_vlan_members_update_all(void)
+void zebra_switch_vlan_members_update(uint16_t vid)
 {
 	char members[512];
 	char ifname[IFNAMSIZ];
 
+	if (vid < ZEBRA_SWITCH_VLAN_MIN || vid > ZEBRA_SWITCH_VLAN_MAX)
+		return;
+	if (!zebra_switch_vlan_exists(vid))
+		return;
+	if (!zebra_switch_svi_name(vid, ifname, sizeof(ifname)))
+		return;
+	if (!zebra_switch_interface_lookup(ifname))
+		return;
+
+	zebra_switch_vlan_members_string(vid, members, sizeof(members));
+	zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_MEMBERS_UPDATE, NULL,
+				   vid, members);
+}
+
+void zebra_switch_vlan_members_update_all(void)
+{
 	for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
-	     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++) {
-		if (!zebra_switch_vlan_exists(vid))
-			continue;
+	     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++)
+		zebra_switch_vlan_members_update(vid);
+}
 
-		if (!zebra_switch_svi_name(vid, ifname, sizeof(ifname)))
-			continue;
+void zebra_switch_vlan_members_update_vlans(const uint8_t *changed)
+{
+	if (!changed)
+		return;
 
-		if (!zebra_switch_interface_lookup(ifname))
-			continue;
+	for (size_t i = 0; i < ZEBRA_SWITCH_VLAN_MAP_BYTES; i++) {
+		uint8_t bits = changed[i];
 
-		zebra_switch_vlan_members_string(vid, members, sizeof(members));
-		zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_MEMBERS_UPDATE,
-					   NULL, vid, members);
+		while (bits) {
+			uint8_t bit = __builtin_ctz(bits);
+			uint16_t vid = (uint16_t)(i * 8 + bit);
+
+			if (vid >= ZEBRA_SWITCH_VLAN_MIN &&
+			    vid <= ZEBRA_SWITCH_VLAN_MAX)
+				zebra_switch_vlan_members_update(vid);
+			bits &= (uint8_t)(bits - 1);
+		}
 	}
 }
 

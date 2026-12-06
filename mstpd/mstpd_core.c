@@ -411,9 +411,12 @@ void mstpd_port_apply(struct mstpd_port_cfg *port)
 				port->duplex);
 }
 
-void mstpd_apply_config(void)
+static void mstpd_apply_config_internal(bool apply_ports)
 {
 	int i;
+
+	zlog_debug("MSTP: apply config full_ports=%s",
+		   apply_ports ? "yes" : "no");
 
 	if (!mstpd_global.enabled) {
 		if (mstpd_bridge)
@@ -466,10 +469,11 @@ void mstpd_apply_config(void)
 
 	mstpd_update_vlan_maps();
 
-	for (struct mstpd_port_cfg *port = mstpd_ports; port;
-	     port = port->next)
-		if (port->configured)
-			mstpd_port_apply(port);
+	if (apply_ports)
+		for (struct mstpd_port_cfg *port = mstpd_ports; port;
+		     port = port->next)
+			if (port->configured)
+				mstpd_port_apply(port);
 
 	MSTP_IN_set_bridge_enable(mstpd_bridge, true);
 	mstpd_sync_vlan_map();
@@ -488,6 +492,16 @@ void mstpd_apply_config(void)
 		mstpd_sync_port_state(port);
 	}
 	mstpd_force_sync = false;
+}
+
+void mstpd_apply_config(void)
+{
+	mstpd_apply_config_internal(true);
+}
+
+void mstpd_apply_bridge_config(void)
+{
+	mstpd_apply_config_internal(false);
 }
 
 /* -------------------------------------------------------------------------

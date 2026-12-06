@@ -26,6 +26,7 @@
 #include "zebra/interface.h"
 #include "zebra/debug.h"
 #include "zebra/kernel_netlink.h"
+#include "hsl/hsl_lag.h"
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_ns.h"
@@ -56,11 +57,11 @@
 #ifndef NDA_NDM_FLAGS_MASK
 #define NDA_NDM_FLAGS_MASK 17
 #endif
-#define SWITCH_HAL_VLANDB_ENTRY 1
-#define SWITCH_HAL_VLANDB_ENTRY_INFO 1
-#define SWITCH_HAL_VLANDB_ENTRY_STATE 3
-#define SWITCH_HAL_BRIDGE_VLAN_INFO_PVID 2
-#define SWITCH_HAL_BRIDGE_VLAN_INFO_UNTAGGED 4
+#define SWITCH_HSL_VLANDB_ENTRY 1
+#define SWITCH_HSL_VLANDB_ENTRY_INFO 1
+#define SWITCH_HSL_VLANDB_ENTRY_STATE 3
+#define SWITCH_HSL_BRIDGE_VLAN_INFO_PVID 2
+#define SWITCH_HSL_BRIDGE_VLAN_INFO_UNTAGGED 4
 
 struct switch_hal_br_vlan_msg {
 	uint8_t family;
@@ -119,15 +120,15 @@ static const char *switch_hal_svi_op_name(enum zebra_switch_hal_svi_op op)
 	return "UNKNOWN";
 }
 
-#define SWITCH_HAL_BRIDGE "br0"
-#define SWITCH_HAL_VLAN_BYTES ((4094 + 8) / 8)
+#define SWITCH_HSL_BRIDGE "br0"
+#define SWITCH_HSL_VLAN_BYTES ((4094 + 8) / 8)
 
 struct switch_hal_port_vlan {
 	struct switch_hal_port_vlan *next;
 	char name[IFNAMSIZ];
 	bool in_bridge;
 	uint16_t pvid;
-	uint8_t map[SWITCH_HAL_VLAN_BYTES];
+	uint8_t map[SWITCH_HSL_VLAN_BYTES];
 };
 
 static struct switch_hal_port_vlan *switch_hal_ports;
@@ -228,7 +229,7 @@ static bool switch_hal_bridge_ready(void)
 		char buf[NL_PKT_BUF_SIZE];
 	} req;
 	struct rtattr *linkinfo, *infodata;
-	uint32_t ifindex = if_nametoindex(SWITCH_HAL_BRIDGE);
+	uint32_t ifindex = if_nametoindex(SWITCH_HSL_BRIDGE);
 	uint8_t zero = 0, one = 1;
 
 	if (ifindex) {
@@ -245,8 +246,8 @@ static bool switch_hal_bridge_ready(void)
 	req.n.nlmsg_type = RTM_NEWLINK;
 	req.ifm.ifi_family = AF_UNSPEC;
 	req.ifm.ifi_change = 0;
-	if (!nl_attr_put(&req.n, sizeof(req), IFLA_IFNAME, SWITCH_HAL_BRIDGE,
-			 strlen(SWITCH_HAL_BRIDGE) + 1))
+	if (!nl_attr_put(&req.n, sizeof(req), IFLA_IFNAME, SWITCH_HSL_BRIDGE,
+			 strlen(SWITCH_HSL_BRIDGE) + 1))
 		return false;
 	linkinfo = nl_attr_nest(&req.n, sizeof(req), IFLA_LINKINFO);
 	if (!linkinfo)
@@ -268,13 +269,13 @@ static bool switch_hal_bridge_ready(void)
 			 * lab HAL falls back to the standard iproute2 helper. */
 			(void)switch_hal_run(
 				"ip link add %s type bridge vlan_filtering 1 stp_state 0",
-				SWITCH_HAL_BRIDGE);
+				SWITCH_HSL_BRIDGE);
 		}
 	}
-	ifindex = if_nametoindex(SWITCH_HAL_BRIDGE);
+	ifindex = if_nametoindex(SWITCH_HSL_BRIDGE);
 	if (ifindex)
 		(void)switch_hal_link_set_state(ifindex, true);
-	zlog_info("SWITCH-HAL: bridge %s ifindex=%u", SWITCH_HAL_BRIDGE,
+	zlog_info("SWITCH-HAL: bridge %s ifindex=%u", SWITCH_HSL_BRIDGE,
 		  ifindex);
 	if (ifindex) {
 		zebra_fdb_bridge_ready();
@@ -290,7 +291,7 @@ static int switch_hal_enslave(uint32_t port_ifindex, bool enslave)
 		struct ifinfomsg ifm;
 		char buf[NL_PKT_BUF_SIZE];
 	} req;
-	uint32_t master = enslave ? if_nametoindex(SWITCH_HAL_BRIDGE) : 0;
+	uint32_t master = enslave ? if_nametoindex(SWITCH_HSL_BRIDGE) : 0;
 
 	memset(&req, 0, sizeof(req));
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
@@ -305,7 +306,7 @@ static int switch_hal_enslave(uint32_t port_ifindex, bool enslave)
 		ret = switch_hal_run("ip link set dev %s %s %s",
 				     if_indextoname(port_ifindex, (char[IFNAMSIZ]){0}),
 				     enslave ? "master" : "nomaster",
-				     enslave ? SWITCH_HAL_BRIDGE : "");
+				     enslave ? SWITCH_HSL_BRIDGE : "");
 	return ret;
 }
 
@@ -330,18 +331,18 @@ static int switch_hal_vlan(uint32_t ifindex, uint16_t vid, bool add,
 	req.bvm.family = AF_BRIDGE;
 	req.bvm.ifindex = ifindex;
 
-	entry = nl_attr_nest(&req.n, sizeof(req), SWITCH_HAL_VLANDB_ENTRY);
+	entry = nl_attr_nest(&req.n, sizeof(req), SWITCH_HSL_VLANDB_ENTRY);
 	if (!entry)
 		return -1;
 	if (pvid)
-		vinfo.flags |= SWITCH_HAL_BRIDGE_VLAN_INFO_PVID;
+		vinfo.flags |= SWITCH_HSL_BRIDGE_VLAN_INFO_PVID;
 	if (untagged)
-		vinfo.flags |= SWITCH_HAL_BRIDGE_VLAN_INFO_UNTAGGED;
-	if (!nl_attr_put(&req.n, sizeof(req), SWITCH_HAL_VLANDB_ENTRY_INFO,
+		vinfo.flags |= SWITCH_HSL_BRIDGE_VLAN_INFO_UNTAGGED;
+	if (!nl_attr_put(&req.n, sizeof(req), SWITCH_HSL_VLANDB_ENTRY_INFO,
 			 &vinfo, sizeof(vinfo)))
 		return -1;
 	if (set_state &&
-	    !nl_attr_put8(&req.n, sizeof(req), SWITCH_HAL_VLANDB_ENTRY_STATE,
+	    !nl_attr_put8(&req.n, sizeof(req), SWITCH_HSL_VLANDB_ENTRY_STATE,
 			  state))
 		return -1;
 	nl_attr_nest_end(&req.n, entry);
@@ -371,7 +372,7 @@ static int switch_hal_fdb_flush(void)
 		char buf[NL_PKT_BUF_SIZE];
 	} req;
 	struct rtattr *infodata;
-	uint32_t ifindex = if_nametoindex(SWITCH_HAL_BRIDGE);
+	uint32_t ifindex = if_nametoindex(SWITCH_HSL_BRIDGE);
 	uint8_t one = 1;
 
 	if (!ifindex)
@@ -390,13 +391,13 @@ static int switch_hal_fdb_flush(void)
 	int ret = switch_hal_nl_talk(&req.n);
 	(void)switch_hal_run(
 		"for m in $(bridge fdb show br %s | grep -Ev 'permanent|static' | awk '{print $1}'); do bridge fdb del $m dev %s; done",
-		SWITCH_HAL_BRIDGE, SWITCH_HAL_BRIDGE);
+		SWITCH_HSL_BRIDGE, SWITCH_HSL_BRIDGE);
 	return ret;
 }
 
 uint32_t zebra_switch_hal_bridge_ifindex(void)
 {
-	return if_nametoindex(SWITCH_HAL_BRIDGE);
+	return if_nametoindex(SWITCH_HSL_BRIDGE);
 }
 
 int zebra_switch_hal_fdb_ageing_time(uint32_t seconds)
@@ -442,7 +443,7 @@ int zebra_switch_hal_fdb_ageing_time(uint32_t seconds)
 	if (ret < 0)
 		ret = switch_hal_run(
 			"ip link set dev %s type bridge ageing_time %u",
-			SWITCH_HAL_BRIDGE, centiseconds);
+			SWITCH_HSL_BRIDGE, centiseconds);
 	return ret;
 }
 
@@ -582,7 +583,7 @@ int zebra_switch_hal_fdb_delete(uint32_t ifindex, uint16_t vlan,
 static void switch_hal_port_desired_vlans(const struct zebra_switchport *cfg,
 					  uint8_t *map, uint16_t *pvid)
 {
-	memset(map, 0, SWITCH_HAL_VLAN_BYTES);
+	memset(map, 0, SWITCH_HSL_VLAN_BYTES);
 	*pvid = 0;
 
 	if (!cfg || !cfg->enabled)
@@ -609,7 +610,7 @@ static void switch_hal_port_desired_vlans(const struct zebra_switchport *cfg,
 static void switch_hal_port_sync_vlans(struct switch_hal_port_vlan *p,
 				       const struct zebra_switchport *cfg)
 {
-	uint8_t desired[SWITCH_HAL_VLAN_BYTES];
+	uint8_t desired[SWITCH_HSL_VLAN_BYTES];
 	uint16_t pvid;
 	uint16_t vlan;
 
@@ -693,10 +694,10 @@ void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
 		return;
 
 	if (op == ZEBRA_SWITCH_HAL_VLAN_CREATE)
-		(void)switch_hal_vlan(if_nametoindex(SWITCH_HAL_BRIDGE),
+		(void)switch_hal_vlan(if_nametoindex(SWITCH_HSL_BRIDGE),
 				      vlan_id, true, false, false, false, 0);
 	else {
-		(void)switch_hal_vlan(if_nametoindex(SWITCH_HAL_BRIDGE),
+		(void)switch_hal_vlan(if_nametoindex(SWITCH_HSL_BRIDGE),
 				      vlan_id, false, false, false, false, 0);
 		for (struct switch_hal_port_vlan *p = switch_hal_ports; p;
 		     p = p->next) {
@@ -985,6 +986,99 @@ static void switch_hal_mac_str(const uint8_t mac[6], char *buf, size_t len)
 		 mac[2], mac[3], mac[4], mac[5]);
 }
 
+int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
+			      uint8_t mode, const char *group,
+			      const char *member, uint32_t ifindex,
+			      bool enabled, uint8_t actor_state,
+			      uint8_t partner_state,
+			      const uint8_t local_sysid[6],
+			      const uint8_t remote_sysid[6])
+{
+	struct hsl_lag_group *lag;
+	uint32_t lag_id = 0;
+	uint8_t hal_mode = mode == 0 ? HSL_LAG_MODE_STATIC : HSL_LAG_MODE_LACP;
+	char local[18], remote[18];
+
+	switch_hal_mac_str(local_sysid, local, sizeof(local));
+	switch_hal_mac_str(remote_sysid, remote, sizeof(remote));
+	zlog_debug("SWITCH-HAL: LAG op=%s group=%s member=%s ifindex=%u enabled=%s mode=%u actor=0x%02x partner=0x%02x local=%s remote=%s",
+		   switch_hal_lacp_op_name(op), group ? group : "-",
+		   member ? member : "-", ifindex, enabled ? "yes" : "no", mode,
+		   actor_state, partner_state, local[0] ? local : "-",
+		   remote[0] ? remote : "-");
+
+	if (!group)
+		return HSL_ERR_INVAL;
+
+	hsl_lag_init();
+
+	switch (op) {
+	case ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE:
+		if (hsl_lag_group_find(group))
+			return HSL_OK;
+		if (hsl_lag_group_create(group, hal_mode,
+					 HSL_LAG_HASH_SRC_DST_IP, 0,
+					 &lag_id) != HSL_OK)
+			return HSL_ERR_SDK;
+		zlog_info("SWITCH-HAL: LAG %s created lag_id=%u mode=%s",
+			  group, lag_id, mode == 0 ? "static" : "lacp");
+		return HSL_OK;
+
+	case ZEBRA_SWITCH_HAL_LACP_GROUP_DELETE:
+		lag = hsl_lag_group_find(group);
+		if (!lag)
+			return HSL_OK;
+		if (hsl_lag_group_delete(lag->lag_id) != HSL_OK)
+			return HSL_ERR_SDK;
+		zlog_info("SWITCH-HAL: LAG %s deleted", group);
+		return HSL_OK;
+
+	case ZEBRA_SWITCH_HAL_LACP_GROUP_UP:
+		lag = hsl_lag_group_find(group);
+		if (!lag)
+			return HSL_ERR_NOENT;
+		return hsl_lag_group_up(lag->lag_id) == HSL_OK ? HSL_OK
+							      : HSL_ERR_SDK;
+
+	case ZEBRA_SWITCH_HAL_LACP_GROUP_DOWN:
+		lag = hsl_lag_group_find(group);
+		if (!lag)
+			return HSL_ERR_NOENT;
+		return hsl_lag_group_down(lag->lag_id) == HSL_OK ? HSL_OK
+								: HSL_ERR_SDK;
+
+	case ZEBRA_SWITCH_HAL_LACP_MEMBER_ADD:
+		lag = hsl_lag_group_find(group);
+		if (!lag || !member)
+			return HSL_ERR_NOENT;
+		return hsl_lag_member_add(lag->lag_id, member, ifindex, enabled) ==
+				       HSL_OK
+			       ? HSL_OK
+			       : HSL_ERR_SDK;
+
+	case ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL:
+		lag = hsl_lag_group_find(group);
+		if (!lag || !member)
+			return HSL_ERR_NOENT;
+		return hsl_lag_member_del(lag->lag_id, member) == HSL_OK
+			       ? HSL_OK
+			       : HSL_ERR_SDK;
+
+	case ZEBRA_SWITCH_HAL_LACP_MEMBER_UPDATE:
+		lag = hsl_lag_group_find(group);
+		if (!lag || !member)
+			return HSL_ERR_NOENT;
+		/* enabled == false is a real state change for LACP: remove the
+		 * member from the hardware selected set.  Do not skip it. */
+		return hsl_lag_member_set_selected(lag->lag_id, member,
+						   enabled) == HSL_OK
+			       ? HSL_OK
+			       : HSL_ERR_SDK;
+	}
+
+	return HSL_ERR_INVAL;
+}
+
 int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,
 				const char *group, const char *member,
 				uint32_t ifindex, bool enabled,
@@ -992,23 +1086,9 @@ int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,
 				const uint8_t local_sysid[6],
 				const uint8_t remote_sysid[6])
 {
-	char local[18], remote[18];
-
-	switch_hal_mac_str(local_sysid, local, sizeof(local));
-	switch_hal_mac_str(remote_sysid, remote, sizeof(remote));
-	zlog_debug("SWITCH-HAL: LACP op=%s group=%s member=%s ifindex=%u enabled=%s actor=0x%02x partner=0x%02x local-sysid=%s remote-sysid=%s",
-		   switch_hal_lacp_op_name(op), group ? group : "-",
-		   member ? member : "-", ifindex, enabled ? "yes" : "no",
-		   actor_state, partner_state, local[0] ? local : "-",
-		   remote[0] ? remote : "-");
-
-	if (op == ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE ||
-	    op == ZEBRA_SWITCH_HAL_LACP_GROUP_UP)
-		zlog_info("SWITCH-HAL: LACP group %s %s", group ? group : "-",
-			  op == ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE
-				  ? "created"
-				  : "active");
-	return 0;
+	return zebra_switch_hal_lag_apply(op, 0, group, member, ifindex,
+					  enabled, actor_state, partner_state,
+					  local_sysid, remote_sysid);
 }
 
 /* -------------------------------------------------------------------------
@@ -1088,7 +1168,7 @@ int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
 }
 
 
-#define SWITCH_HAL_DOT1X_BLOCKED_VLAN 4094
+#define SWITCH_HSL_DOT1X_BLOCKED_VLAN 4094
 
 static int switch_hal_dot1x_lock(const char *port, bool lock)
 {
@@ -1109,7 +1189,7 @@ static int switch_hal_dot1x_lock(const char *port, bool lock)
 		 * while EAPOL still reaches the local stack.
 		 */
 		return switch_hal_vlan(ifindex,
-				       SWITCH_HAL_DOT1X_BLOCKED_VLAN, true, true,
+				       SWITCH_HSL_DOT1X_BLOCKED_VLAN, true, true,
 				       true, false, 0);
 	}
 	(void)switch_hal_run(

@@ -324,6 +324,8 @@ void lldpd_recv(struct lldpd *, struct lldpd_hardware *, char *, size_t);
 void lldpd_start(void);
 void lldpd_stop(void);
 void lldpd_apply_config(void);
+void lldpd_apply_timers(void);
+void lldpd_apply_tlv_mask(void);
 void lldpd_rebuild_chassis(void);
 void lldpd_port_update(struct lldpd_hardware *);
 void lldpd_tx_schedule(struct lldpd_hardware *);

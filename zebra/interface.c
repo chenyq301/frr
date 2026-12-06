@@ -1016,6 +1016,8 @@ void if_up(struct interface *ifp, bool install_connected)
 		return;
 	}
 	zebra_interface_up_update(ifp);
+	/* Dispatch zebra-local if_up hooks (FDB/mirror link state). */
+	if_up_via_zapi(ifp);
 
 	if_nbr_ipv6ll_to_ipv4ll_neigh_add_all(ifp);
 
@@ -1076,6 +1078,8 @@ void if_down(struct interface *ifp)
 	zif = ifp->info;
 	zif->down_count++;
 	frr_timestamp(2, zif->down_last, sizeof(zif->down_last));
+	/* Dispatch zebra-local if_down hooks (FDB/mirror link state). */
+	if_down_via_zapi(ifp);
 
 	rtadv_stop_ra(ifp, true);
 	if_down_nhg_dependents(ifp);

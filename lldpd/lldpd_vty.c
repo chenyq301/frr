@@ -301,7 +301,7 @@ DEFPY(lldp_timer, lldp_timer_cmd,
 	if (!no && !value)
 		return CMD_WARNING;
 	lldpd_global_cfg.tx_interval = no ? LLDPD_TX_INTERVAL : value;
-	lldpd_apply_config();
+	lldpd_apply_timers();
 	return CMD_SUCCESS;
 }
 
@@ -315,7 +315,7 @@ DEFPY(lldp_holdtime, lldp_holdtime_cmd,
 	if (!no && !value)
 		return CMD_WARNING;
 	lldpd_global_cfg.holdtime = no ? LLDPD_TX_HOLD : value;
-	lldpd_apply_config();
+	lldpd_apply_timers();
 	return CMD_SUCCESS;
 }
 
@@ -329,7 +329,7 @@ DEFPY(lldp_reinit, lldp_reinit_cmd,
 	if (!no && !value)
 		return CMD_WARNING;
 	lldpd_global_cfg.reinit = no ? 2 : value;
-	lldpd_apply_config();
+	lldpd_apply_timers();
 	return CMD_SUCCESS;
 }
 
@@ -353,7 +353,7 @@ DEFPY(lldp_tlv_select, lldp_tlv_select_cmd,
 		lldpd_global_cfg.tlv_mask &= ~bit;
 	else
 		lldpd_global_cfg.tlv_mask |= bit;
-	lldpd_apply_config();
+	lldpd_apply_tlv_mask();
 	return CMD_SUCCESS;
 }
 
@@ -449,7 +449,6 @@ DEFPY(lldp_system_name, lldp_system_name_cmd,
 			XSTRDUP(MTYPE_LLDP_CFG_STR, name);
 	}
 	lldpd_rebuild_chassis();
-	lldpd_apply_config();
 	return CMD_SUCCESS;
 }
 
@@ -466,7 +465,6 @@ DEFUN(lldp_system_descr, lldp_system_descr_cmd,
 		text ? XSTRDUP(MTYPE_LLDP_CFG_STR, text) : NULL;
 	XFREE(MTYPE_TMP, text);
 	lldpd_rebuild_chassis();
-	lldpd_apply_config();
 	return CMD_SUCCESS;
 }
 
@@ -479,7 +477,6 @@ DEFUN(no_lldp_system_descr, no_lldp_system_descr_cmd,
 	XFREE(MTYPE_LLDP_CFG_STR, lldpd_global_cfg.system_descr);
 	lldpd_global_cfg.system_descr = NULL;
 	lldpd_rebuild_chassis();
-	lldpd_apply_config();
 	return CMD_SUCCESS;
 }
 
@@ -499,7 +496,6 @@ DEFPY(lldp_chassis_id, lldp_chassis_id_cmd,
 			XSTRDUP(MTYPE_LLDP_CFG_STR, mac);
 	}
 	lldpd_rebuild_chassis();
-	lldpd_apply_config();
 	return CMD_SUCCESS;
 }
 
@@ -528,7 +524,6 @@ DEFPY(lldp_mgmt_addr, lldp_mgmt_addr_cmd,
 		lldpd_global_cfg.mgmt_ifname = NULL;
 	}
 	lldpd_rebuild_chassis();
-	lldpd_apply_config();
 	return CMD_SUCCESS;
 }
 
@@ -550,7 +545,6 @@ DEFPY(lldp_mgmt_if, lldp_mgmt_if_cmd,
 	lldpd_global_cfg.mgmt_configured = false;
 	lldpd_global_cfg.mgmt_addr_len = 0;
 	lldpd_rebuild_chassis();
-	lldpd_apply_config();
 	return CMD_SUCCESS;
 }
 

@@ -96,11 +96,12 @@ static void zebra_lacp_member_remove(struct zebra_lacp_group *group,
 
 		*prev = member->next;
 		if (member->enslaved)
-			(void)zebra_switch_hal_lacp_apply(
-				ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, group->name,
-				member->name, member->ifindex, false,
-				member->actor_state, member->partner_state,
-				member->local_sysid, member->remote_sysid);
+			(void)zebra_switch_hal_lag_apply(
+				ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, group->mode,
+				group->name, member->name, member->ifindex,
+				false, member->actor_state,
+				member->partner_state, member->local_sysid,
+				member->remote_sysid);
 		zebra_lag_member_flag(
 			if_lookup_by_name(member->name, VRF_DEFAULT), false,
 			NULL);
@@ -120,18 +121,19 @@ static void zebra_lacp_group_delete(struct zebra_lacp_group *group)
 	for (member = group->members; member; member = next) {
 		next = member->next;
 		if (member->enslaved)
-			(void)zebra_switch_hal_lacp_apply(
-				ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, group->name,
-				member->name, member->ifindex, false,
-				member->actor_state, member->partner_state,
-				member->local_sysid, member->remote_sysid);
+			(void)zebra_switch_hal_lag_apply(
+				ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, group->mode,
+				group->name, member->name, member->ifindex,
+				false, member->actor_state,
+				member->partner_state, member->local_sysid,
+				member->remote_sysid);
 		XFREE(MTYPE_ZEBRA_LACP_MEMBER, member);
 	}
 
 	if (group->created)
-		(void)zebra_switch_hal_lacp_apply(
-			ZEBRA_SWITCH_HAL_LACP_GROUP_DELETE, group->name, NULL, 0,
-			false, 0, 0, NULL, NULL);
+		(void)zebra_switch_hal_lag_apply(
+			ZEBRA_SWITCH_HAL_LACP_GROUP_DELETE, group->mode,
+			group->name, NULL, 0, false, 0, 0, NULL, NULL);
 
 	for (prev = &zebra_lacp_groups; *prev; prev = &(*prev)->next) {
 		if (*prev != group)
@@ -359,9 +361,9 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	group->mode = msg->mode;
 
 	if (msg->member_count && !group->created) {
-		if (zebra_switch_hal_lacp_apply(
-			    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, group->name,
-			    NULL, 0, false, 0, 0, NULL, NULL) == 0) {
+		if (zebra_switch_hal_lag_apply(
+			    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, group->mode,
+			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0) {
 			group->created = true;
 			zlog_info("zebra: LACP aggregator %s created",
 				  group->name);
@@ -418,19 +420,21 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 		 * without a down/up transition after LACP has synchronized.
 		 * Only the bond itself is brought up after negotiation. */
 		if (!member->enslaved) {
-			if (zebra_switch_hal_lacp_apply(
+			if (zebra_switch_hal_lag_apply(
 				    ZEBRA_SWITCH_HAL_LACP_MEMBER_ADD,
-				    group->name, member->name, member->ifindex,
-				    member->enabled, member->actor_state,
-				    member->partner_state, member->local_sysid,
+				    group->mode, group->name, member->name,
+				    member->ifindex, member->enabled,
+				    member->actor_state, member->partner_state,
+				    member->local_sysid,
 				    member->remote_sysid) == 0)
 				member->enslaved = true;
-		} else if (member->enabled && state_changed) {
-			/* Let the HAL debug trace show the synchronized actor /
-			 * partner state, exactly as a switch SDK would be told. */
-			(void)zebra_switch_hal_lacp_apply(
-				ZEBRA_SWITCH_HAL_LACP_MEMBER_UPDATE, group->name,
-				member->name, member->ifindex, true,
+		} else if (state_changed) {
+			/* enabled=false is a real LACP state transition: the
+			 * member must be removed from the hardware selected set. */
+			(void)zebra_switch_hal_lag_apply(
+				ZEBRA_SWITCH_HAL_LACP_MEMBER_UPDATE,
+				group->mode, group->name, member->name,
+				member->ifindex, member->enabled,
 				member->actor_state, member->partner_state,
 				member->local_sysid, member->remote_sysid);
 		}
@@ -439,14 +443,14 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	}
 
 	if (any_enabled && !group->up) {
-		if (zebra_switch_hal_lacp_apply(
-			    ZEBRA_SWITCH_HAL_LACP_GROUP_UP, group->name, NULL,
-			    0, true, 0, 0, NULL, NULL) == 0)
+		if (zebra_switch_hal_lag_apply(
+			    ZEBRA_SWITCH_HAL_LACP_GROUP_UP, group->mode,
+			    group->name, NULL, 0, true, 0, 0, NULL, NULL) == 0)
 			group->up = true;
 	} else if (!any_enabled && group->up) {
-		if (zebra_switch_hal_lacp_apply(
-			    ZEBRA_SWITCH_HAL_LACP_GROUP_DOWN, group->name, NULL,
-			    0, false, 0, 0, NULL, NULL) == 0)
+		if (zebra_switch_hal_lag_apply(
+			    ZEBRA_SWITCH_HAL_LACP_GROUP_DOWN, group->mode,
+			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0)
 			group->up = false;
 	}
 

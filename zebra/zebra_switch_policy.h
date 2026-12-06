@@ -21,9 +21,16 @@ extern "C" {
 #define ZEBRA_POLICY_MAX_PMAP 32
 #define ZEBRA_POLICY_MAX_PROFILE 32
 #define ZEBRA_POLICY_MAX_IF 64
+#define ZEBRA_POLICY_MAX_GROUP 32
+#define ZEBRA_POLICY_MAX_BINDING 64
 #define ZEBRA_POLICY_ACL_PREF_BASE 4000
 #define ZEBRA_POLICY_ACL_PREF_MAX 4999
 #define ZEBRA_POLICY_ACL_DEFAULT_PREF 4999
+#define ZEBRA_POLICY_ACL_GROUP_ID_BASE 125
+#define ZEBRA_POLICY_ACL_GROUP_ID_MAX 255
+#define ZEBRA_POLICY_ACL_PORT_CLASS_BASE 1000
+#define ZEBRA_POLICY_ACL_PORT_CLASS_MAX 1999
+#define ZEBRA_POLICY_ACL_ENTRY_SHIFT 22
 #define ZEBRA_POLICY_QOS_POLICER_PREF 5000
 #define ZEBRA_POLICY_QOS_TRUST_PREF 5100
 #define ZEBRA_POLICY_MAX_DOMAIN 7
@@ -127,6 +134,107 @@ struct zebra_policy_if {
 	char queue_sched[ZEBRA_POLICY_MAX_QUEUE][33];
 	char queue_drop[ZEBRA_POLICY_MAX_QUEUE][33];
 	bool queue_red[ZEBRA_POLICY_MAX_QUEUE];
+	bool acl_in_dirty;
+	bool acl_out_dirty;
+	bool qos_dirty;
+};
+
+/* -------------------------------------------------------------------------
+ * Compiled dataplane ACL model (SDK-aligned: group / entry / binding)
+ * ------------------------------------------------------------------------- */
+
+enum zebra_acl_direction {
+	ZEBRA_ACL_DIR_INGRESS = 0,
+	ZEBRA_ACL_DIR_EGRESS = 1,
+};
+
+enum zebra_acl_group_state {
+	ZEBRA_ACL_GROUP_CREATED = 0,
+	ZEBRA_ACL_GROUP_INSTALLED,
+	ZEBRA_ACL_GROUP_ERROR,
+};
+
+enum zebra_acl_entry_state {
+	ZEBRA_ACL_ENTRY_ADDED = 0,
+	ZEBRA_ACL_ENTRY_INSTALLED,
+	ZEBRA_ACL_ENTRY_ERROR,
+};
+
+enum zebra_acl_binding_state {
+	ZEBRA_ACL_BINDING_UNBOUND = 0,
+	ZEBRA_ACL_BINDING_BOUND,
+	ZEBRA_ACL_BINDING_ERROR,
+};
+
+enum zebra_acl_key_type {
+	ZEBRA_ACL_KEY_MAC = 0,
+	ZEBRA_ACL_KEY_IPV4,
+	ZEBRA_ACL_KEY_MAC_IPV4,
+	ZEBRA_ACL_KEY_IPV6,
+	ZEBRA_ACL_KEY_MAC_IPV6,
+};
+
+enum zebra_acl_group_type {
+	ZEBRA_ACL_GROUP_PORT_CLASS = 0,
+	ZEBRA_ACL_GROUP_L3IF_CLASS,
+	ZEBRA_ACL_GROUP_VLAN_CLASS,
+};
+
+enum zebra_acl_tcam_type {
+	ZEBRA_ACL_TCAM_L2 = 0,
+	ZEBRA_ACL_TCAM_L3,
+	ZEBRA_ACL_TCAM_L2_L3,
+	ZEBRA_ACL_TCAM_L3_EXT,
+	ZEBRA_ACL_TCAM_L2_L3_EXT,
+};
+
+struct zebra_acl_dp_entry {
+	bool used;
+	bool seen;
+	uint32_t entry_id;          /* global unique hardware id */
+	uint16_t seq;               /* user sequence */
+	uint32_t hw_priority;       /* derived from seq */
+	enum zebra_policy_action action;
+	struct zebra_policy_ace ace;
+	char match[512];            /* tc backend hint */
+	char action_str[128];       /* tc backend hint */
+	char protocol_buf[16];      /* tc backend hint */
+	const char *protocol;       /* tc backend hint: "ip"/"all"/"802.1Q" */
+	uint16_t pref;              /* tc backend hint */
+	enum zebra_acl_entry_state state;
+	int last_error;
+};
+
+struct zebra_acl_group_dp {
+	bool used;
+	uint32_t group_id;
+	uint32_t port_class_id;
+	uint8_t direction;
+	uint8_t priority;
+	uint8_t group_type;
+	uint8_t key_type;
+	uint16_t tcam_lkup_type;
+	uint32_t refcnt;
+	enum zebra_acl_group_state state;
+	char policy_name[33];
+	char acl_name[33];
+	bool dirty;
+	uint16_t entry_count;
+	struct zebra_acl_dp_entry entries[ZEBRA_POLICY_MAX_ACE];
+};
+
+struct zebra_acl_binding_dp {
+	bool used;
+	char ifname[IFNAMSIZ];
+	uint8_t direction;
+	uint32_t group_id;
+	uint32_t port_class_id;
+	uint8_t priority;
+	uint16_t tcam_lkup_type;
+	bool qos_next;
+	bool seen;
+	enum zebra_acl_binding_state state;
+	int last_error;
 };
 
 struct interface;
@@ -141,6 +249,8 @@ struct nb_cb_apply_finish_args;
 extern struct zebra_policy_acl zebra_policy_acls[ZEBRA_POLICY_MAX_ACL];
 extern struct zebra_policy_class zebra_policy_classes[ZEBRA_POLICY_MAX_CLASS];
 extern struct zebra_policy_map zebra_policy_maps[ZEBRA_POLICY_MAX_PMAP];
+extern struct zebra_acl_group_dp zebra_acl_groups[ZEBRA_POLICY_MAX_GROUP];
+extern struct zebra_acl_binding_dp zebra_acl_bindings[ZEBRA_POLICY_MAX_BINDING];
 extern struct zebra_policy_policer
 	zebra_policy_policers[ZEBRA_POLICY_MAX_PROFILE];
 extern struct zebra_policy_shape
@@ -167,6 +277,20 @@ struct zebra_policy_shape *zebra_policy_shape_lookup(const char *name);
 struct zebra_policy_domain *zebra_policy_domain_lookup(uint8_t id);
 struct zebra_policy_scheduler *zebra_policy_scheduler_lookup(const char *name);
 struct zebra_policy_drop *zebra_policy_drop_lookup(const char *name);
+
+/* compiled ACL dataplane objects */
+void zebra_policy_reconcile(void);
+void zebra_policy_apply_dirty(void);
+struct zebra_acl_group_dp *zebra_acl_group_lookup(uint32_t group_id);
+struct zebra_acl_group_dp *zebra_acl_group_find(const char *policy_name,
+						uint8_t direction);
+struct zebra_acl_binding_dp *zebra_acl_binding_lookup(const char *ifname,
+						      uint8_t direction);
+const char *zebra_acl_dir_str(uint8_t direction);
+const char *zebra_acl_group_state_str(enum zebra_acl_group_state state);
+const char *zebra_acl_binding_state_str(enum zebra_acl_binding_state state);
+const char *zebra_acl_key_type_str(uint8_t key_type);
+const char *zebra_acl_tcam_type_str(uint16_t tcam_type);
 
 /* config write */
 void zebra_policy_cli_show_acl_ip(struct vty *vty, const struct lyd_node *dnode,

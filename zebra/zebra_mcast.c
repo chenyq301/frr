@@ -394,6 +394,50 @@ static void mcast_apply_all_vlans(void)
 	}
 }
 
+void zebra_mcast_apply_vlan(uint16_t vid)
+{
+	struct zebra_mcast_vlan *vlan;
+	struct zebra_mcast_mrouter *m;
+	struct zebra_mcast_static *st;
+	struct zebra_mcast_join *j;
+
+	if (!mcast_inited)
+		return;
+
+	vlan = zebra_mcast_vlan_lookup(vid);
+	if (!vlan)
+		return;
+
+	zlog_debug("MCAST: apply vlan %u", vid);
+	for (m = vlan->mrouter; m; m = m->next)
+		(void)mcast_apply_mrouter(m);
+	for (st = vlan->statics; st; st = st->next)
+		if (!st->installed)
+			(void)mcast_apply_static(st);
+	for (j = vlan->joins; j; j = j->next)
+		(void)mcast_join_apply(vlan, j);
+}
+
+void zebra_mcast_apply_vlans(const uint8_t *changed)
+{
+	if (!changed)
+		return;
+
+	for (size_t i = 0; i < ZEBRA_SWITCH_VLAN_MAP_BYTES; i++) {
+		uint8_t bits = changed[i];
+
+		while (bits) {
+			uint8_t bit = __builtin_ctz(bits);
+			uint16_t vid = (uint16_t)(i * 8 + bit);
+
+			if (vid >= ZEBRA_MCAST_VLAN_MIN &&
+			    vid <= ZEBRA_MCAST_VLAN_MAX)
+				zebra_mcast_apply_vlan(vid);
+			bits &= (uint8_t)(bits - 1);
+		}
+	}
+}
+
 void zebra_mcast_apply_all(void)
 {
 	if (!mcast_inited)
@@ -512,7 +556,7 @@ void zebra_mcast_vlan_set_version(uint16_t vid, uint8_t version)
 	if (version > 3)
 		return;
 	vlan->version = version;
-	zebra_mcast_apply_all();
+	zebra_mcast_apply_vlan(vid);
 }
 
 void zebra_mcast_vlan_set_querier(uint16_t vid, bool enable)

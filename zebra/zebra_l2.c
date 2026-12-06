@@ -497,8 +497,8 @@ void zebra_l2if_update_bridge_slave(struct interface *ifp,
 	}
 
 	/* A port may have become (or stopped being) a bridge slave; retry
-	 * any pending static FDB entries. */
-	zebra_fdb_reconcile_all();
+	 * pending static FDB entries for this interface only. */
+	zebra_fdb_reconcile_if(ifp);
 }
 
 void zebra_l2if_update_bond_slave(struct interface *ifp, ifindex_t bond_ifindex,

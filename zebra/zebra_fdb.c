@@ -38,6 +38,7 @@ struct zebra_fdb_static {
 	char ifname[IFNAMSIZ];
 	ifindex_t ifindex;
 	bool installed;
+	bool active;
 	int last_error;
 	time_t last_retry;
 };
@@ -403,6 +404,7 @@ void zebra_fdb_kernel_update(struct zebra_dplane_ctx *ctx)
 	entry->protocol = dplane_ctx_mac_get_protocol(ctx);
 	entry->configured = !!st;
 	entry->installed = true;
+	entry->active = if_is_up(ifp);
 	entry->generation = fdb_generation;
 	entry->last_seen = time(NULL);
 	snprintf(entry->ifname, sizeof(entry->ifname), "%s", ifp->name);
@@ -410,6 +412,7 @@ void zebra_fdb_kernel_update(struct zebra_dplane_ctx *ctx)
 	if (st) {
 		st->ifindex = ifindex;
 		st->installed = true;
+		st->active = entry->active;
 		st->last_error = 0;
 	}
 }
@@ -465,12 +468,15 @@ static void fdb_dplane_install_result(struct zebra_dplane_ctx *ctx,
 	struct zebra_fdb_static *st;
 
 	entry = fdb_entry_lookup(key);
-	if (entry)
+	if (entry) {
 		entry->installed = success;
+		entry->active = success && entry->active;
+	}
 
 	st = fdb_static_lookup(key);
 	if (st) {
 		st->installed = success;
+		st->active = success && st->active;
 		st->last_error = success ? 0 : dplane_ctx_get_errno(ctx);
 	}
 
@@ -528,6 +534,8 @@ static bool fdb_static_can_install(const struct zebra_fdb_static *st,
 	zif = ifp->info;
 	if (!zif->switchport.enabled)
 		return false;
+	if (!if_is_up(ifp))
+		return false;
 	if (!zebra_switchport_vlan_contains(&zif->switchport, st->key.vid))
 		return false;
 
@@ -553,9 +561,12 @@ static void fdb_static_reconcile(struct zebra_fdb_static *st)
 
 	if (!fdb_static_can_install(st, &ifp, &br_ifp)) {
 		entry = fdb_entry_lookup(&st->key);
-		if (entry && entry->configured)
+		if (entry && entry->configured) {
 			entry->installed = false;
+			entry->active = false;
+		}
 		st->installed = false;
+		st->active = false;
 		if (IS_ZEBRA_DEBUG_FDB)
 			zlog_debug("FDB: static pending vlan %u mac %pEA if %s",
 				   st->key.vid, &st->key.mac, st->ifname);
@@ -596,6 +607,83 @@ static int fdb_reconcile_walk_cb(struct hash_bucket *bucket, void *arg)
 	(void)arg;
 	fdb_static_reconcile(st);
 	return HASHWALK_CONTINUE;
+}
+
+struct fdb_reconcile_if_ctx {
+	struct interface *ifp;
+};
+
+static int fdb_reconcile_if_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_fdb_static *st = bucket->data;
+	struct fdb_reconcile_if_ctx *ctx = arg;
+
+	if (st->ifindex && st->ifindex != ctx->ifp->ifindex &&
+	    strcmp(st->ifname, ctx->ifp->name))
+		return HASHWALK_CONTINUE;
+	if (!st->ifindex && strcmp(st->ifname, ctx->ifp->name))
+		return HASHWALK_CONTINUE;
+
+	fdb_static_reconcile(st);
+	return HASHWALK_CONTINUE;
+}
+
+void zebra_fdb_reconcile_if(struct interface *ifp)
+{
+	struct fdb_reconcile_if_ctx ctx = {.ifp = ifp};
+
+	if (!fdb_inited || !ifp)
+		return;
+
+	hash_walk(fdb_static_table, fdb_reconcile_if_cb, &ctx);
+}
+
+struct fdb_active_ctx {
+	ifindex_t ifindex;
+	const char *ifname;
+	bool active;
+};
+
+static int fdb_static_active_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_fdb_static *st = bucket->data;
+	struct fdb_active_ctx *ctx = arg;
+
+	if (st->ifindex && st->ifindex != ctx->ifindex &&
+	    strcmp(st->ifname, ctx->ifname))
+		return HASHWALK_CONTINUE;
+	if (!st->ifindex && strcmp(st->ifname, ctx->ifname))
+		return HASHWALK_CONTINUE;
+
+	st->active = ctx->active;
+	return HASHWALK_CONTINUE;
+}
+
+static int fdb_entry_active_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_fdb_entry *entry = bucket->data;
+	struct fdb_active_ctx *ctx = arg;
+
+	if (entry->ifindex == ctx->ifindex)
+		entry->active = ctx->active;
+	return HASHWALK_CONTINUE;
+}
+
+static void zebra_fdb_mark_if_active(struct interface *ifp, bool active)
+{
+	struct fdb_active_ctx ctx = {
+		.ifindex = ifp ? ifp->ifindex : 0,
+		.ifname = ifp ? ifp->name : "",
+		.active = active,
+	};
+
+	if (!fdb_inited || !ifp)
+		return;
+
+	zlog_info("FDB: interface %s active=%s", ifp->name,
+		  active ? "yes" : "no");
+	hash_walk(fdb_static_table, fdb_static_active_cb, &ctx);
+	hash_walk(fdb_table, fdb_entry_active_cb, &ctx);
 }
 
 void zebra_fdb_reconcile_all(void)
@@ -805,7 +893,28 @@ static int fdb_if_up_hook(struct interface *ifp)
 	if (!zif->switchport.enabled)
 		return 0;
 
-	zebra_fdb_reconcile_all();
+	zebra_fdb_mark_if_active(ifp, true);
+	/* Restore only static entries belonging to this interface.  The
+	 * dataplane is not touched on link down; this is the recovery path for
+	 * entries the kernel may have removed while the port was down. */
+	zebra_fdb_reconcile_if(ifp);
+	return 0;
+}
+
+static int fdb_if_down_hook(struct interface *ifp)
+{
+	struct zebra_if *zif;
+
+	if (!fdb_inited || !ifp || !ifp->info)
+		return 0;
+
+	zif = ifp->info;
+	if (!zif->switchport.enabled)
+		return 0;
+
+	/* Keep the static FDB/configuration and the dataplane entries intact.
+	 * Only the software state becomes inactive for ARP/route consumers. */
+	zebra_fdb_mark_if_active(ifp, false);
 	return 0;
 }
 
@@ -874,6 +983,7 @@ void zebra_fdb_init(void)
 	fdb_inited = true;
 
 	hook_register(if_up, fdb_if_up_hook);
+	hook_register(if_down, fdb_if_down_hook);
 }
 
 void zebra_fdb_fini(void)
@@ -882,6 +992,7 @@ void zebra_fdb_fini(void)
 		return;
 
 	hook_unregister(if_up, fdb_if_up_hook);
+	hook_unregister(if_down, fdb_if_down_hook);
 	hash_clean_and_free(&fdb_table, NULL);
 	hash_clean_and_free(&fdb_static_table, NULL);
 	fdb_inited = false;

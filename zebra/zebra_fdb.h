@@ -55,6 +55,7 @@ struct zebra_fdb_entry {
 	uint8_t protocol;
 	bool configured;
 	bool installed;
+	bool active;
 	uint32_t move_count;
 	uint32_t generation;
 	time_t last_seen;
@@ -88,6 +89,7 @@ void zebra_fdb_flush_all_dynamic(void);
 int zebra_fdb_clear_dynamic_mac(const struct ethaddr *mac, ifindex_t ifindex,
 				uint16_t vlan);
 void zebra_fdb_reconcile_all(void);
+void zebra_fdb_reconcile_if(struct interface *ifp);
 bool zebra_fdb_vlan_in_use(uint16_t vlan);
 
 /* Configuration state. */

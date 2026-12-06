@@ -95,6 +95,7 @@ void mstpd_port_delete(struct mstpd_port_cfg *port);
 /* Core configuration. */
 void mstpd_core_reset(void);
 void mstpd_apply_config(void);
+void mstpd_apply_bridge_config(void);
 void mstpd_port_apply(struct mstpd_port_cfg *port);
 void mstpd_port_refresh(struct mstpd_port_cfg *port);
 void mstpd_core_start(void);

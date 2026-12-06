@@ -660,13 +660,9 @@ void lldpd_recv(struct lldpd *cfg, struct lldpd_hardware *hw, char *frame,
 	lldpd_neighbor_update(hw, chassis, port, frame, len);
 }
 
-void lldpd_apply_config(void)
+static void lldpd_apply_common_config(void)
 {
-	struct lldpd_hardware *hw;
 	uint32_t ttl;
-
-	if (!lldpd)
-		return;
 
 	lldpd->g_config.c_tx_interval = lldpd_global_cfg.tx_interval;
 	lldpd->g_config.c_tx_hold = lldpd_global_cfg.holdtime;
@@ -683,6 +679,44 @@ void lldpd_apply_config(void)
 	if (ttl > 65535)
 		ttl = 65535;
 	lldpd->g_local->c_ttl = ttl;
+}
+
+void lldpd_apply_timers(void)
+{
+	struct lldpd_hardware *hw;
+
+	if (!lldpd)
+		return;
+
+	zlog_debug("LLDP: apply timers");
+	lldpd_apply_common_config();
+	TAILQ_FOREACH (hw, &lldpd->g_hardware, h_entries)
+		lldpd_tx_schedule(hw);
+}
+
+void lldpd_apply_tlv_mask(void)
+{
+	struct lldpd_hardware *hw;
+
+	if (!lldpd)
+		return;
+
+	zlog_debug("LLDP: apply tlv mask");
+	TAILQ_FOREACH (hw, &lldpd->g_hardware, h_entries) {
+		hw->h_lport.p_tlv_mask = lldpd_effective_tlv_mask(hw);
+		hw->h_lport.p_mfs = hw->h_mtu + 18;
+	}
+}
+
+void lldpd_apply_config(void)
+{
+	struct lldpd_hardware *hw;
+
+	if (!lldpd)
+		return;
+
+	zlog_debug("LLDP: apply config all ports");
+	lldpd_apply_common_config();
 
 	TAILQ_FOREACH (hw, &lldpd->g_hardware, h_entries) {
 		hw->h_lport.p_tlv_mask = lldpd_effective_tlv_mask(hw);

@@ -23,6 +23,11 @@ static void mstpd_apply(void)
 	mstpd_apply_config();
 }
 
+static void mstpd_apply_bridge(void)
+{
+	mstpd_apply_bridge_config();
+}
+
 static struct mstpd_port_cfg *mstpd_vty_port(struct vty *vty)
 {
 	struct interface *ifp = VTY_GET_CONTEXT(interface);
@@ -107,7 +112,7 @@ DEFPY(mstp_priority, mstp_priority_cmd,
 		return CMD_WARNING;
 	}
 	mstpd_global.priority = no ? 32768 : priority;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -119,7 +124,7 @@ DEFPY(mstp_hello, mstp_hello_cmd,
       "Hello time in seconds\n")
 {
 	mstpd_global.hello_time = no ? 2 : value;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -131,7 +136,7 @@ DEFPY(mstp_max_age, mstp_max_age_cmd,
       "Maximum age in seconds\n")
 {
 	mstpd_global.max_age = no ? 20 : value;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -143,7 +148,7 @@ DEFPY(mstp_forward_time, mstp_forward_time_cmd,
       "Forward delay in seconds\n")
 {
 	mstpd_global.forward_delay = no ? 15 : value;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -155,7 +160,7 @@ DEFPY(mstp_max_hops, mstp_max_hops_cmd,
       "Maximum hops value\n")
 {
 	mstpd_global.max_hops = no ? 20 : value;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -167,7 +172,7 @@ DEFPY(mstp_tx_hold, mstp_tx_hold_cmd,
       "Transmit hold count value\n")
 {
 	mstpd_global.tx_hold_count = no ? 6 : value;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -187,7 +192,7 @@ DEFPY(mstp_region_name, mstp_region_name_cmd,
 			 sizeof(mstpd_global.region_name), "%s", name);
 		mstpd_global.region_name_set = true;
 	}
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -201,7 +206,7 @@ DEFPY(mstp_region_revision, mstp_region_revision_cmd,
 {
 	mstpd_global.revision = no ? 0 : revision;
 	mstpd_global.revision_set = !no;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -223,7 +228,7 @@ DEFPY(mstp_mst_vlan, mstp_mst_vlan_cmd,
 	msti->used = true;
 	msti->mstid = mstid;
 	memcpy(msti->vlan_map, map, sizeof(map));
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -246,7 +251,7 @@ DEFPY(no_mstp_mst_vlan, no_mstp_mst_vlan_cmd,
 	}
 	for (i = 0; i < sizeof(map); i++)
 		msti->vlan_map[i] &= ~map[i];
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 
@@ -266,7 +271,7 @@ DEFPY(mstp_mst_priority, mstp_mst_priority_cmd,
 	mstpd_global.msti[mstid].used = !no;
 	mstpd_global.msti[mstid].mstid = mstid;
 	mstpd_global.msti[mstid].priority = no ? 8 : priority / 4096;
-	mstpd_apply();
+	mstpd_apply_bridge();
 	return CMD_SUCCESS;
 }
 

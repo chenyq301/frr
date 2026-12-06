@@ -134,6 +134,150 @@ DEFPY(show_switch_policy_map, show_switch_policy_map_cmd,
 	return CMD_SUCCESS;
 }
 
+DEFPY(show_switch_acl_groups, show_switch_acl_groups_cmd,
+      "show switch acl groups",
+      SHOW_STR
+      "Switch configuration\n"
+      "ACL dataplane objects\n"
+      "ACL groups\n")
+{
+	bool found = false;
+
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_GROUP; i++) {
+		struct zebra_acl_group_dp *g = &zebra_acl_groups[i];
+
+		if (!g->used)
+			continue;
+		found = true;
+		vty_out(vty,
+			"ACL group %u class %u dir %s prio %u type %s key %s tcam %s state %s refcnt %u policy %s acl %s entries %u\n",
+			g->group_id, g->port_class_id,
+			zebra_acl_dir_str(g->direction), g->priority,
+			g->group_type == ZEBRA_ACL_GROUP_PORT_CLASS
+				? "PORT_CLASS"
+				: (g->group_type == ZEBRA_ACL_GROUP_L3IF_CLASS
+					   ? "L3IF_CLASS"
+					   : "VLAN_CLASS"),
+			zebra_acl_key_type_str(g->key_type),
+			zebra_acl_tcam_type_str(g->tcam_lkup_type),
+			zebra_acl_group_state_str(g->state), g->refcnt,
+			g->policy_name, g->acl_name, g->entry_count);
+		for (uint16_t e = 0; e < g->entry_count; e++) {
+			struct zebra_acl_dp_entry *entry = &g->entries[e];
+
+			if (!entry->used)
+				continue;
+			vty_out(vty,
+				"  entry 0x%08x seq %u hw-prio 0x%08x %s state %s\n",
+				entry->entry_id, entry->seq,
+				entry->hw_priority,
+				entry->action == ZEBRA_POLICY_ACTION_PERMIT
+					? "permit"
+					: "deny",
+				entry->state == ZEBRA_ACL_ENTRY_INSTALLED
+					? "installed"
+					: "error");
+		}
+	}
+	if (!found)
+		vty_out(vty, "No ACL group installed.\n");
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_switch_acl_group, show_switch_acl_group_cmd,
+      "show switch acl group (0-4294967295)$group_id",
+      SHOW_STR
+      "Switch configuration\n"
+      "ACL dataplane objects\n"
+      "ACL group\n"
+      "Group id\n")
+{
+	struct zebra_acl_group_dp *g = zebra_acl_group_lookup(group_id);
+
+	if (!g) {
+		vty_out(vty, "ACL group %u not found.\n", (uint32_t)group_id);
+		return CMD_WARNING;
+	}
+	vty_out(vty,
+		"ACL group %u class %u dir %s prio %u key %s tcam %s state %s refcnt %u policy %s acl %s entries %u\n",
+		g->group_id, g->port_class_id,
+		zebra_acl_dir_str(g->direction), g->priority,
+		zebra_acl_key_type_str(g->key_type),
+		zebra_acl_tcam_type_str(g->tcam_lkup_type),
+		zebra_acl_group_state_str(g->state), g->refcnt,
+		g->policy_name, g->acl_name, g->entry_count);
+	for (uint16_t e = 0; e < g->entry_count; e++) {
+		struct zebra_acl_dp_entry *entry = &g->entries[e];
+
+		if (!entry->used)
+			continue;
+		vty_out(vty, "  entry 0x%08x seq %u hw-prio 0x%08x\n",
+			entry->entry_id, entry->seq, entry->hw_priority);
+	}
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_switch_acl_bindings, show_switch_acl_bindings_cmd,
+      "show switch acl bindings [interface IFNAME$ifname]",
+      SHOW_STR
+      "Switch configuration\n"
+      "ACL dataplane objects\n"
+      "ACL bindings\n"
+      "Interface\n"
+      "Interface name\n")
+{
+	bool found = false;
+
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_BINDING; i++) {
+		struct zebra_acl_binding_dp *b = &zebra_acl_bindings[i];
+
+		if (!b->used)
+			continue;
+		if (ifname && strcmp(b->ifname, ifname))
+			continue;
+		found = true;
+		vty_out(vty,
+			"ACL binding %s dir %s group %u class %u prio %u tcam %s state %s\n",
+			b->ifname, zebra_acl_dir_str(b->direction),
+			b->group_id, b->port_class_id, b->priority,
+			zebra_acl_tcam_type_str(b->tcam_lkup_type),
+			zebra_acl_binding_state_str(b->state));
+	}
+	if (!found)
+		vty_out(vty, "No ACL binding installed.\n");
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_switch_acl_resources, show_switch_acl_resources_cmd,
+      "show switch acl resources",
+      SHOW_STR
+      "Switch configuration\n"
+      "ACL dataplane objects\n"
+      "ACL resources\n")
+{
+	uint32_t groups = 0, bindings = 0, entries = 0;
+
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_GROUP; i++) {
+		struct zebra_acl_group_dp *g = &zebra_acl_groups[i];
+
+		if (!g->used)
+			continue;
+		groups++;
+		entries += g->entry_count;
+	}
+	for (size_t i = 0; i < ZEBRA_POLICY_MAX_BINDING; i++)
+		if (zebra_acl_bindings[i].used)
+			bindings++;
+	vty_out(vty, "ACL resources: groups %u/%u bindings %u/%u entries %u\n",
+		groups, ZEBRA_POLICY_MAX_GROUP, bindings,
+		ZEBRA_POLICY_MAX_BINDING, entries);
+	vty_out(vty, "group-id range %u-%u port-class range %u-%u\n",
+		ZEBRA_POLICY_ACL_GROUP_ID_BASE, ZEBRA_POLICY_ACL_GROUP_ID_MAX,
+		ZEBRA_POLICY_ACL_PORT_CLASS_BASE,
+		ZEBRA_POLICY_ACL_PORT_CLASS_MAX);
+	return CMD_SUCCESS;
+}
+
 DEFPY(show_qos_policer, show_qos_policer_cmd,
       "show qos policer-profile [WORD$name]",
       SHOW_STR
@@ -320,6 +464,10 @@ void zebra_policy_show_init(void)
 	install_element(VIEW_NODE, &show_switch_ip_acl_cmd);
 	install_element(VIEW_NODE, &show_switch_mac_acl_cmd);
 	install_element(VIEW_NODE, &show_switch_policy_map_cmd);
+	install_element(VIEW_NODE, &show_switch_acl_groups_cmd);
+	install_element(VIEW_NODE, &show_switch_acl_group_cmd);
+	install_element(VIEW_NODE, &show_switch_acl_bindings_cmd);
+	install_element(VIEW_NODE, &show_switch_acl_resources_cmd);
 	install_element(VIEW_NODE, &show_qos_policer_cmd);
 	install_element(VIEW_NODE, &show_qos_shape_cmd);
 	install_element(VIEW_NODE, &show_qos_interface_cmd);

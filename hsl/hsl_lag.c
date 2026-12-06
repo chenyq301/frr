@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSL LAG object layer implementation.
+ *
+ * This file is the platform-independent LAG HSL.  It does not include any
+ * CTC/HSAI headers: the SDK boundary is hsl_sdk_ctc.c, which documents and
+ * (on a board) calls xnt_tl_linkagg_*.
+ */
+
+#include "hsl_lag.h"
+
+#include <errno.h>
+
+static struct hsl_lag_group lag_groups[HSL_LAG_MAX_GROUPS];
+static struct hsl_lag_port_map lag_ports[HSL_LAG_MAX_PORTS];
+static uint32_t next_lag_id = 1;
+static uint16_t lag_max_members = HSL_LAG_MAX_MEMBERS;
+static bool lag_inited;
+
+const char *hsl_lag_mode_str(uint8_t mode)
+{
+	return mode == HSL_LAG_MODE_LACP ? "LACP" : "STATIC";
+}
+
+const char *hsl_lag_hash_str(uint8_t hash)
+{
+	switch (hash) {
+	case HSL_LAG_HASH_DST_MAC:
+		return "dst-mac";
+	case HSL_LAG_HASH_SRC_MAC:
+		return "src-mac";
+	case HSL_LAG_HASH_SRC_DST_MAC:
+		return "src-dst-mac";
+	case HSL_LAG_HASH_SRC_IP:
+		return "src-ip";
+	case HSL_LAG_HASH_DST_IP:
+		return "dst-ip";
+	case HSL_LAG_HASH_SRC_DST_IP:
+		return "src-dst-ip";
+	case HSL_LAG_HASH_IPV6_FLOW_LABEL:
+		return "ipv6-flow-label";
+	case HSL_LAG_HASH_L3_PROTOCOL:
+		return "l3-protocol";
+	case HSL_LAG_HASH_L4_SRC_PORT:
+		return "l4-src-port";
+	case HSL_LAG_HASH_L4_DST_PORT:
+		return "l4-dst-port";
+	}
+	return "unknown";
+}
+
+static struct hsl_lag_group *lag_group_slot(uint32_t lag_id)
+{
+	if (lag_id == 0 || lag_id > HSL_LAG_MAX_GROUPS)
+		return NULL;
+	return &lag_groups[lag_id - 1];
+}
+
+struct hsl_lag_group *hsl_lag_group_lookup(uint32_t lag_id)
+{
+	struct hsl_lag_group *g = lag_group_slot(lag_id);
+
+	return g && g->used ? g : NULL;
+}
+
+struct hsl_lag_group *hsl_lag_group_find(const char *name)
+{
+	if (!name)
+		return NULL;
+	for (uint32_t i = 0; i < HSL_LAG_MAX_GROUPS; i++)
+		if (lag_groups[i].used && !strcmp(lag_groups[i].name, name))
+			return &lag_groups[i];
+	return NULL;
+}
+
+static uint32_t lag_alloc_id(void)
+{
+	for (uint32_t i = 0; i < HSL_LAG_MAX_GROUPS; i++) {
+		uint32_t id = next_lag_id++;
+
+		if (next_lag_id > HSL_LAG_MAX_GROUPS)
+			next_lag_id = 1;
+		if (!hsl_lag_group_lookup(id))
+			return id;
+	}
+	return 0;
+}
+
+void hsl_lag_init(void)
+{
+	if (lag_inited)
+		return;
+	memset(lag_groups, 0, sizeof(lag_groups));
+	memset(lag_ports, 0, sizeof(lag_ports));
+	next_lag_id = 1;
+	lag_max_members = HSL_LAG_MAX_MEMBERS;
+	lag_inited = true;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG, "LAG init");
+	(void)hsl_sdk_ctc_lag_init();
+	(void)hsl_sdk_ctc_lag_get_max_members(&lag_max_members);
+	if (!lag_max_members || lag_max_members > HSL_LAG_MAX_MEMBERS)
+		lag_max_members = HSL_LAG_MAX_MEMBERS;
+}
+
+void hsl_lag_fini(void)
+{
+	for (uint32_t i = 1; i <= HSL_LAG_MAX_GROUPS; i++)
+		if (hsl_lag_group_lookup(i))
+			(void)hsl_lag_group_delete(i);
+	memset(lag_ports, 0, sizeof(lag_ports));
+	lag_inited = false;
+}
+
+/* -------------------------------------------------------------------------
+ * Port mapping
+ * ------------------------------------------------------------------------- */
+
+int hsl_lag_port_map_add(const char *ifname, uint32_t ifindex,
+			 uint32_t port_index, uint32_t gport)
+{
+	struct hsl_lag_port_map *free_slot = NULL;
+
+	if (!ifname || !ifname[0] || !ifindex)
+		return HSL_ERR_INVAL;
+
+	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++) {
+		struct hsl_lag_port_map *p = &lag_ports[i];
+
+		if (p->used && p->ifindex == ifindex) {
+			snprintf(p->ifname, sizeof(p->ifname), "%s", ifname);
+			p->port_index = port_index;
+			p->gport = gport;
+			return HSL_OK;
+		}
+		if (!p->used && !free_slot)
+			free_slot = p;
+	}
+	if (!free_slot)
+		return HSL_ERR_NOMEM;
+	free_slot->used = true;
+	snprintf(free_slot->ifname, sizeof(free_slot->ifname), "%s", ifname);
+	free_slot->ifindex = ifindex;
+	free_slot->port_index = port_index;
+	free_slot->gport = gport;
+	return HSL_OK;
+}
+
+uint32_t hsl_lag_port_index_by_ifindex(uint32_t ifindex)
+{
+	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++)
+		if (lag_ports[i].used && lag_ports[i].ifindex == ifindex)
+			return lag_ports[i].port_index;
+	return 0;
+}
+
+uint32_t hsl_lag_gport_by_ifindex(uint32_t ifindex)
+{
+	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++)
+		if (lag_ports[i].used && lag_ports[i].ifindex == ifindex)
+			return lag_ports[i].gport;
+	return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Member helpers
+ * ------------------------------------------------------------------------- */
+
+static struct hsl_lag_member *lag_member_find(struct hsl_lag_group *g,
+					      const char *name)
+{
+	if (!g || !name)
+		return NULL;
+	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++)
+		if (g->members[i].used &&
+		    !strcmp(g->members[i].name, name))
+			return &g->members[i];
+	return NULL;
+}
+
+static int lag_sync_selected(struct hsl_lag_group *g)
+{
+	uint8_t ports[HSL_LAG_MAX_MEMBERS];
+	uint16_t count = 0;
+
+	if (!g || !g->created)
+		return HSL_ERR_NOENT;
+
+	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++) {
+		struct hsl_lag_member *m = &g->members[i];
+
+		if (!m->used || !m->selected || !m->port_index)
+			continue;
+		if (count >= HSL_LAG_MAX_MEMBERS)
+			return HSL_ERR_NOMEM;
+		ports[count++] = (uint8_t)m->port_index;
+	}
+
+	if (hsl_sdk_ctc_lag_replace_ports(g->tid, ports, count) != 0) {
+		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+			"LAG %s selected replace failed", g->name);
+		return HSL_ERR_SDK;
+	}
+
+	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++)
+		if (g->members[i].used)
+			g->members[i].hardware = g->members[i].selected;
+	return HSL_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Group lifecycle
+ * ------------------------------------------------------------------------- */
+
+int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
+			 uint32_t mtu, uint32_t *lag_id)
+{
+	struct hsl_lag_group *g;
+	struct hsl_ctc_lag_group sdk;
+	uint32_t id;
+	uint8_t port_index = 0;
+
+	if (!lag_inited)
+		return HSL_ERR_INVAL;
+	if (!name || !name[0] || strlen(name) >= HSL_LAG_NAME_LEN)
+		return HSL_ERR_INVAL;
+	if (mode != HSL_LAG_MODE_STATIC && mode != HSL_LAG_MODE_LACP)
+		return HSL_ERR_INVAL;
+
+	g = hsl_lag_group_find(name);
+	if (g) {
+		if (lag_id)
+			*lag_id = g->lag_id;
+		return HSL_OK;
+	}
+
+	id = lag_alloc_id();
+	if (!id)
+		return HSL_ERR_NOMEM;
+	g = &lag_groups[id - 1];
+	memset(g, 0, sizeof(*g));
+	g->used = true;
+	g->lag_id = id;
+	g->tid = (uint8_t)id;
+	g->mode = mode;
+	g->hash = hash;
+	g->max_members = lag_max_members;
+	g->mtu = mtu;
+	snprintf(g->name, sizeof(g->name), "%s", name);
+
+	memset(&sdk, 0, sizeof(sdk));
+	sdk.tid = g->tid;
+	/* LACP is a FRR control-plane concept; the SDK hardware group is
+	 * STATIC and only the selected member set is programmed into it. */
+	sdk.mode = HSL_CTC_LAG_MODE_STATIC;
+	sdk.member_num = g->max_members;
+	if (hsl_sdk_ctc_lag_group_create(&sdk, &port_index) != 0) {
+		memset(g, 0, sizeof(*g));
+		return HSL_ERR_SDK;
+	}
+	if (!port_index) {
+		(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
+		memset(g, 0, sizeof(*g));
+		return HSL_ERR_SDK;
+	}
+	for (uint32_t i = 0; i < HSL_LAG_MAX_GROUPS; i++) {
+		if (&lag_groups[i] == g || !lag_groups[i].used)
+			continue;
+		if (lag_groups[i].port_index == port_index) {
+			HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+				"LAG %s port_index %u collides with %s (HSAI 0xF0+tid overflow?)",
+				g->name, port_index, lag_groups[i].name);
+			(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
+			memset(g, 0, sizeof(*g));
+			return HSL_ERR_EXIST;
+		}
+	}
+	g->port_index = port_index;
+	g->created = true;
+
+	if (hsl_sdk_ctc_lag_set_global_hash(hash) != 0) {
+		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+			"LAG %s global hash set failed", name);
+		(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
+		memset(g, 0, sizeof(*g));
+		return HSL_ERR_SDK;
+	}
+	if (mtu && hsl_sdk_ctc_lag_set_mtu(g->tid, mtu) != 0) {
+		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+			"LAG %s MTU set failed", name);
+		(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
+		memset(g, 0, sizeof(*g));
+		return HSL_ERR_SDK;
+	}
+
+	if (lag_id)
+		*lag_id = g->lag_id;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG create: name=%s lag_id=%u tid=%u port_index=%u mode=%s hash=%s mtu=%u",
+		g->name, g->lag_id, g->tid, g->port_index,
+		hsl_lag_mode_str(g->mode), hsl_lag_hash_str(g->hash), g->mtu);
+	return HSL_OK;
+}
+
+int hsl_lag_group_delete(uint32_t lag_id)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	(void)hsl_lag_group_down(lag_id);
+	if (g->created && hsl_sdk_ctc_lag_group_destroy(g->tid) != 0)
+		return HSL_ERR_SDK;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG delete: name=%s lag_id=%u tid=%u", g->name, g->lag_id,
+		g->tid);
+	memset(g, 0, sizeof(*g));
+	return HSL_OK;
+}
+
+int hsl_lag_set_hash(uint32_t lag_id, uint8_t hash)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	if (hsl_sdk_ctc_lag_set_group_hash(g->tid, hash) != 0)
+		return HSL_ERR_SDK;
+	g->hash = hash;
+	return HSL_OK;
+}
+
+int hsl_lag_set_mtu(uint32_t lag_id, uint32_t mtu)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+
+	if (!g || !mtu)
+		return HSL_ERR_INVAL;
+	if (hsl_sdk_ctc_lag_set_mtu(g->tid, mtu) != 0)
+		return HSL_ERR_SDK;
+	g->mtu = mtu;
+	return HSL_OK;
+}
+
+int hsl_lag_set_mac(uint32_t lag_id, const uint8_t mac[6])
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+	int ret;
+
+	if (!g || !mac)
+		return HSL_ERR_INVAL;
+	ret = hsl_sdk_ctc_lag_set_mac(g->tid, mac);
+	return ret == 0 ? HSL_OK : ret;
+}
+
+/* -------------------------------------------------------------------------
+ * Members / selected set
+ * ------------------------------------------------------------------------- */
+
+int hsl_lag_member_add(uint32_t lag_id, const char *name, uint32_t ifindex,
+		       bool selected)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+	struct hsl_lag_member *m;
+	uint32_t port_index;
+
+	if (!g || !name || !name[0] || !ifindex)
+		return HSL_ERR_INVAL;
+	port_index = hsl_lag_port_index_by_ifindex(ifindex);
+	if (!port_index) {
+		/*
+		 * Lab/reference fallback.  A board must populate the real
+		 * ifindex -> HSAI port_index/gport map at bring-up; Linux
+		 * ifindex is not the SDK port index.
+		 */
+		port_index = ifindex & 0xff;
+		if (!port_index)
+			port_index = 1;
+		(void)hsl_lag_port_map_add(name, ifindex, port_index, ifindex);
+		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+			"LAG %s member %s has no port map; using lab fallback port_index=%u",
+			g->name, name, port_index);
+	}
+
+	m = lag_member_find(g, name);
+	if (!m) {
+		for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++) {
+			if (g->members[i].used)
+				continue;
+			m = &g->members[i];
+			memset(m, 0, sizeof(*m));
+			m->used = true;
+			snprintf(m->name, sizeof(m->name), "%s", name);
+			g->member_count++;
+			break;
+		}
+	}
+	if (!m)
+		return HSL_ERR_NOMEM;
+
+	{
+		struct hsl_lag_member old = *m;
+		bool was_new = !old.selected && old.ifindex == 0;
+
+		m->ifindex = ifindex;
+		m->port_index = port_index;
+		m->gport = hsl_lag_gport_by_ifindex(ifindex);
+		m->selected = selected;
+		m->carrier_up = true;
+
+		if (lag_sync_selected(g) != 0) {
+			*m = old;
+			if (was_new) {
+				memset(m, 0, sizeof(*m));
+				g->member_count--;
+			}
+			return HSL_ERR_SDK;
+		}
+	}
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG member add: %s/%s ifindex=%u port_index=%u selected=%d lag_id=%u",
+		g->name, name, ifindex, port_index, selected, g->lag_id);
+	return HSL_OK;
+}
+
+int hsl_lag_member_del(uint32_t lag_id, const char *name)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+	struct hsl_lag_member *m = lag_member_find(g, name);
+
+	if (!g || !m)
+		return HSL_ERR_NOENT;
+	{
+		struct hsl_lag_member old = *m;
+
+		m->used = false;
+		if (lag_sync_selected(g) != 0) {
+			*m = old;
+			return HSL_ERR_SDK;
+		}
+	}
+	if (g->member_count)
+		g->member_count--;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG member del: %s/%s lag_id=%u", g->name, name, lag_id);
+	return HSL_OK;
+}
+
+int hsl_lag_member_set_selected(uint32_t lag_id, const char *name,
+				bool selected)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+	struct hsl_lag_member *m = lag_member_find(g, name);
+
+	if (!g || !m)
+		return HSL_ERR_NOENT;
+	if (m->selected == selected && m->hardware == selected)
+		return HSL_OK;
+	{
+		bool old = m->selected;
+
+		m->selected = selected;
+		if (lag_sync_selected(g) != 0) {
+			m->selected = old;
+			return HSL_ERR_SDK;
+		}
+	}
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG member select: %s/%s selected=%d lag_id=%u", g->name, name,
+		selected, lag_id);
+	return HSL_OK;
+}
+
+int hsl_lag_set_selected(uint32_t lag_id, const char *const *names,
+			 size_t count)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++)
+		if (g->members[i].used)
+			g->members[i].selected = false;
+	for (size_t i = 0; i < count; i++) {
+		struct hsl_lag_member *m = lag_member_find(g, names[i]);
+
+		if (m)
+			m->selected = true;
+	}
+	if (lag_sync_selected(g) != 0)
+		return HSL_ERR_SDK;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG selected set: %s count=%zu lag_id=%u", g->name, count,
+		lag_id);
+	return HSL_OK;
+}
+
+int hsl_lag_group_up(uint32_t lag_id)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	if (lag_sync_selected(g) != 0)
+		return HSL_ERR_SDK;
+	g->up = true;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG group up: %s lag_id=%u members=%u", g->name, lag_id,
+		g->member_count);
+	return HSL_OK;
+}
+
+int hsl_lag_group_down(uint32_t lag_id)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	if (hsl_sdk_ctc_lag_replace_ports(g->tid, NULL, 0) != 0)
+		return HSL_ERR_SDK;
+	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++)
+		if (g->members[i].used)
+			g->members[i].hardware = false;
+	g->up = false;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG group down: %s lag_id=%u", g->name, lag_id);
+	return HSL_OK;
+}
+
+int hsl_lag_reconcile(uint32_t lag_id)
+{
+	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
+	uint8_t ports[HSL_LAG_MAX_MEMBERS];
+	uint16_t count = HSL_LAG_MAX_MEMBERS;
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	if (hsl_sdk_ctc_lag_get_ports(g->tid, ports, &count) != 0)
+		return HSL_ERR_SDK;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
+		"LAG reconcile: %s lag_id=%u hw_members=%u sw_members=%u",
+		g->name, lag_id, count, g->member_count);
+	return HSL_OK;
+}
+
+void hsl_lag_dump(void)
+{
+	for (uint32_t i = 0; i < HSL_LAG_MAX_GROUPS; i++) {
+		struct hsl_lag_group *g = &lag_groups[i];
+
+		if (!g->used)
+			continue;
+		HSL_LOG(HSL_DBG_STATE,
+			"LAG %s lag_id=%u tid=%u port_index=%u mode=%s hash=%s mtu=%u up=%d members=%u",
+			g->name, g->lag_id, g->tid, g->port_index,
+			hsl_lag_mode_str(g->mode), hsl_lag_hash_str(g->hash),
+			g->mtu, g->up, g->member_count);
+		for (uint16_t m = 0; m < HSL_LAG_MAX_MEMBERS; m++) {
+			struct hsl_lag_member *mem = &g->members[m];
+
+			if (!mem->used)
+				continue;
+			HSL_LOG(HSL_DBG_STATE,
+				"  member %s ifindex=%u port_index=%u gport=%u selected=%d hw=%d carrier=%d",
+				mem->name, mem->ifindex, mem->port_index,
+				mem->gport, mem->selected, mem->hardware,
+				mem->carrier_up);
+		}
+	}
+}

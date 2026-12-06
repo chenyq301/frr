@@ -20,6 +20,7 @@ extern "C" {
 
 #define ZEBRA_SWITCH_VLAN_MIN 1
 #define ZEBRA_SWITCH_VLAN_MAX 4094
+#define ZEBRA_SWITCH_VLAN_MAP_BYTES ((ZEBRA_SWITCH_VLAN_MAX + 8) / 8)
 
 struct interface;
 struct ethaddr;
@@ -142,7 +143,9 @@ bool zebra_switch_vlan_exists(uint16_t vlan_id);
 int zebra_switch_vlan_add(uint16_t vlan_id);
 int zebra_switch_vlan_del(uint16_t vlan_id);
 void zebra_switch_vlan_members_string(uint16_t vlan_id, char *buf, size_t len);
+void zebra_switch_vlan_members_update(uint16_t vlan_id);
 void zebra_switch_vlan_members_update_all(void);
+void zebra_switch_vlan_members_update_vlans(const uint8_t *changed);
 
 bool zebra_switch_svi_parse(const char *ifname, uint16_t *vlan_id);
 bool zebra_switch_svi_name(uint16_t vlan_id, char *buf, size_t len);
@@ -196,6 +199,16 @@ int zebra_switch_hal_mcast_mdb_del(uint32_t br_ifindex,
 				   struct in_addr group,
 				   const struct in_addr *source);
 
+/* Unified LAG dataplane programming (static + LACP selected set). */
+int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
+			      uint8_t mode, const char *group,
+			      const char *member, uint32_t ifindex,
+			      bool enabled, uint8_t actor_state,
+			      uint8_t partner_state,
+			      const uint8_t local_sysid[6],
+			      const uint8_t remote_sysid[6]);
+
+/* Backward-compatible wrapper; new code should use zebra_switch_hal_lag_apply. */
 /* LACP dataplane programming. */
 int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,
 				const char *group, const char *member,

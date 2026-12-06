@@ -129,6 +129,12 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_switch_qos_hal.c \
 	zebra/zebra_switch_acl_hal.c \
 	zebra/zebra_switch_hal_util.c \
+	hsl/hsl_types.c \
+	hsl/hsl_sdk_ctc.c \
+	hsl/hsl_acl.c \
+	hsl/hsl_qos.c \
+	hsl/hsl_lag.c \
+	zebra/zebra_hal_lib.c \
 	zebra/zebra_lacp.c \
 	zebra/zebra_stp.c \
 	zebra/zebra_dot1x.c \
@@ -202,6 +208,12 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_switch_policy.h \
 	zebra/zebra_switch_qos_hal.h \
 	zebra/zebra_switch_acl_hal.h \
+	hsl/hsl_types.h \
+	hsl/hsl_sdk_ctc.h \
+	hsl/hsl_acl.h \
+	hsl/hsl_qos.h \
+	hsl/hsl_lag.h \
+	zebra/zebra_hal_lib.h \
 	zebra/zebra_switch_hal_util.h \
 	zebra/zebra_fdb.h \
 	zebra/zebra_lacp.h \

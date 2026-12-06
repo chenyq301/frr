@@ -22,6 +22,8 @@ extern "C" {
 
 struct vty;
 struct json_object;
+struct interface;
+struct zebra_switchport;
 
 #define ZEBRA_MCAST_VLAN_MIN 1
 #define ZEBRA_MCAST_VLAN_MAX 4094
@@ -88,6 +90,8 @@ struct zebra_mcast_mdb_entry {
 void zebra_mcast_init(void);
 void zebra_mcast_fini(void);
 void zebra_mcast_apply_all(void);
+void zebra_mcast_apply_vlan(uint16_t vid);
+void zebra_mcast_apply_vlans(const uint8_t *changed);
 
 /* Global configuration. */
 bool zebra_mcast_global_enabled(void);

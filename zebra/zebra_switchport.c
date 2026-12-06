@@ -188,11 +188,53 @@ static void switchport_copy(struct zebra_switchport *dst,
 	dst->trunk_allow = bf_copy(src->trunk_allow);
 }
 
+static void switchport_vlan_map_set(uint8_t *map, uint16_t vid)
+{
+	if (vid >= ZEBRA_SWITCH_VLAN_MIN && vid <= ZEBRA_SWITCH_VLAN_MAX)
+		map[vid / 8] |= (uint8_t)(1u << (vid % 8));
+}
+
+static void switchport_membership_map(const struct zebra_switchport *cfg,
+				      uint8_t *map)
+{
+	memset(map, 0, ZEBRA_SWITCH_VLAN_MAP_BYTES);
+	if (!cfg || !cfg->enabled)
+		return;
+
+	if (cfg->mode == ZEBRA_SWITCHPORT_MODE_ACCESS) {
+		switchport_vlan_map_set(map, cfg->access_vlan);
+		return;
+	}
+
+	switchport_vlan_map_set(map, cfg->native_vlan);
+	if (bf_is_inited(cfg->trunk_allow)) {
+		uint16_t vid;
+
+		bf_for_each_set_bit(cfg->trunk_allow, vid,
+				    ZEBRA_SWITCH_VLAN_MAX + 1)
+			switchport_vlan_map_set(map, vid);
+	}
+}
+
+static void switchport_changed_vlans(const struct zebra_switchport *old,
+				     const struct zebra_switchport *new,
+				     uint8_t *changed)
+{
+	uint8_t old_map[ZEBRA_SWITCH_VLAN_MAP_BYTES];
+	uint8_t new_map[ZEBRA_SWITCH_VLAN_MAP_BYTES];
+
+	switchport_membership_map(old, old_map);
+	switchport_membership_map(new, new_map);
+	for (size_t i = 0; i < ZEBRA_SWITCH_VLAN_MAP_BYTES; i++)
+		changed[i] = old_map[i] ^ new_map[i];
+}
+
 static int switchport_commit(struct interface *ifp,
 			     struct zebra_switchport *newcfg,
 			     enum zebra_switch_hal_port_op op, uint16_t vlan_id)
 {
 	struct zebra_switchport *cfg;
+	uint8_t changed[ZEBRA_SWITCH_VLAN_MAP_BYTES];
 	int ret;
 
 	ret = zebra_switch_hal_port_apply(ifp, newcfg, op, vlan_id);
@@ -202,13 +244,15 @@ static int switchport_commit(struct interface *ifp,
 	}
 
 	cfg = switchport_of(ifp);
+
+	/* Compare old/new membership before replacing the runtime config. */
+	switchport_changed_vlans(cfg, newcfg, changed);
+	zebra_switch_vlan_members_update_vlans(changed);
+	zebra_mcast_apply_vlans(changed);
+
 	zebra_switchport_fini(cfg);
 	*cfg = *newcfg;
-
-	/* Membership of one or more VLANs might have changed. */
-	zebra_switch_vlan_members_update_all();
 	zebra_lldp_port_update(ifp);
-	zebra_mcast_apply_all();
 
 	return 0;
 }
@@ -242,7 +286,7 @@ int zebra_switchport_enable(struct interface *ifp, bool enable)
 
 	if (!ret) {
 		if (enable)
-			zebra_fdb_reconcile_all();
+			zebra_fdb_reconcile_if(ifp);
 		else
 			zebra_fdb_flush_port(ifp->ifindex);
 	}
@@ -316,7 +360,7 @@ int zebra_switchport_set_access_vlan(struct interface *ifp, uint16_t vlan_id)
 			if (old_vlan != vlan_id)
 				zebra_fdb_flush_port_vlan(ifp->ifindex,
 							  old_vlan);
-			zebra_fdb_reconcile_all();
+			zebra_fdb_reconcile_if(ifp);
 		}
 		return ret;
 	}
@@ -357,7 +401,7 @@ int zebra_switchport_set_trunk_allow(struct interface *ifp, uint16_t vlan_id,
 	if (!ret && !add)
 		zebra_fdb_flush_port_vlan(ifp->ifindex, vlan_id);
 	else if (!ret && add)
-		zebra_fdb_reconcile_all();
+		zebra_fdb_reconcile_if(ifp);
 
 	return ret;
 }
@@ -396,7 +440,7 @@ int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
 			if (old_vlan && old_vlan != vlan_id)
 				zebra_fdb_flush_port_vlan(ifp->ifindex,
 							  old_vlan);
-			zebra_fdb_reconcile_all();
+			zebra_fdb_reconcile_if(ifp);
 		}
 		return ret;
 	}
@@ -424,7 +468,7 @@ int zebra_switchport_clear_trunk(struct interface *ifp)
 
 		if (!ret) {
 			zebra_fdb_flush_port(ifp->ifindex);
-			zebra_fdb_reconcile_all();
+			zebra_fdb_reconcile_if(ifp);
 		}
 		return ret;
 	}

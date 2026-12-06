@@ -1,0 +1,1932 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSAI SDK boundary implementation.
+ *
+ * NOTE: the file name "hsl_sdk_ctc.c" is retained for build/script
+ * compatibility.  The implementation targets HSAI (hsai_acl_*, hsai_qos_*,
+ * hsai_if_*), the vendor portability layer above CTC.
+ *
+ * Every function below logs the exact HSAI API that the HSL would call, its
+ * parameters, and the simulated result.  The actual hsai_* calls are
+ * commented out on purpose so this reference module and its unit test can
+ * build without the HSAI/SDK library.  On a real board:
+ *   - add -DHSL_USE_REAL_HSAI
+ *   - add the HSAI include path (xnt_app/hsai)
+ *   - link the HSAI/SDK platform library
+ *   - uncomment the hsai_* call in each function.
+ *
+ * HSAI 2.0.21 does not expose every feature used by HSL.  Those operations
+ * are declared as explicit HSAI extensions (hsl_hsai_ext_*) instead of raw
+ * CTC fallbacks; the reference ctc_* implementation is documented in the
+ * comments for the HSAI maintainers.
+ */
+
+#include "hsl_sdk_ctc.h"
+
+#include <stdarg.h>
+
+#ifdef HSL_USE_REAL_CTC
+/*
+ * Board build: add the SDK paths to the compiler include path:
+ *   core/api/include
+ *   core/common/include
+ *   sal/include
+ *   dal/include
+ */
+#include "ctc_api.h"
+#include "ctc_acl.h"
+#include "ctc_acl_frz.h"
+#include "ctc_field.h"
+#include "ctc_qos.h"
+#include "ctc_port.h"
+#include "ctc_const.h"
+#endif
+
+#ifdef HSL_USE_REAL_HSAI
+/*
+ * Board build: HSAI north-bound headers (the portability layer above CTC).
+ * Add the HSAI include path (xnt_app/hsai) to the compiler include path.
+ */
+#include "hsai.h"
+#include "hsai_acl.h"
+#include "hsai_qos.h"
+#include "hsai_if.h"
+#include "xnt_tl_api.h"
+#endif
+
+/*
+ * Real SDK headers (the actual ctc_* calls below are commented; uncomment
+ * them together with HSL_USE_REAL_CTC on the board build):
+ *
+ * #include "ctc_api.h"
+ * #include "ctc_acl.h"
+ * #include "ctc_acl_frz.h"
+ * #include "ctc_field.h"
+ * #include "ctc_qos.h"
+ * #include "ctc_port.h"
+ * #include "ctc_const.h"
+ */
+
+#define HSL_SDK_MAX_FAIL 16
+
+struct hsl_sdk_fail {
+	char api[64];
+	int err;
+	unsigned int hit;
+};
+
+static struct hsl_sdk_fail sdk_fails[HSL_SDK_MAX_FAIL];
+
+void hsl_sdk_ctc_fail_clear(void)
+{
+	memset(sdk_fails, 0, sizeof(sdk_fails));
+}
+
+int hsl_sdk_ctc_fail_set(const char *api, int err)
+{
+	for (size_t i = 0; i < HSL_SDK_MAX_FAIL; i++) {
+		if (sdk_fails[i].api[0])
+			continue;
+		snprintf(sdk_fails[i].api, sizeof(sdk_fails[i].api), "%s", api);
+		sdk_fails[i].err = err;
+		sdk_fails[i].hit = 0;
+		return 0;
+	}
+	return HSL_ERR_NOMEM;
+}
+
+int hsl_sdk_ctc_fail_hit(const char *api)
+{
+	for (size_t i = 0; i < HSL_SDK_MAX_FAIL; i++) {
+		if (!sdk_fails[i].api[0])
+			continue;
+		if (strcmp(sdk_fails[i].api, api))
+			continue;
+		sdk_fails[i].hit++;
+		return sdk_fails[i].err;
+	}
+	return 0;
+}
+
+static int sdk_done(const char *api, int ret)
+{
+	int injected = hsl_sdk_ctc_fail_hit(api);
+
+	if (injected) {
+		HSL_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
+			"SDK-API %s ret=%d (injected failure)", api, injected);
+		return injected;
+	}
+	HSL_LOG(HSL_DBG_SDK, "SDK-API %s ret=%d (simulated success)", api, ret);
+	return ret;
+}
+
+/* =========================================================================
+ * HSAI ACL/QoS boundary
+ *
+ * Design notes
+ * ------------
+ * HSAI is an object/profile API, while the HSL object layer historically
+ * called the CTC SDK in small field/queue steps.  The boundary below keeps
+ * the HSL object layer unchanged but buffers those steps into HSAI objects:
+ *
+ *   ACL: entry -> key fields -> action fields -> priority -> install
+ *        is buffered in hsl_hsai_acl_entry_state and emitted as one
+ *        hsai_acl_entry_add() on install.
+ *
+ *   QoS: each port has an 8-queue desired state.  A changed queue is emitted
+ *        incrementally with hsai_qos_port_queue_schedule_shape_set() or
+ *        hsai_qos_queue_profile_set().
+ *
+ * All real hsai_* calls are intentionally commented.  The simulated path
+ * logs "HSAI-API <name> ..." so the unit test and FRR regressions can verify
+ * the exact call sequence.  On a board, define HSL_USE_REAL_HSAI, include the
+ * HSAI headers, uncomment the calls, and link the HSAI platform library.
+ * ========================================================================= */
+
+static bool hsai_initialized;
+
+static int hsai_done(const char *api, int ret)
+{
+	int injected = hsl_sdk_ctc_fail_hit(api);
+
+	if (injected) {
+		HSL_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
+			"HSAI-API %s ret=%d (injected failure)", api, injected);
+		return injected;
+	}
+	HSL_LOG(HSL_DBG_SDK, "HSAI-API %s ret=%d (simulated success)", api,
+		ret);
+	return ret;
+}
+
+/*
+ * Port mapping
+ * ------------
+ * HSL passes the Linux ifindex as the port identifier.  On real hardware the
+ * port-mapping.json file registers the mapping with:
+ *
+ *     hsai_gport_init(gport, ifindex, HSAI_IF_TYPE_PHY);
+ *
+ * hsai_if_port_index_to_gport() then looks up if_info->ifindex == ifindex and
+ * returns the chip gport.  The HSL object layer therefore never hard-codes a
+ * gport.  In simulation mode ifindex is used directly as the fake gport.
+ */
+static uint32_t hsai_gport(uint32_t port_index)
+{
+#ifdef HSL_USE_REAL_HSAI
+	uint32_t gport = hsai_if_port_index_to_gport(port_index);
+
+	if (gport == HSAI_IF_INVALID_GPORT_ID) {
+		HSL_LOG(HSL_DBG_ERROR,
+			"HSAI port map missing: ifindex=%u (check port-mapping.json)",
+			port_index);
+		return 0;
+	}
+	return gport;
+#else
+	return port_index;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * ACL boundary
+ * ------------------------------------------------------------------------- */
+
+static struct hsl_hsai_acl_entry_state
+	hsl_hsai_acl_entries[HSL_HSAI_MAX_ACL_ENTRIES];
+
+static struct hsl_hsai_acl_entry_state *hsl_hsai_acl_find(uint32_t entry_id)
+{
+	for (size_t i = 0; i < HSL_HSAI_MAX_ACL_ENTRIES; i++)
+		if (hsl_hsai_acl_entries[i].used &&
+		    hsl_hsai_acl_entries[i].entry_id == entry_id)
+			return &hsl_hsai_acl_entries[i];
+	return NULL;
+}
+
+static struct hsl_hsai_acl_entry_state *hsl_hsai_acl_alloc(uint32_t entry_id,
+							   uint32_t group_id,
+							   uint8_t key_type)
+{
+	for (size_t i = 0; i < HSL_HSAI_MAX_ACL_ENTRIES; i++) {
+		struct hsl_hsai_acl_entry_state *st = &hsl_hsai_acl_entries[i];
+
+		if (st->used)
+			continue;
+		memset(st, 0, sizeof(*st));
+		st->used = true;
+		st->entry_id = entry_id;
+		st->group_id = group_id;
+		st->key_type = key_type;
+		return st;
+	}
+	return NULL;
+}
+
+static void hsl_hsai_acl_free(struct hsl_hsai_acl_entry_state *st)
+{
+	if (st)
+		memset(st, 0, sizeof(*st));
+}
+
+static void hsl_hsai_acl_free_group(uint32_t group_id)
+{
+	for (size_t i = 0; i < HSL_HSAI_MAX_ACL_ENTRIES; i++)
+		if (hsl_hsai_acl_entries[i].used &&
+		    hsl_hsai_acl_entries[i].group_id == group_id)
+			hsl_hsai_acl_free(&hsl_hsai_acl_entries[i]);
+}
+
+/*
+ * Native HSAI can express these key types:
+ *   IPv4 / IPv6 / MAC_IPV4 / MAC_IPV6
+ * Pure MAC ACL and VLAN/EtherType fields need the HSAI extension.
+ */
+static bool hsl_hsai_acl_needs_ext(const struct hsl_hsai_acl_entry_state *st)
+{
+	if (!st)
+		return true;
+	if (st->key_type == HSL_CTC_ACL_KEY_MAC)
+		return true;
+	for (uint32_t i = 0; i < st->field_count; i++) {
+		switch (st->fields[i].type) {
+		case HSL_CTC_FIELD_KEY_ETHER_TYPE:
+		case HSL_CTC_FIELD_KEY_SVLAN_ID:
+		case HSL_CTC_FIELD_KEY_CVLAN_ID:
+		case HSL_CTC_FIELD_KEY_STAG_COS:
+		case HSL_CTC_FIELD_KEY_CTAG_COS:
+			return true;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
+int hsl_sdk_ctc_init(void)
+{
+	if (hsai_initialized)
+		return 0;
+	hsai_initialized = true;
+
+	/*
+	 * HSAI API: hsai_module_init()
+	 * Meaning: initialize the HSAI master and all HSAI modules (IF, QoS,
+	 * ACL, stats, ...).  In HSL LIB mode zebra owns this call.  In HALD /
+	 * adapter process mode the adapter process initializes HSAI itself and
+	 * zebra only attaches to the already-initialized master.
+	 *
+	 * Board build (commented):
+	 *   hsai_module_init();
+	 *   // or: xnt_tl_init_config_t cfg = {0}; xnt_tl_sdk_init(&cfg);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK,
+		"HSAI init: hsai_module_init() (zebra HSL LIB mode; adapter process initializes itself)");
+	return hsai_done("hsai_module_init", 0);
+}
+
+int hsl_sdk_ctc_acl_init(void)
+{
+	memset(hsl_hsai_acl_entries, 0, sizeof(hsl_hsai_acl_entries));
+
+	/*
+	 * HSAI API: hsai_acl_module_init(hsai_master)
+	 * Meaning: ACL module initialization.  hsai_module_init() already
+	 * calls hsl_acl_module_init(), so this is an idempotent follow-up in
+	 * HSL LIB mode.
+	 *
+	 * Board build (commented):
+	 *   hsai_acl_module_init(p_hsai_master);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"ACL HSAI init (hsai_module_init already initialized ACL)");
+	return hsai_done("hsai_acl_module_init", 0);
+}
+
+int hsl_sdk_ctc_acl_create_group(const struct hsl_ctc_acl_group *g)
+{
+	/*
+	 * HSAI API: hsai_acl_group_add(hsai_acl_group_info_t *group)
+	 * Meaning: create one ACL group and install it.  HSAI maps the HSL
+	 * group type to a CTC port-class group:
+	 *   IPv4      -> HSAI_ACL_GROUP_TYPE_IPV4      (priority 1)
+	 *   IPv6      -> HSAI_ACL_GROUP_TYPE_IPV6      (priority 2)
+	 *   IPv4_PBR  -> HSAI_ACL_GROUP_TYPE_IPV4_PBR  (priority 3)
+	 *   IPv6_PBR  -> HSAI_ACL_GROUP_TYPE_IPV6_PBR  (priority 4)
+	 * group.dir and group.class_id are passed through.  class_id is uint8
+	 * and must be 0..0xFF (0 disables the port lookup).
+	 *
+	 * Board build (commented):
+	 *   hsai_acl_group_info_t hg = {0};
+	 *   hg.group_id = hsl_hsai_gport_group(g->group_id); // 0..0xFFFF
+	 *   hg.type = hsl_hsai_group_type(g->key_type);
+	 *   hg.dir = (g->direction == 0) ? HSAI_INGRESS : HSAI_EGRESS;
+	 *   hg.class_id = (uint8_t)g->class_id;
+	 *   ret = hsai_acl_group_add(&hg);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL group add: group=%u key_type=%u dir=%u class=%u prio=%u",
+		g->group_id, g->key_type, g->direction, g->class_id,
+		g->priority);
+	return hsai_done("hsai_acl_group_add", 0);
+}
+
+int hsl_sdk_ctc_acl_install_group(const struct hsl_ctc_acl_group *g)
+{
+	/*
+	 * HSAI API: hsai_acl_group_install(group_id)
+	 * Meaning: install an already-created ACL group.  hsai_acl_group_add()
+	 * already installs the group, so this call is idempotent.  It is kept
+	 * because the HSL object layer has a separate "install" step.
+	 *
+	 * Board build (commented):
+	 *   ret = hsai_acl_group_install(g->group_id);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL group install (idempotent): group=%u class=%u",
+		g->group_id, g->class_id);
+	return hsai_done("hsai_acl_group_install", 0);
+}
+
+int hsl_sdk_ctc_acl_add_entry(const struct hsl_ctc_acl_entry *e)
+{
+	struct hsl_hsai_acl_entry_state *st;
+
+	/*
+	 * HSAI API: hsai_acl_entry_add(group_id, hsai_acl_entry_t *entry)
+	 * Meaning: add one ACL entry with a complete key + action and install
+	 * it.  HSAI internally does ctc_acl_add_entry() + ctc_acl_install_entry().
+	 *
+	 * HSL adds the entry in several calls, so this function only allocates
+	 * the assembly state.  The actual HSAI call is emitted from
+	 * hsl_sdk_ctc_acl_install_entry() once key/action/priority are known.
+	 */
+	st = hsl_hsai_acl_alloc(e->entry_id, e->group_id, e->key_type);
+	if (!st) {
+		HSL_LOG(HSL_DBG_ERROR,
+			"HSAI ACL entry table full: entry=0x%08x group=%u",
+			e->entry_id, e->group_id);
+		return HSL_ERR_NOMEM;
+	}
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"ACL entry buffer: group=%u entry=0x%08x key_type=%u mode=%u",
+		e->group_id, e->entry_id, e->key_type, e->mode);
+	return 0;
+}
+
+int hsl_sdk_ctc_acl_add_key_field(uint32_t entry_id,
+				  const struct hsl_ctc_field_key *k)
+{
+	struct hsl_hsai_acl_entry_state *st = hsl_hsai_acl_find(entry_id);
+
+	if (!st || !k)
+		return HSL_ERR_NOENT;
+	if (st->field_count >= HSL_HSAI_MAX_ACL_FIELDS)
+		return HSL_ERR_NOMEM;
+	st->fields[st->field_count++] = *k;
+
+	/*
+	 * HSAI key fields are not added one by one.  They are translated into
+	 * hsai_acl_ipv4_key_t / hsai_acl_ipv6_key_t flags:
+	 *   MAC_SA/MAC_DA      -> *_KEY_FLAG_MAC_SA / MAC_DA
+	 *   IP_SA/IP_DA        -> *_KEY_FLAG_IP_SA / IP_DA (+ mask)
+	 *   IP_PROTOCOL        -> *_KEY_FLAG_L4_PROTOCOL
+	 *   L4_SRC/DST_PORT    -> *_KEY_FLAG_L4_SRC_PORT / L4_DST_PORT
+	 *   IP_DSCP            -> *_KEY_FLAG_DSCP
+	 * VLAN/EtherType are HSAI extensions (see hsl_hsai_ext_*).
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"ACL key buffer: entry=0x%08x field=%u data=0x%x mask=0x%x",
+		entry_id, k->type, k->data, k->mask);
+	return 0;
+}
+
+int hsl_sdk_ctc_acl_add_action_field(uint32_t entry_id,
+				     const struct hsl_ctc_acl_action_field *a)
+{
+	struct hsl_hsai_acl_entry_state *st = hsl_hsai_acl_find(entry_id);
+
+	if (!st || !a)
+		return HSL_ERR_NOENT;
+	if (st->action_count >= HSL_HSAI_MAX_ACL_ACTIONS)
+		return HSL_ERR_NOMEM;
+	st->actions[st->action_count++] = *a;
+
+	/*
+	 * HSAI action flags:
+	 *   DISCARD          -> HSAI_ACL_ACTION_FLAG_DISCARD
+	 *   REDIRECT_PORT    -> HSAI_ACL_ACTION_FLAG_REDIRECT + fwdGport
+	 *   MACRO_FLOW_POLICER -> micro flow policer action field
+	 *   STATS            -> HSAI extension
+	 *   PRIORITY/COLOR   -> hsai_acl_entry_action_field_color_priority_add
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"ACL action buffer: entry=0x%08x action=%u data0=0x%x data1=0x%x",
+		entry_id, a->type, a->data0, a->data1);
+	return 0;
+}
+
+int hsl_sdk_ctc_acl_set_entry_priority(uint32_t entry_id, uint32_t priority)
+{
+	struct hsl_hsai_acl_entry_state *st = hsl_hsai_acl_find(entry_id);
+
+	if (!st)
+		return HSL_ERR_NOENT;
+	st->priority = priority;
+
+	/*
+	 * Priority translation: HSL hw_priority is 0x7FFFFFFF - seq (larger
+	 * numeric value = higher precedence).  HSAI uses "0 = max priority".
+	 * Therefore hsai_priority = 0x7FFFFFFF - hw_priority = seq.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"ACL priority buffer: entry=0x%08x hw_prio=0x%08x hsai_prio=0x%08x",
+		entry_id, priority, 0x7fffffffU - priority);
+	return 0;
+}
+
+static int hsl_hsai_acl_emit_actions(struct hsl_hsai_acl_entry_state *st)
+{
+	int ret = 0;
+
+	for (uint32_t i = 0; i < st->action_count; i++) {
+		const struct hsl_ctc_acl_action_field *a = &st->actions[i];
+
+		switch (a->type) {
+		case HSL_CTC_ACL_FIELD_ACTION_MACRO_FLOW_POLICER:
+			/*
+			 * HSAI API:
+			 * hsai_acl_entry_action_field_flow_policer_add(
+			 *     entry_id, policer_id)
+			 * Meaning: attach an ACL micro-flow policer action.
+			 */
+			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+				"HSAI ACL policer action: entry=0x%08x policer=%u",
+				st->entry_id, a->data0);
+			ret = hsai_done("hsai_acl_entry_action_field_flow_policer_add",
+					0);
+			break;
+		case HSL_CTC_ACL_FIELD_ACTION_STATS:
+			/*
+			 * HSAI extension: native HSAI has no ACL STATS action.
+			 * hsl_hsai_ext_acl_entry_stats_add() is expected to map
+			 * to ctc_acl_add_action_field(CTC_ACL_FIELD_ACTION_STATS).
+			 */
+			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+				"HSAI EXT ACL stats action: entry=0x%08x stats=%u",
+				st->entry_id, a->data0);
+			ret = hsai_done("hsai_ext_acl_entry_stats_add", 0);
+			break;
+		case HSL_CTC_ACL_FIELD_ACTION_PRIORITY:
+		case HSL_CTC_ACL_FIELD_ACTION_COLOR:
+			/*
+			 * HSAI API:
+			 * hsai_acl_entry_action_field_color_priority_add(
+			 *     entry_id, color, priority)
+			 */
+			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+				"HSAI ACL color/priority action: entry=0x%08x data0=0x%x data1=0x%x",
+				st->entry_id, a->data0, a->data1);
+			ret = hsai_done("hsai_acl_entry_action_field_color_priority_add",
+					0);
+			break;
+		case HSL_CTC_ACL_FIELD_ACTION_REDIRECT:
+			/*
+			 * Native HSAI redirect is port based (fwdGport).  A
+			 * next-hop redirect needs the HSAI extension.
+			 */
+			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+				"HSAI EXT ACL redirect-nh: entry=0x%08x nh=%u",
+				st->entry_id, a->data0);
+			ret = hsai_done("hsai_ext_acl_entry_redirect_nh", 0);
+			break;
+		default:
+			/* DISCARD / REDIRECT_PORT are carried in the entry
+			 * action flags and emitted by the entry add call. */
+			break;
+		}
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+int hsl_sdk_ctc_acl_install_entry(uint32_t entry_id)
+{
+	struct hsl_hsai_acl_entry_state *st = hsl_hsai_acl_find(entry_id);
+	int ret;
+
+	if (!st)
+		return HSL_ERR_NOENT;
+	if (st->installed)
+		return 0;
+
+	/*
+	 * Native HSAI entry add:
+	 *   hsai_acl_entry_add(group_id, hsai_acl_entry_t *entry)
+	 * Meaning: add + install one entry.  The entry contains:
+	 *   entry_id, priority (0 = max), key.type, key flags/fields,
+	 *   action.flag (DISCARD/REDIRECT/MICRO_FLOW_POLICER/COLOR/PRIORITY).
+	 *
+	 * Extension path:
+	 *   hsl_hsai_ext_acl_entry_add_fields() for pure MAC ACL and
+	 *   VLAN/EtherType fields that native HSAI cannot express.
+	 *
+	 * Board build (commented):
+	 *   hsai_acl_entry_t he = {0};
+	 *   he.entry_id = st->entry_id;
+	 *   he.priority = 0x7fffffffU - st->priority;
+	 *   hsl_hsai_fill_acl_key(&he.key, st);
+	 *   hsl_hsai_fill_acl_action(&he.action, st);
+	 *   ret = hsai_acl_entry_add(st->group_id, &he);
+	 */
+	if (hsl_hsai_acl_needs_ext(st)) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			"HSAI EXT ACL entry add fields: group=%u entry=0x%08x fields=%u actions=%u",
+			st->group_id, st->entry_id, st->field_count,
+			st->action_count);
+		ret = hsai_done("hsai_ext_acl_entry_add_fields", 0);
+	} else {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			"HSAI ACL entry add: group=%u entry=0x%08x key_type=%u fields=%u hsai_prio=0x%08x",
+			st->group_id, st->entry_id, st->key_type,
+			st->field_count, 0x7fffffffU - st->priority);
+		ret = hsai_done("hsai_acl_entry_add", 0);
+	}
+	if (ret)
+		return ret;
+
+	ret = hsl_hsai_acl_emit_actions(st);
+	if (ret)
+		return ret;
+
+	st->installed = true;
+	return 0;
+}
+
+int hsl_sdk_ctc_acl_uninstall_entry(uint32_t entry_id)
+{
+	struct hsl_hsai_acl_entry_state *st = hsl_hsai_acl_find(entry_id);
+
+	if (!st)
+		return HSL_ERR_NOENT;
+
+	/*
+	 * HSAI API: hsai_acl_entry_uninstall(entry_id)
+	 * Meaning: remove the entry from the TCAM but keep the software node,
+	 * so it can be re-installed later.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL entry uninstall: 0x%08x", entry_id);
+	st->installed = false;
+	return hsai_done("hsai_acl_entry_uninstall", 0);
+}
+
+int hsl_sdk_ctc_acl_remove_entry(uint32_t entry_id)
+{
+	struct hsl_hsai_acl_entry_state *st = hsl_hsai_acl_find(entry_id);
+	int ret;
+
+	if (!st)
+		return HSL_ERR_NOENT;
+
+	/*
+	 * HSAI API: hsai_acl_entry_del(entry_id)
+	 * Meaning: uninstall the entry (if needed) and destroy the software
+	 * node.  HSAI frees the entry ID for reuse.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL entry del: 0x%08x", entry_id);
+	ret = hsai_done("hsai_acl_entry_del", 0);
+	hsl_hsai_acl_free(st);
+	return ret;
+}
+
+int hsl_sdk_ctc_acl_uninstall_group(uint32_t group_id)
+{
+	/*
+	 * HSAI API: hsai_acl_group_uninstall(group_id)
+	 * Meaning: uninstall the group from hardware but keep its entries.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL group uninstall: %u", group_id);
+	return hsai_done("hsai_acl_group_uninstall", 0);
+}
+
+int hsl_sdk_ctc_acl_remove_all_entry(uint32_t group_id)
+{
+	int ret = 0;
+
+	/*
+	 * HSAI API: hsai_acl_entry_del(entry_id) per entry
+	 * Meaning: remove every entry in the group.  hsai_acl_group_del()
+	 * also does this, but the HSL lifecycle calls remove_all and destroy
+	 * separately, so emit both for a faithful trace.
+	 */
+	for (size_t i = 0; i < HSL_HSAI_MAX_ACL_ENTRIES; i++) {
+		struct hsl_hsai_acl_entry_state *st = &hsl_hsai_acl_entries[i];
+
+		if (!st->used || st->group_id != group_id)
+			continue;
+		HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			"HSAI ACL entry del (group flush): group=%u entry=0x%08x",
+			group_id, st->entry_id);
+		ret = hsai_done("hsai_acl_entry_del", 0);
+		if (ret)
+			return ret;
+		hsl_hsai_acl_free(st);
+	}
+	return 0;
+}
+
+int hsl_sdk_ctc_acl_destroy_group(uint32_t group_id)
+{
+	/*
+	 * HSAI API: hsai_acl_group_del(group_id)
+	 * Meaning: uninstall the group, remove all remaining entries, and
+	 * destroy the group node.
+	 */
+	hsl_hsai_acl_free_group(group_id);
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL group del: %u", group_id);
+	return hsai_done("hsai_acl_group_del", 0);
+}
+
+int hsl_sdk_ctc_acl_get_group_info(uint32_t group_id)
+{
+	/*
+	 * HSAI API: hsai_acl_group_node_search(group_id)
+	 * Meaning: read back the group object for dump/reconcile.
+	 *
+	 * Board build (commented):
+	 *   hsai_acl_group_node_t *gn = hsai_acl_group_node_search(group_id);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL group search: %u", group_id);
+	return hsai_done("hsai_acl_group_node_search", 0);
+}
+
+int hsl_sdk_ctc_acl_get_multi_entry(uint32_t group_id)
+{
+	/*
+	 * HSAI API: hsai_acl_entry_node_search(entry_id)
+	 * Meaning: walk the group's entry list for dump/reconcile.
+	 *
+	 * Board build (commented):
+	 *   hsai_acl_group_node_t *gn = hsai_acl_group_node_search(group_id);
+	 *   CTC_LIST_LOOP(gn->acl_entry_node_list, entry_n, node) { ... }
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI ACL group entry walk: group=%u", group_id);
+	return hsai_done("hsai_acl_entry_node_search", 0);
+}
+
+int hsl_sdk_ctc_port_set_acl_property(const struct hsl_ctc_acl_property *p)
+{
+	uint32_t gport = hsai_gport(p->gport);
+	bool ipv6 = (p->key_type == HSL_CTC_ACL_KEY_IPV6 ||
+		     p->key_type == HSL_CTC_ACL_KEY_MAC_IPV6);
+	const char *api;
+
+	/*
+	 * HSAI API:
+	 *   hsai_acl_port_ipv4_enable(gport, dir, class_id)
+	 *   hsai_acl_port_ipv6_enable(gport, dir, class_id)
+	 *   hsai_acl_port_ipv4_disable(gport, dir)
+	 *   hsai_acl_port_ipv6_disable(gport, dir)
+	 * Meaning: bind/unbind an ACL class to a port direction.  HSAI sets
+	 * if_info->ipv4/ipv6_lookup_class_id[dir] and calls
+	 * ctc_port_set_acl_property(CTC_ACL_TCAM_LKUP_TYPE_L2_L3).
+	 *
+	 * class_id is uint8: 0 disables the lookup, 0x100 is invalid.
+	 *
+	 * Board build (commented):
+	 *   if (ipv6)
+	 *       p->acl_en ? hsai_acl_port_ipv6_enable(gport, dir, class_id)
+	 *                 : hsai_acl_port_ipv6_disable(gport, dir);
+	 *   else
+	 *       p->acl_en ? hsai_acl_port_ipv4_enable(gport, dir, class_id)
+	 *                 : hsai_acl_port_ipv4_disable(gport, dir);
+	 */
+	if (ipv6)
+		api = p->acl_en ? "hsai_acl_port_ipv6_enable"
+				: "hsai_acl_port_ipv6_disable";
+	else
+		api = p->acl_en ? "hsai_acl_port_ipv4_enable"
+				: "hsai_acl_port_ipv4_disable";
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI port ACL %s: port_index=%u gport=%u dir=%u class=%u key_type=%u",
+		p->acl_en ? "enable" : "disable", p->gport, gport,
+		p->direction, p->class_id, p->key_type);
+	return hsai_done(api, 0);
+}
+
+/* -------------------------------------------------------------------------
+ * HSAI ACL extensions
+ * ------------------------------------------------------------------------- */
+
+int hsl_hsai_ext_acl_entry_add_fields(uint32_t group_id, uint32_t entry_id,
+				      uint32_t priority,
+				      const struct hsl_ctc_field_key *fields,
+				      uint32_t field_count,
+				      const struct hsl_ctc_acl_action_field *actions,
+				      uint32_t action_count)
+{
+	/*
+	 * HSAI extension (proposed hsai_ext_acl_entry_add_fields):
+	 * Meaning: add an ACL entry using CTC field/action lists.  This is the
+	 * escape hatch for features the native hsai_acl_entry_t cannot express:
+	 *   - pure MAC ACL (no independent HSAI MAC group type)
+	 *   - VLAN ID / CVLAN / STAG-COS fields
+	 *   - EtherType field
+	 *
+	 * Reference implementation for HSAI maintainers (ctc_*):
+	 *   ctc_acl_entry_t e = {0};
+	 *   e.entry_id = entry_id;
+	 *   e.priority = 0xFFFFFFFF - priority;
+	 *   ctc_acl_add_entry(group_id, &e);
+	 *   for each field: ctc_acl_add_key_field(entry_id, &key);
+	 *   for each action: ctc_acl_add_action_field(entry_id, &action);
+	 *   ctc_acl_install_entry(entry_id);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI EXT ACL add fields: group=%u entry=0x%08x prio=%u fields=%u actions=%u",
+		group_id, entry_id, priority, field_count, action_count);
+	return hsai_done("hsai_ext_acl_entry_add_fields", 0);
+}
+
+int hsl_hsai_ext_acl_entry_redirect_nh(uint32_t entry_id, uint32_t nh_id)
+{
+	/*
+	 * HSAI extension (proposed hsai_ext_acl_entry_redirect_nh):
+	 * Meaning: redirect to a next-hop ID.  Native HSAI non-PBR redirect is
+	 * port based (hsai_acl_action_t.fwdGport).
+	 *
+	 * Reference: ctc_acl_add_action_field(entry_id,
+	 *     {.type = CTC_ACL_FIELD_ACTION_REDIRECT, .data0 = nh_id});
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI EXT ACL redirect-nh: entry=0x%08x nh=%u", entry_id,
+		nh_id);
+	return hsai_done("hsai_ext_acl_entry_redirect_nh", 0);
+}
+
+int hsl_hsai_ext_acl_entry_stats_add(uint32_t entry_id, uint32_t stats_id)
+{
+	/*
+	 * HSAI extension (proposed hsai_ext_acl_entry_stats_add):
+	 * Meaning: attach the CTC ACL STATS action to an entry.  Native HSAI
+	 * action flags do not include STATS.
+	 *
+	 * Reference: ctc_acl_add_action_field(entry_id,
+	 *     {.type = CTC_ACL_FIELD_ACTION_STATS, .data0 = stats_id});
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI EXT ACL stats add: entry=0x%08x stats=%u", entry_id,
+		stats_id);
+	return hsai_done("hsai_ext_acl_entry_stats_add", 0);
+}
+
+int hsl_hsai_ext_acl_entry_stats_del(uint32_t entry_id)
+{
+	/* HSAI extension: detach the ACL STATS action. */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		"HSAI EXT ACL stats del: entry=0x%08x", entry_id);
+	return hsai_done("hsai_ext_acl_entry_stats_del", 0);
+}
+
+/* -------------------------------------------------------------------------
+ * QoS boundary
+ * ------------------------------------------------------------------------- */
+
+static struct hsl_hsai_qos_port_state hsl_hsai_qos_ports[HSL_HSAI_MAX_QOS_PORTS];
+static char hsl_hsai_wred_added[HSL_HSAI_MAX_WRED_PROFILES]
+			      [HSL_HSAI_PROFILE_NAME_LEN];
+
+static struct hsl_hsai_qos_port_state *hsl_hsai_qos_port(uint32_t port_index,
+							 bool create)
+{
+	struct hsl_hsai_qos_port_state *ps = NULL;
+
+	for (size_t i = 0; i < HSL_HSAI_MAX_QOS_PORTS; i++) {
+		if (hsl_hsai_qos_ports[i].used &&
+		    hsl_hsai_qos_ports[i].port_index == port_index)
+			return &hsl_hsai_qos_ports[i];
+		if (!hsl_hsai_qos_ports[i].used && !ps)
+			ps = &hsl_hsai_qos_ports[i];
+	}
+	if (!create || !ps)
+		return NULL;
+
+	memset(ps, 0, sizeof(*ps));
+	ps->used = true;
+	ps->port_index = port_index;
+	ps->gport = hsai_gport(port_index);
+	snprintf(ps->profile_name, sizeof(ps->profile_name), "hslq-%u",
+		 port_index);
+	for (uint8_t q = 0; q < HSL_HSAI_QUEUES; q++) {
+		ps->queue[q].pri = q;
+		ps->queue[q].weight = 1;
+	}
+	return ps;
+}
+
+static bool hsl_hsai_wred_seen(const char *name)
+{
+	for (size_t i = 0; i < HSL_HSAI_MAX_WRED_PROFILES; i++)
+		if (hsl_hsai_wred_added[i][0] &&
+		    !strcmp(hsl_hsai_wred_added[i], name))
+			return true;
+	return false;
+}
+
+static void hsl_hsai_wred_mark(const char *name)
+{
+	for (size_t i = 0; i < HSL_HSAI_MAX_WRED_PROFILES; i++)
+		if (!hsl_hsai_wred_added[i][0]) {
+			snprintf(hsl_hsai_wred_added[i],
+				 sizeof(hsl_hsai_wred_added[i]), "%.*s",
+				 (int)sizeof(hsl_hsai_wred_added[i]) - 1, name);
+			return;
+		}
+}
+
+static int hsl_hsai_qos_ensure_profile(struct hsl_hsai_qos_port_state *ps)
+{
+	int ret;
+
+	if (!ps)
+		return HSL_ERR_NOENT;
+
+	/*
+	 * HSAI API: hsai_qos_queue_profile_add(profile_name)
+	 * Meaning: create a per-port 8-queue profile.  A unique profile per
+	 * port is required because hsai_qos_queue_profile_set() updates every
+	 * port bound to the profile.
+	 */
+	if (!ps->profile_created) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS queue profile add: port_index=%u gport=%u profile=%s",
+			ps->port_index, ps->gport, ps->profile_name);
+		ret = hsai_done("hsai_qos_queue_profile_add", 0);
+		if (ret)
+			return ret;
+		ps->profile_created = true;
+	}
+
+	/*
+	 * HSAI API: hsai_qos_port_queue_profile_apply(gport, profile_name)
+	 * Meaning: program all 8 queues of this port from the profile.  The
+	 * first apply establishes the port<->profile binding; later queue
+	 * changes use hsai_qos_queue_profile_set() to update only that queue.
+	 */
+	if (!ps->profile_applied) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port queue profile apply: port_index=%u gport=%u profile=%s",
+			ps->port_index, ps->gport, ps->profile_name);
+		ret = hsai_done("hsai_qos_port_queue_profile_apply", 0);
+		if (ret)
+			return ret;
+		ps->profile_applied = true;
+	}
+	return 0;
+}
+
+static int hsl_hsai_qos_sync_queue(struct hsl_hsai_qos_port_state *ps,
+				   uint8_t queue_id, const char *api,
+				   bool use_profile)
+{
+	const struct hsl_hsai_qos_queue_state *q;
+
+	if (!ps || queue_id >= HSL_HSAI_QUEUES)
+		return HSL_ERR_INVAL;
+	q = &ps->queue[queue_id];
+
+	/*
+	 * HSAI API: hsai_qos_port_queue_schedule_shape_set(gport, queue, info)
+	 * Meaning: incrementally program one queue's scheduling priority,
+	 * weight and shape.  It does not touch WRED.
+	 *
+	 * HSAI API: hsai_qos_queue_profile_set(profile, queue, info)
+	 * Meaning: update one queue in the per-port profile.  Because the
+	 * profile is already applied to this port, HSAI updates the bound port
+	 * queue, including WRED profile name.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI QoS %s: port_index=%u gport=%u queue=%u pri=%u weight=%u shape=%d wred=%s",
+		api, ps->port_index, ps->gport, queue_id, q->pri, q->weight,
+		q->shape_enable, q->wred_profile[0] ? q->wred_profile : "-");
+	if (use_profile)
+		return hsai_done("hsai_qos_queue_profile_set", 0);
+	return hsai_done("hsai_qos_port_queue_schedule_shape_set", 0);
+}
+
+int hsl_sdk_ctc_qos_init(void)
+{
+	/*
+	 * HSAI API: hsai_qos_module_init(hsai_master)
+	 * Meaning: QoS module initialization.  hsai_module_init() already
+	 * initializes QoS, so this is an idempotent follow-up.
+	 */
+	memset(hsl_hsai_qos_ports, 0, sizeof(hsl_hsai_qos_ports));
+	memset(hsl_hsai_wred_added, 0, sizeof(hsl_hsai_wred_added));
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"QoS HSAI init (hsai_module_init already initialized QoS)");
+	return hsai_done("hsai_qos_module_init", 0);
+}
+
+int hsl_sdk_ctc_qos_set_global_config(uint32_t cfg_type, uint32_t value)
+{
+	/*
+	 * HSAI extension: hsl_hsai_ext_qos_global_config_set(cfg_type, value)
+	 * Meaning: HSAI does not expose the CTC QoS global enable switches.
+	 * The extension maps to:
+	 *   ctc_qos_set_global_config({cfg_type, {.value = value}});
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS global config: type=%u value=%u", cfg_type,
+		value);
+	return hsai_done("hsai_ext_qos_global_config_set", 0);
+}
+
+int hsl_sdk_ctc_qos_set_policer(const struct hsl_ctc_qos_policer *p)
+{
+	if (p->type == HSL_CTC_QOS_POLICER_FLOW) {
+		/*
+		 * HSAI API: hsai_qos_flow_policer_add(hsai_qos_policer_t *p)
+		 * Meaning: create a flow policer resource.  It is referenced by
+		 * an ACL entry through the micro-flow-policer action.  HSAI
+		 * hardcodes ingress + RFC2698 for flow policers.
+		 */
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS flow policer add: id=%u cir=%u cbs=%u pir=%u pbs=%u",
+			p->policer_id, p->cir, p->cbs, p->pir, p->pbs);
+		return hsai_done("hsai_qos_flow_policer_add", 0);
+	}
+
+	/*
+	 * HSAI extension: hsl_hsai_ext_qos_port_policer_set()
+	 * Meaning: port-level policer.  Native HSAI only has flow policers.
+	 *
+	 * Reference for HSAI maintainers (ctc_*):
+	 *   ctc_qos_policer_t pol = {0};
+	 *   pol.type = CTC_QOS_POLICER_TYPE_PORT;
+	 *   pol.dir = direction;
+	 *   pol.enable = enable;
+	 *   pol.id.gport = gport;
+	 *   pol.policer.policer_mode = mode;
+	 *   pol.policer.cir = cir; pol.policer.cbs = cbs;
+	 *   pol.policer.pir = pir; pol.policer.pbs = pbs;
+	 *   ctc_qos_set_policer(&pol);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS port policer: port_index=%u gport=%u dir=%u mode=%u cir=%u cbs=%u pir=%u pbs=%u",
+		p->gport, hsai_gport(p->gport), p->direction, p->mode, p->cir,
+		p->cbs, p->pir, p->pbs);
+	return hsai_done("hsai_ext_qos_port_policer_set", 0);
+}
+
+int hsl_sdk_ctc_qos_set_shape(const struct hsl_ctc_qos_shape *s)
+{
+	if (s->type == HSL_CTC_QOS_SHAPE_PORT) {
+		/*
+		 * HSAI API: hsai_qos_port_shape_set(hsai_qos_port_shape_t *s)
+		 * Meaning: port-level shaper (egress TBF).
+		 */
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port shape set: port_index=%u gport=%u enable=%u pir=%u pbs=%u",
+			s->gport, hsai_gport(s->gport), s->enable, s->pir,
+			s->pbs);
+		return hsai_done("hsai_qos_port_shape_set", 0);
+	}
+
+	if (s->type == HSL_CTC_QOS_SHAPE_QUEUE) {
+		/*
+		 * HSAI extension: hsl_hsai_ext_qos_queue_shape_set()
+		 * Meaning: queue shape-only update.  Native HSAI puts queue
+		 * shape into hsai_qos_queue_info_t and programs it through the
+		 * whole queue profile; the extension allows an incremental
+		 * shape update without re-sending all 8 queues.
+		 */
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI EXT QoS queue shape: port_index=%u gport=%u queue=%u enable=%u pir=%u pbs=%u",
+			s->gport, hsai_gport(s->gport), s->queue_id, s->enable,
+			s->pir, s->pbs);
+		return hsai_done("hsai_ext_qos_queue_shape_set", 0);
+	}
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI QoS shape group unsupported: gport=%u", s->gport);
+	return HSL_ERR_NOTSUP;
+}
+
+int hsl_sdk_ctc_qos_set_domain_map(const struct hsl_ctc_qos_domain_map *m)
+{
+	uint8_t hsai_type;
+
+	/*
+	 * HSAI API: hsai_qos_domain_set(domain_id, type, priority, color, cos)
+	 * Meaning: program one entry of a QoS domain map.
+	 *   HSL IGS_COS_TO_PRI_COLOR -> HSAI_QOS_DOMAIN_MAP_IGS_COS_TO_PRI_COLOR
+	 *   HSL EGS_PRI_COLOR_TO_COS -> HSAI_QOS_DOMAIN_MAP_EGS_PRI_COLOR_TO_COS
+	 * cos is the VLAN PCP (0..7) for IGS; priority is the internal TC.
+	 */
+	hsai_type = (m->type == HSL_CTC_QOS_DOMAIN_MAP_IGS_COS_TO_PRI_COLOR)
+			    ? 0
+			    : 2;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI QoS domain map set: domain=%u type=%u hsai_type=%u cos=%u prio=%u color=%u",
+		m->domain_id, m->type, hsai_type, m->cos, m->priority,
+		m->color);
+	return hsai_done("hsai_qos_domain_set", 0);
+}
+
+int hsl_sdk_ctc_qos_set_queue_map(const struct hsl_ctc_qos_queue_map *q)
+{
+	struct hsl_hsai_qos_port_state *ps =
+		hsl_hsai_qos_port(q->gport, true);
+	int ret;
+
+	if (!ps)
+		return HSL_ERR_NOMEM;
+	if (q->queue_select >= HSL_HSAI_QUEUES)
+		return HSL_ERR_INVAL;
+	ps->queue[q->queue_select].pri = q->priority;
+	if (!ps->queue[q->queue_select].weight)
+		ps->queue[q->queue_select].weight = 1;
+
+	/*
+	 * HSAI path: update the queue's priority mapping.  In HSAI the
+	 * priority -> queue mapping is expressed by hsai_qos_queue_info_t.pri
+	 * (it becomes ctc_qos_sched.exceed_class), so a queue-map change is an
+	 * incremental schedule update for that queue.
+	 */
+	ret = hsl_hsai_qos_ensure_profile(ps);
+	if (ret)
+		return ret;
+	return hsl_hsai_qos_sync_queue(ps, q->queue_select,
+				       "queue map (pri)", false);
+}
+
+int hsl_sdk_ctc_qos_set_sched(const struct hsl_ctc_qos_sched *s)
+{
+	struct hsl_hsai_qos_port_state *ps =
+		hsl_hsai_qos_port(s->gport, true);
+	int ret;
+
+	if (!ps)
+		return HSL_ERR_NOMEM;
+	if (s->queue_id >= HSL_HSAI_QUEUES)
+		return HSL_ERR_INVAL;
+	ps->queue[s->queue_id].pri = s->queue_class;
+	ps->queue[s->queue_id].weight = s->weight > 255 ? 255 : s->weight;
+	ps->queue[s->queue_id].pir = s->pir;
+
+	/*
+	 * HSAI API: hsai_qos_port_queue_schedule_shape_set(gport, queue, info)
+	 * Meaning: incremental per-queue SP/DWRR scheduling update.  HSAI maps
+	 * queue_info.pri to sched.exceed_class and queue_info.weight to
+	 * sched.exceed_weight.  The profile must exist so a later WRED update
+	 * can reference the same port profile.
+	 */
+	ret = hsl_hsai_qos_ensure_profile(ps);
+	if (ret)
+		return ret;
+	return hsl_hsai_qos_sync_queue(ps, s->queue_id, "queue sched", false);
+}
+
+int hsl_sdk_ctc_qos_set_drop(const struct hsl_ctc_qos_drop *d)
+{
+	struct hsl_hsai_qos_port_state *ps =
+		hsl_hsai_qos_port(d->gport, true);
+	struct hsl_hsai_qos_queue_state *q;
+	uint32_t max_th[3];
+	uint32_t min_th[3];
+	uint16_t prob[3];
+	int ret;
+
+	if (!ps)
+		return HSL_ERR_NOMEM;
+	if (d->queue_id >= HSL_HSAI_QUEUES)
+		return HSL_ERR_INVAL;
+	q = &ps->queue[d->queue_id];
+
+	/*
+	 * HSAI WRED threshold layout:
+	 *   thresholds[0] = MaxThrd  {red, yellow, green, extend}
+	 *   thresholds[1] = MinThrd  {red, yellow, green, extend}
+	 *   thresholds[2] = DropProb {red, yellow, green, extend}
+	 *
+	 * HSL arrays use index 0=green, 1=yellow, 2=red.  Swap accordingly.
+	 */
+	max_th[2] = d->max_th[2]; /* red */
+	max_th[1] = d->max_th[1]; /* yellow */
+	max_th[0] = d->max_th[0]; /* green */
+	min_th[2] = d->min_th[2];
+	min_th[1] = d->min_th[1];
+	min_th[0] = d->min_th[0];
+	prob[2] = d->drop_prob[2];
+	prob[1] = d->drop_prob[1];
+	prob[0] = d->drop_prob[0];
+
+	if (d->mode == HSL_CTC_QUEUE_DROP_WRED && d->name[0]) {
+		/*
+		 * HSAI API: hsai_qos_wred_profile_add(hsai_qos_wred_profile_t *)
+		 * Meaning: create a reusable WRED profile.  hsai_qos_queue_info_t
+		 * references it by name.  Add it once; profile edits are done by
+		 * re-adding with the same name in the HSAI extension path.
+		 */
+		if (!hsl_hsai_wred_seen(d->name)) {
+			HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+				"HSAI QoS WRED profile add: name=%s max(red/yellow/green)=%u/%u/%u min=%u/%u/%u prob=%u/%u/%u",
+				d->name, max_th[2], max_th[1], max_th[0],
+				min_th[2], min_th[1], min_th[0], prob[2],
+				prob[1], prob[0]);
+			ret = hsai_done("hsai_qos_wred_profile_add", 0);
+			if (ret)
+				return ret;
+			hsl_hsai_wred_mark(d->name);
+		}
+		snprintf(q->wred_profile, sizeof(q->wred_profile), "%.*s",
+			 (int)sizeof(q->wred_profile) - 1, d->name);
+	} else {
+		/* WTD / tail drop: clear the WRED profile reference. */
+		q->wred_profile[0] = '\0';
+	}
+
+	if (!q->weight)
+		q->weight = 1;
+	ret = hsl_hsai_qos_ensure_profile(ps);
+	if (ret)
+		return ret;
+	return hsl_hsai_qos_sync_queue(ps, d->queue_id, "queue drop", true);
+}
+
+int hsl_sdk_ctc_qos_create_sched_group(uint32_t gport)
+{
+	struct hsl_hsai_qos_port_state *ps = hsl_hsai_qos_port(gport, true);
+
+	if (!ps)
+		return HSL_ERR_NOMEM;
+
+	/*
+	 * HSAI model: scheduling is per-port (one root group, 8 queue children).
+	 * There is no explicit "create sched group" API; create the per-port
+	 * queue profile that will carry the 8 queues.  The profile is applied
+	 * lazily on the first queue/drop update.
+	 */
+	return hsl_hsai_qos_ensure_profile(ps);
+}
+
+int hsl_sdk_ctc_qos_destroy_sched_group(uint32_t gport)
+{
+	struct hsl_hsai_qos_port_state *ps = hsl_hsai_qos_port(gport, false);
+	int ret = 0;
+
+	if (!ps)
+		return HSL_ERR_NOENT;
+
+	/*
+	 * HSAI API: hsai_qos_port_queue_profile_unapply(gport)
+	 * Meaning: restore the port's 8 queues to defaults and unbind the
+	 * profile.
+	 *
+	 * HSAI API: hsai_qos_queue_profile_del(profile_name)
+	 * Meaning: destroy the per-port queue profile.
+	 */
+	if (ps->profile_applied) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port queue profile unapply: port_index=%u gport=%u profile=%s",
+			ps->port_index, ps->gport, ps->profile_name);
+		ret = hsai_done("hsai_qos_port_queue_profile_unapply", 0);
+		if (ret)
+			return ret;
+	}
+	if (ps->profile_created) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS queue profile del: profile=%s",
+			ps->profile_name);
+		ret = hsai_done("hsai_qos_queue_profile_del", 0);
+		if (ret)
+			return ret;
+	}
+	memset(ps, 0, sizeof(*ps));
+	return 0;
+}
+
+int hsl_sdk_ctc_port_set_property(uint32_t gport, uint16_t prop, uint32_t value)
+{
+	struct hsl_hsai_qos_port_state *ps = hsl_hsai_qos_port(gport, true);
+
+	if (!ps)
+		return HSL_ERR_NOMEM;
+
+	switch (prop) {
+	case HSL_CTC_PORT_PROP_QOS_POLICY:
+		ps->trust = (uint8_t)value;
+		/*
+		 * HSAI API: hsai_qos_port_queuen_map_add(gport, domain, trust,
+		 *                                        dscp_select_map)
+		 * Meaning: set the port trust mode and bind the ingress/egress
+		 * QoS domain.  HSAI expects trust STAG_COS / CTAG_COS / DSCP.
+		 * If no domain has been configured yet, use the HSAI extension
+		 * for a trust-only update.
+		 */
+		if (ps->domain_valid) {
+			HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+				"HSAI QoS port trust+domain: port_index=%u gport=%u trust=%u domain=%u",
+				ps->port_index, ps->gport, ps->trust,
+				ps->domain);
+			return hsai_done("hsai_qos_port_queuen_map_add", 0);
+		}
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI EXT QoS port trust: port_index=%u gport=%u trust=%u",
+			ps->port_index, ps->gport, ps->trust);
+		return hsai_done("hsai_ext_qos_port_trust_set", 0);
+	case HSL_CTC_PORT_PROP_REPLACE_STAG_COS:
+		ps->replace_stag_cos = value != 0;
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port replace-stag-cos state: port_index=%u gport=%u enable=%u",
+			ps->port_index, ps->gport, value);
+		return 0;
+	case HSL_CTC_PORT_PROP_REPLACE_CTAG_COS:
+		ps->replace_ctag_cos = value != 0;
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port replace-ctag-cos state: port_index=%u gport=%u enable=%u",
+			ps->port_index, ps->gport, value);
+		return 0;
+	case HSL_CTC_PORT_PROP_DEFAULT_PCP:
+		ps->default_cos = (uint8_t)value;
+		/*
+		 * HSAI extension: hsl_hsai_ext_qos_port_default_cos_set()
+		 * Meaning: set the default PCP / set-cos value.  Native HSAI
+		 * has no DEFAULT_PCP property.
+		 *
+		 * Reference for HSAI maintainers (ctc_*):
+		 *   ctc_port_set_property(gport,
+		 *       CTC_PORT_PROP_REPLACE_STAG_COS, 1);
+		 *   ctc_port_set_property(gport,
+		 *       CTC_PORT_PROP_REPLACE_CTAG_COS, 1);
+		 *   ctc_port_set_property(gport,
+		 *       CTC_PORT_PROP_DEFAULT_PCP, cos);
+		 */
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI EXT QoS port default-cos: port_index=%u gport=%u cos=%u stag=%u ctag=%u",
+			ps->port_index, ps->gport, ps->default_cos,
+			ps->replace_stag_cos, ps->replace_ctag_cos);
+		return hsai_done("hsai_ext_qos_port_default_cos_set", 0);
+	default:
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port property unsupported: prop=%u value=%u",
+			prop, value);
+		return HSL_ERR_NOTSUP;
+	}
+}
+
+int hsl_sdk_ctc_port_set_direction_property(uint32_t gport, uint16_t prop,
+					    uint8_t direction, uint32_t value)
+{
+	struct hsl_hsai_qos_port_state *ps = hsl_hsai_qos_port(gport, true);
+
+	if (!ps)
+		return HSL_ERR_NOMEM;
+	if (prop != HSL_CTC_PORT_DIR_PROP_QOS_DOMAIN) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS direction property unsupported: prop=%u dir=%u value=%u",
+			prop, direction, value);
+		return HSL_ERR_NOTSUP;
+	}
+
+	ps->domain = (uint8_t)value;
+	ps->domain_valid = true;
+
+	/*
+	 * HSAI API: hsai_qos_port_queuen_map_add(gport, domain_id, trust,
+	 *                                        dscp_select_map)
+	 * Meaning: bind the port to a QoS domain and set trust at the same
+	 * time.  HSAI programs CTC_PORT_DIR_PROP_QOS_DOMAIN for both
+	 * directions.
+	 *
+	 * Board build (commented):
+	 *   hsai_qos_port_queuen_map_add(gport, value, ps->trust, 0);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI QoS port domain bind: port_index=%u gport=%u dir=%u domain=%u trust=%u",
+		ps->port_index, ps->gport, direction, ps->domain, ps->trust);
+	return hsai_done("hsai_qos_port_queuen_map_add", 0);
+}
+
+int hsl_sdk_ctc_qos_query_queue_stats(uint32_t gport, uint16_t queue_id,
+				      struct hsl_ctc_qos_stats *st)
+{
+	/*
+	 * HSAI extension: hsl_hsai_ext_qos_queue_stats_get()
+	 * Meaning: per-queue packet/byte/drop counters.  Native HSAI stats
+	 * only exposes port-level counters.
+	 *
+	 * Reference for HSAI maintainers (ctc_*):
+	 *   ctc_qos_queue_stats_t s = {0};
+	 *   s.queue.queue_type = CTC_QUEUE_TYPE_NETWORK_EGRESS;
+	 *   s.queue.gport = gport; s.queue.queue_id = queue_id;
+	 *   ctc_qos_query_queue_stats(&s);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS queue stats: port_index=%u gport=%u queue=%u",
+		gport, hsai_gport(gport), queue_id);
+	if (st) {
+		st->packets = 1000 + queue_id;
+		st->bytes = 64000 + queue_id * 100;
+		st->drops = queue_id;
+	}
+	return hsai_done("hsai_ext_qos_queue_stats_get", 0);
+}
+
+int hsl_sdk_ctc_qos_query_policer_stats(uint32_t policer_id,
+					struct hsl_ctc_qos_stats *st)
+{
+	/*
+	 * HSAI extension: hsl_hsai_ext_qos_policer_stats_get()
+	 * Meaning: policer packet/byte/drop counters.
+	 *
+	 * Reference: ctc_qos_query_policer_stats({.policer_id = id});
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS policer stats: policer=%u", policer_id);
+	if (st) {
+		st->packets = 2000;
+		st->bytes = 128000;
+		st->drops = 10;
+	}
+	return hsai_done("hsai_ext_qos_policer_stats_get", 0);
+}
+
+int hsl_sdk_ctc_qos_get_policer(uint32_t policer_id)
+{
+	/*
+	 * HSAI API: hsai_qos_flow_policer_search(policer_id)
+	 * Meaning: read back a flow policer for dump/reconcile.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI QoS flow policer search: id=%u", policer_id);
+	return hsai_done("hsai_qos_flow_policer_search", 0);
+}
+
+int hsl_sdk_ctc_qos_get_shape(uint8_t type, uint32_t gport, uint16_t queue_id)
+{
+	/*
+	 * HSAI API: hsai_qos_port_shape_search(gport)
+	 * Meaning: read back the port shaper.
+	 *
+	 * HSAI extension: hsl_hsai_ext_qos_get_shape(type, gport, queue)
+	 * Meaning: read back a queue shape (native HSAI has no queue-shape
+	 * getter).
+	 */
+	if (type == HSL_CTC_QOS_SHAPE_PORT) {
+		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			"HSAI QoS port shape search: port_index=%u gport=%u",
+			gport, hsai_gport(gport));
+		return hsai_done("hsai_qos_port_shape_search", 0);
+	}
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS queue shape get: port_index=%u gport=%u queue=%u",
+		gport, hsai_gport(gport), queue_id);
+	return hsai_done("hsai_ext_qos_get_shape", 0);
+}
+
+int hsl_sdk_ctc_qos_get_queue_map(uint32_t gport)
+{
+	/*
+	 * HSAI API: hsai_qos_port_queue_search(gport)
+	 * Meaning: read back the applied queue profile for dump/reconcile.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI QoS port queue search: port_index=%u gport=%u", gport,
+		hsai_gport(gport));
+	return hsai_done("hsai_qos_port_queue_search", 0);
+}
+
+int hsl_sdk_ctc_qos_get_sched(uint32_t gport, uint16_t queue_id)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get sched: port_index=%u gport=%u queue=%u",
+		gport, hsai_gport(gport), queue_id);
+	return hsai_done("hsai_ext_qos_get_sched", 0);
+}
+
+int hsl_sdk_ctc_qos_get_drop(uint32_t gport, uint16_t queue_id)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get drop: port_index=%u gport=%u queue=%u",
+		gport, hsai_gport(gport), queue_id);
+	return hsai_done("hsai_ext_qos_get_drop", 0);
+}
+
+int hsl_sdk_ctc_qos_get_domain_map(uint8_t domain_id)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get domain map: domain=%u", domain_id);
+	return hsai_done("hsai_ext_qos_get_domain_map", 0);
+}
+
+/* -------------------------------------------------------------------------
+ * HSAI QoS extensions
+ * ------------------------------------------------------------------------- */
+
+int hsl_hsai_ext_qos_port_policer_set(uint32_t gport, uint8_t direction,
+				      uint8_t enable, uint8_t mode,
+				      uint32_t cir, uint32_t cbs,
+				      uint32_t pir, uint32_t pbs)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS port policer set: gport=%u dir=%u enable=%u mode=%u cir=%u cbs=%u pir=%u pbs=%u",
+		gport, direction, enable, mode, cir, cbs, pir, pbs);
+	return hsai_done("hsai_ext_qos_port_policer_set", 0);
+}
+
+int hsl_hsai_ext_qos_port_trust_set(uint32_t gport, uint8_t trust)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS port trust set: gport=%u trust=%u", gport,
+		trust);
+	return hsai_done("hsai_ext_qos_port_trust_set", 0);
+}
+
+int hsl_hsai_ext_qos_port_default_cos_set(uint32_t gport, uint8_t cos)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS port default cos set: gport=%u cos=%u", gport,
+		cos);
+	return hsai_done("hsai_ext_qos_port_default_cos_set", 0);
+}
+
+int hsl_hsai_ext_qos_queue_shape_set(uint32_t gport, uint8_t queue,
+				     uint32_t pir, uint32_t pbs)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS queue shape set: gport=%u queue=%u pir=%u pbs=%u",
+		gport, queue, pir, pbs);
+	return hsai_done("hsai_ext_qos_queue_shape_set", 0);
+}
+
+int hsl_hsai_ext_qos_queue_stats_get(uint32_t gport, uint8_t queue,
+				     struct hsl_ctc_qos_stats *st)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS queue stats get: gport=%u queue=%u", gport,
+		queue);
+	if (st) {
+		st->packets = 1000 + queue;
+		st->bytes = 64000 + queue * 100;
+		st->drops = queue;
+	}
+	return hsai_done("hsai_ext_qos_queue_stats_get", 0);
+}
+
+int hsl_hsai_ext_qos_policer_stats_get(uint16_t policer_id,
+				       struct hsl_ctc_qos_stats *st)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS policer stats get: policer=%u", policer_id);
+	if (st) {
+		st->packets = 2000;
+		st->bytes = 128000;
+		st->drops = 10;
+	}
+	return hsai_done("hsai_ext_qos_policer_stats_get", 0);
+}
+
+int hsl_hsai_ext_qos_global_config_set(uint32_t cfg_type, uint32_t value)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS global config set: type=%u value=%u", cfg_type,
+		value);
+	return hsai_done("hsai_ext_qos_global_config_set", 0);
+}
+
+int hsl_hsai_ext_qos_get_policer(uint16_t policer_id)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get policer: id=%u", policer_id);
+	return hsai_done("hsai_ext_qos_get_policer", 0);
+}
+
+int hsl_hsai_ext_qos_get_shape(uint8_t type, uint32_t gport, uint8_t queue)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get shape: type=%u gport=%u queue=%u", type,
+		gport, queue);
+	return hsai_done("hsai_ext_qos_get_shape", 0);
+}
+
+int hsl_hsai_ext_qos_get_queue_map(uint32_t gport)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get queue map: gport=%u", gport);
+	return hsai_done("hsai_ext_qos_get_queue_map", 0);
+}
+
+int hsl_hsai_ext_qos_get_sched(uint32_t gport, uint8_t queue)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get sched: gport=%u queue=%u", gport, queue);
+	return hsai_done("hsai_ext_qos_get_sched", 0);
+}
+
+int hsl_hsai_ext_qos_get_drop(uint32_t gport, uint8_t queue)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get drop: gport=%u queue=%u", gport, queue);
+	return hsai_done("hsai_ext_qos_get_drop", 0);
+}
+
+int hsl_hsai_ext_qos_get_domain_map(uint8_t domain)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		"HSAI EXT QoS get domain map: domain=%u", domain);
+	return hsai_done("hsai_ext_qos_get_domain_map", 0);
+}
+
+/* -------------------------------------------------------------------------
+ * Linkagg / LAG SDK boundary
+ *
+ * HSAI is the preferred boundary.  A board build should call the
+ * xnt_tl_linkagg_* functions below; the corresponding direct CTC SDK calls
+ * are kept as commented reference code with their meaning documented.
+ * ------------------------------------------------------------------------- */
+
+#define HSL_SDK_LAG_MAX_GROUPS 64
+#define HSL_SDK_LAG_MAX_PORTS 256
+
+static bool hsl_sdk_lag_member[HSL_SDK_LAG_MAX_GROUPS + 1]
+			       [HSL_SDK_LAG_MAX_PORTS];
+
+int hsl_sdk_ctc_lag_init(void)
+{
+	/*
+	 * HSAI initialization is normally done by the NOS/SDK platform layer:
+	 *   hsai_agg_module_init(hsai_master);
+	 *   xnt_tl_linkagg_group_global_load_balance_set(...)
+	 *
+	 * The FRR HSL only owns LAG objects; it must not call ctc_linkagg_init()
+	 * directly.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK, "LAG SDK init via HSAI");
+	return sdk_done("xnt_tl_linkagg_init", 0);
+}
+
+int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
+				 uint8_t *port_index)
+{
+	if (!g || !port_index || g->tid == 0 ||
+	    g->tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API (preferred):
+	 *   xnt_tl_linkagg_group_t ha = {0};
+	 *   ha.tid = g->tid;
+	 *   ret = xnt_tl_linkagg_group_create(&ha);
+	 *   *port_index = ha.port_index;
+	 *
+	 * Meaning: create a hardware LAG group and return the synthetic
+	 * "LAG port index" used by HSAI port/VLAN/ARP APIs.
+	 *
+	 * Current HSAI implementation always uses CTC_LINKAGG_MODE_STATIC and
+	 * member_num=16; for LACP, FRR's lacpd still owns negotiation and only
+	 * the selected members are programmed here.
+	 *
+	 * Current HSAI port_index = 0xF0 + tid with uint8_t storage.  That is
+	 * only safe for tid <= 15.  The board integration must fix/mapping this
+	 * before exposing more than 15 LAG groups.
+	 *
+	 * Direct CTC SDK reference (do NOT call from FRR HSL):
+	 *   ctc_linkagg_group_t c = {0};
+	 *   c.tid = g->tid;
+	 *   c.linkagg_mode = CTC_LINKAGG_MODE_STATIC; // or STATIC_FAILOVER
+	 *   c.member_num = g->member_num;
+	 *   ctc_linkagg_create(&c);
+	 *
+	 * *port_index = (uint8_t)(0xF0 + g->tid); // current HSAI mapping
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	{
+		xnt_tl_linkagg_group_t ha = {0};
+		int ret;
+
+		ha.tid = g->tid;
+		ret = xnt_tl_linkagg_group_create(&ha);
+		if (ret)
+			return ret;
+		*port_index = ha.port_index;
+	}
+#else
+	*port_index = g->tid; /* simplified reference mapping; board HSAI may use 0xF0+tid */
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG group create: tid=%u mode=%u members=%u port_index=%u",
+		g->tid, g->mode, g->member_num, *port_index);
+	return sdk_done("xnt_tl_linkagg_group_create", 0);
+}
+
+int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_destroy(tid);
+	 *
+	 * Meaning: remove all members and the hardware LAG group.  FRR must
+	 * remove member ports first (or rely on HSAI to do it) and then delete
+	 * the group.  On failure, keep the HSL object for retry.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_destroy(tid);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	{
+		int ret = xnt_tl_linkagg_group_destroy(tid);
+
+		if (ret)
+			return ret;
+	}
+#endif
+	memset(hsl_sdk_lag_member[tid], 0, sizeof(hsl_sdk_lag_member[tid]));
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG group destroy: tid=%u", tid);
+	return sdk_done("xnt_tl_linkagg_group_destroy", 0);
+}
+
+int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g)
+{
+	if (!g || !tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_t ha = { .tid = tid };
+	 *   xnt_tl_linkagg_group_get(&ha);
+	 *
+	 * Meaning: read the hardware LAG group and its synthetic LAG
+	 * port_index; used for startup reconcile.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_get_member_ports(tid, gports, &cnt);
+	 *   ctc_linkagg_get_max_mem_num(&max);
+	 */
+	memset(g, 0, sizeof(*g));
+	g->tid = tid;
+	g->mode = HSL_CTC_LAG_MODE_STATIC;
+	g->member_num = 16;
+#ifdef HSL_USE_REAL_HSAI
+	{
+		xnt_tl_linkagg_group_t ha = {0};
+
+		ha.tid = tid;
+		if (xnt_tl_linkagg_group_get(&ha))
+			return HSL_ERR_SDK;
+		g->port_index = ha.port_index;
+	}
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG group get: tid=%u", tid);
+	return sdk_done("xnt_tl_linkagg_group_get", 0);
+}
+
+int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_add_port(tid, port_index);
+	 *
+	 * Meaning: add one physical/hardware port to the LAG member set.
+	 * Do not pass Linux ifindex: HSAI expects its own port_index, which is
+	 * mapped to the SDK gport internally.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_add_port(tid, gport);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_linkagg_group_add_port(tid, port_index))
+		return HSL_ERR_SDK;
+#endif
+	hsl_sdk_lag_member[tid][port_index] = true;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG member add: tid=%u port_index=%u", tid, port_index);
+	return sdk_done("xnt_tl_linkagg_group_add_port", 0);
+}
+
+int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_remove_port(tid, port_index);
+	 *
+	 * Meaning: remove a member from the hardware LAG set.  It must be
+	 * called when an LACP member becomes unselected, not only when the
+	 * member is administratively deleted.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_remove_port(tid, gport);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_linkagg_group_remove_port(tid, port_index))
+		return HSL_ERR_SDK;
+#endif
+	hsl_sdk_lag_member[tid][port_index] = false;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG member remove: tid=%u port_index=%u", tid, port_index);
+	return sdk_done("xnt_tl_linkagg_group_remove_port", 0);
+}
+
+int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
+				  uint16_t count)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || (count && !ports))
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API (recommended extension; not in current public header):
+	 *   xnt_tl_linkagg_group_replace_ports(tid, ports, count);
+	 *
+	 * Meaning: atomically replace the whole hardware member set.  This is
+	 * the preferred operation for LACP selected-set changes; it avoids the
+	 * transient "no/partial member" window of remove-one/add-one.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_replace_ports(tid, gports, count);
+	 *
+	 * HSAI does not currently expose replace; the board HSL may call the
+	 * CTC API only after the HSAI/CTC ownership boundary is agreed.
+	 */
+	memset(hsl_sdk_lag_member[tid], 0, sizeof(hsl_sdk_lag_member[tid]));
+	for (uint16_t i = 0; i < count; i++)
+		hsl_sdk_lag_member[tid][ports[i]] = true;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG member replace: tid=%u count=%u", tid, count);
+	return sdk_done("xnt_tl_linkagg_group_replace_ports", 0);
+}
+
+int hsl_sdk_ctc_lag_get_ports(uint8_t tid, uint8_t *ports, uint16_t *count)
+{
+	uint16_t found = 0;
+
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !count)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_get_ports(tid, &cnt, port_index);
+	 *
+	 * Meaning: dump the hardware member set for reconcile.  The returned
+	 * values are HSAI port_index values, not Linux ifindex values.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_get_member_ports(tid, gports, &cnt);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	{
+		uint32_t cnt = *count;
+
+		if (xnt_tl_linkagg_group_get_ports(tid, &cnt, ports))
+			return HSL_ERR_SDK;
+		*count = (uint16_t)cnt;
+		found = *count;
+	}
+#else
+	for (uint16_t p = 0; p < HSL_SDK_LAG_MAX_PORTS; p++)
+		if (hsl_sdk_lag_member[tid][p] && ports && found < *count)
+			ports[found++] = (uint8_t)p;
+	*count = found;
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG member get: tid=%u count=%u", tid, found);
+	return sdk_done("xnt_tl_linkagg_group_get_ports", 0);
+}
+
+int hsl_sdk_ctc_lag_set_mtu(uint8_t tid, uint32_t mtu)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !mtu)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_mtu_set(tid, mtu);
+	 *
+	 * Meaning: apply the LAG MTU to all member ports and (for L3 LAG) the
+	 * L3 interface.  Members with a smaller MTU should be rejected or
+	 * suspended by zebra before this call.
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_linkagg_group_mtu_set(tid, mtu))
+		return HSL_ERR_SDK;
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG MTU set: tid=%u mtu=%u", tid, mtu);
+	return sdk_done("xnt_tl_linkagg_group_mtu_set", 0);
+}
+
+int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash)
+{
+	if (hash >= HSL_CTC_LAG_HASH_L4_DST_PORT + 1)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_linkagg_group_global_load_balance_set(
+	 *       (xnt_tl_agg_load_balance_t)hash);
+	 *
+	 * Meaning: global PSC/hash selection for all LAG groups.
+	 * Note: current HSAI implementation ignores the underlying
+	 * ctc_linkagg_set_psc() return value; the board wrapper must propagate
+	 * that error.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_psc_t psc = {0};
+	 *   psc.psc_type_bitmap = CTC_LINKAGG_PSC_TYPE_IP;
+	 *   psc.ip_flag = CTC_LINKAGG_PSC_IP_IPSA |
+	 *                 CTC_LINKAGG_PSC_IP_IPDA;
+	 *   ctc_linkagg_set_psc(&psc);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_linkagg_group_global_load_balance_set(
+		    (xnt_tl_agg_load_balance_t)hash))
+		return HSL_ERR_SDK;
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG global hash set: hash=%u", hash);
+	return sdk_done("xnt_tl_linkagg_group_global_load_balance_set", 0);
+}
+
+int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API (not in current public header):
+	 *   xnt_tl_linkagg_group_load_balance_set(tid, hash);
+	 *
+	 * Meaning: per-group hash/LB offset.  Prefer global hash until the
+	 * platform proves that different groups may use different PSC.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_set_property(tid, CTC_LINKAGG_PROP_LB_HASH_OFFSET,
+	 *                            hash);
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG group hash set: tid=%u hash=%u", tid, hash);
+	return sdk_done("xnt_tl_linkagg_group_load_balance_set", 0);
+}
+
+int hsl_sdk_ctc_lag_set_mac(uint8_t tid, const uint8_t mac[6])
+{
+	(void)tid;
+	(void)mac;
+
+	/*
+	 * No linkagg MAC API exists in the current HSAI/SDK linkagg module.
+	 * hsai_if_route_mac_set() is a L3 route MAC, not a L2 LAG MAC.
+	 *
+	 * The board must use one of:
+	 *   - NOS/netdev MAC assignment for PoN;
+	 *   - platform port MAC API on the LAG gport;
+	 *   - device base MAC.
+	 *
+	 * Return NOTSUP instead of pretending success.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG | HSL_DBG_ERROR,
+		"LAG MAC set unsupported by linkagg SDK");
+	return HSL_ERR_NOTSUP;
+}
+
+int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members)
+{
+	if (!max_members)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   use xnt_tl_linkagg_group_get_ports() with a large enough buffer,
+	 *   or expose ctc_linkagg_get_max_mem_num() through HSAI.
+	 *
+	 * Direct CTC SDK reference:
+	 *   ctc_linkagg_get_max_mem_num(max_members);
+	 *
+	 * HSAI currently hardcodes member_num=16; do not assume the SDK/chip
+	 * maximum without this query.
+	 */
+	*max_members = 16;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+		"LAG max members: %u", *max_members);
+	return sdk_done("xnt_tl_linkagg_get_max_members", 0);
+}

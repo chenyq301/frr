@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSL LAG object layer.
+ *
+ * This module owns the platform-independent LAG/Port-channel object model:
+ *   - PoN name <-> HSL lag_id <-> SDK tid mapping
+ *   - member ifindex/ifname <-> SDK port_index/gport mapping
+ *   - selected member set (LACP) and group up/down semantics
+ *   - hash / MTU / MAC capability forwarding
+ *
+ * The SDK boundary is in hsl_sdk_ctc.c.  That file calls the HSAI
+ * xnt_tl_linkagg_* API on a real board; the direct CTC SDK calls are kept as
+ * commented reference code with their meaning documented.
+ */
+
+#ifndef HSL_LAG_H
+#define HSL_LAG_H
+
+#include "hsl_sdk_ctc.h"
+#include "hsl_types.h"
+
+#define HSL_LAG_MAX_GROUPS 64
+#define HSL_LAG_MAX_MEMBERS 16
+#define HSL_LAG_MAX_PORTS 256
+#define HSL_LAG_NAME_LEN 16
+
+enum hsl_lag_mode {
+	HSL_LAG_MODE_STATIC = 0,
+	HSL_LAG_MODE_LACP = 1,
+};
+
+/* Keep in sync with xnt_tl_agg_load_balance_t. */
+enum hsl_lag_hash {
+	HSL_LAG_HASH_DST_MAC = 0,
+	HSL_LAG_HASH_SRC_MAC,
+	HSL_LAG_HASH_SRC_DST_MAC,
+	HSL_LAG_HASH_SRC_IP,
+	HSL_LAG_HASH_DST_IP,
+	HSL_LAG_HASH_SRC_DST_IP,
+	HSL_LAG_HASH_IPV6_FLOW_LABEL,
+	HSL_LAG_HASH_L3_PROTOCOL,
+	HSL_LAG_HASH_L4_SRC_PORT,
+	HSL_LAG_HASH_L4_DST_PORT,
+};
+
+struct hsl_lag_member {
+	bool used;
+	char name[HSL_LAG_NAME_LEN];
+	uint32_t ifindex;
+	uint32_t port_index; /* HSAI/SDK port index, not Linux ifindex */
+	uint32_t gport;      /* SDK global port */
+	bool selected;       /* LACP selected (collecting && distributing) */
+	bool hardware;       /* currently present in the SDK member set */
+	bool carrier_up;
+};
+
+struct hsl_lag_group {
+	bool used;
+	char name[HSL_LAG_NAME_LEN]; /* PoN */
+	uint32_t lag_id;             /* HSL id, 1..HSL_LAG_MAX_GROUPS */
+	uint8_t tid;                 /* SDK linkagg tid */
+	uint8_t port_index;          /* HSAI LAG port index */
+	uint8_t mode;                /* hsl_lag_mode */
+	uint8_t hash;                /* hsl_lag_hash */
+	uint16_t max_members;
+	uint32_t mtu;
+	bool created;
+	bool up;
+	uint16_t member_count;
+	struct hsl_lag_member members[HSL_LAG_MAX_MEMBERS];
+};
+
+struct hsl_lag_port_map {
+	bool used;
+	char ifname[HSL_LAG_NAME_LEN];
+	uint32_t ifindex;
+	uint32_t port_index;
+	uint32_t gport;
+};
+
+void hsl_lag_init(void);
+void hsl_lag_fini(void);
+
+/* Port mapping: board bring-up populates this from NOS/SDK port metadata. */
+int hsl_lag_port_map_add(const char *ifname, uint32_t ifindex,
+			 uint32_t port_index, uint32_t gport);
+uint32_t hsl_lag_port_index_by_ifindex(uint32_t ifindex);
+uint32_t hsl_lag_gport_by_ifindex(uint32_t ifindex);
+
+/* Group lifecycle. */
+int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
+			 uint32_t mtu, uint32_t *lag_id);
+int hsl_lag_group_delete(uint32_t lag_id);
+struct hsl_lag_group *hsl_lag_group_find(const char *name);
+struct hsl_lag_group *hsl_lag_group_lookup(uint32_t lag_id);
+
+/* Group properties. */
+int hsl_lag_set_hash(uint32_t lag_id, uint8_t hash);
+int hsl_lag_set_mtu(uint32_t lag_id, uint32_t mtu);
+int hsl_lag_set_mac(uint32_t lag_id, const uint8_t mac[6]);
+int hsl_lag_group_up(uint32_t lag_id);
+int hsl_lag_group_down(uint32_t lag_id);
+
+/* Member / selected-set programming. */
+int hsl_lag_member_add(uint32_t lag_id, const char *name, uint32_t ifindex,
+		       bool selected);
+int hsl_lag_member_del(uint32_t lag_id, const char *name);
+int hsl_lag_member_set_selected(uint32_t lag_id, const char *name,
+				bool selected);
+int hsl_lag_set_selected(uint32_t lag_id, const char *const *names,
+			 size_t count);
+
+/* Reconcile/dump. */
+int hsl_lag_reconcile(uint32_t lag_id);
+void hsl_lag_dump(void);
+
+const char *hsl_lag_mode_str(uint8_t mode);
+const char *hsl_lag_hash_str(uint8_t hash);
+
+#endif /* HSL_LAG_H */
