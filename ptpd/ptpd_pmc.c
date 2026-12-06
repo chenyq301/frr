@@ -10,81 +10,14 @@
 
 #include <zebra.h>
 
-#include <errno.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include "log.h"
 
 #include "ptpd.h"
+#include "ptpd_hal.h"
 
 int ptpd_pmc_query(const char *id, char *out, size_t outlen)
 {
-	struct pollfd pfd;
-	pid_t pid;
-	int fds[2];
-	int status;
-	int i;
-	ssize_t n;
-	size_t used = 0;
-
-	if (!ptpd || !id || !out || outlen == 0)
-		return -1;
-
-	out[0] = '\0';
-
-	if (pipe(fds) < 0)
-		return -1;
-
-	pid = fork();
-	if (pid < 0) {
-		close(fds[0]);
-		close(fds[1]);
-		return -1;
-	}
-
-	if (pid == 0) {
-		char cmd[128];
-
-		close(fds[0]);
-		dup2(fds[1], STDOUT_FILENO);
-		dup2(fds[1], STDERR_FILENO);
-		if (fds[1] > STDERR_FILENO)
-			close(fds[1]);
-		snprintf(cmd, sizeof(cmd), "GET %s", id);
-		execlp(ptpd->pmc_path, ptpd->pmc_path, "-u", "-b", "0",
-		       "-s", ptpd->uds_path, cmd, (char *)NULL);
-		_exit(127);
-	}
-
-	close(fds[1]);
-	pfd.fd = fds[0];
-	pfd.events = POLLIN;
-
-	while (used + 1 < outlen) {
-		int rc = poll(&pfd, 1, 800);
-
-		if (rc <= 0)
-			break;
-		n = read(fds[0], out + used, outlen - used - 1);
-		if (n <= 0)
-			break;
-		used += (size_t)n;
-	}
-	out[used] = '\0';
-	close(fds[0]);
-
-	for (i = 0; i < 20; i++) {
-		if (waitpid(pid, &status, WNOHANG) == pid)
-			return used ? 0 : -1;
-		usleep(20000);
-	}
-
-	kill(pid, SIGKILL);
-	waitpid(pid, &status, 0);
-	return used ? 0 : -1;
+	return ptpd_hal_pmc_query(id, out, outlen);
 }
 
 int ptpd_pmc_field(const char *buf, const char *key, char *out, size_t outlen)

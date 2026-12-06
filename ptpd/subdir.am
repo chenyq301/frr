@@ -13,6 +13,7 @@ ptpd_ptpd_SOURCES = \
 	ptpd/ptpd.c \
 	ptpd/ptpd_config.c \
 	ptpd/ptpd_engine.c \
+	ptpd/ptpd_hal.c \
 	ptpd/ptpd_pmc.c \
 	ptpd/ptpd_vty.c \
 	ptpd/ptpd_zebra.c \
@@ -26,4 +27,5 @@ clippy_scan += \
 
 noinst_HEADERS += \
 	ptpd/ptpd.h \
+	ptpd/ptpd_hal.h \
 	# end

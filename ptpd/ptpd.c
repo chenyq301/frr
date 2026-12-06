@@ -6,9 +6,6 @@
 #include <zebra.h>
 
 #include <errno.h>
-#include <net/if.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,6 +20,7 @@
 #include "vrf.h"
 
 #include "ptpd.h"
+#include "ptpd_hal.h"
 
 DEFINE_MGROUP(PTPD, "ptpd");
 DEFINE_MTYPE(PTPD, PTP_PORT, "PTP port");
@@ -152,22 +150,7 @@ struct ptpd_port *ptpd_port_lookup(const char *ifname)
 
 bool ptpd_link_is_up(const char *ifname)
 {
-	struct ifreq ifr;
-	int fd;
-
-	fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0)
-		return false;
-
-	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
-	if (ioctl(fd, SIOCGIFFLAGS, &ifr) < 0) {
-		close(fd);
-		return false;
-	}
-	close(fd);
-
-	return !!(ifr.ifr_flags & IFF_UP);
+	return ptpd_hal_link_is_up(ifname);
 }
 
 struct ptpd_port *ptpd_port_get(const char *ifname, bool create)

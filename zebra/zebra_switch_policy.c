@@ -15,8 +15,6 @@
 #include <zebra.h>
 
 #include <ctype.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "hook.h"
 #include "if.h"
@@ -28,7 +26,9 @@
 #include "zebra/debug.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_switch.h"
+#include "zebra/zebra_switch_acl_hal.h"
 #include "zebra/zebra_switch_policy.h"
+#include "zebra/zebra_switch_qos_hal.h"
 
 struct zebra_policy_acl zebra_policy_acls[ZEBRA_POLICY_MAX_ACL];
 struct zebra_policy_class zebra_policy_classes[ZEBRA_POLICY_MAX_CLASS];
@@ -40,21 +40,6 @@ struct zebra_policy_domain zebra_policy_domains[ZEBRA_POLICY_MAX_DOMAIN];
 struct zebra_policy_scheduler zebra_policy_schedulers[ZEBRA_POLICY_MAX_PROFILE];
 struct zebra_policy_drop zebra_policy_drops[ZEBRA_POLICY_MAX_PROFILE];
 bool zebra_policy_qos_enabled = true;
-
-static const char *policy_tc(void)
-{
-	static const char *tc;
-
-	if (!tc) {
-		if (access("/usr/sbin/tc", X_OK) == 0)
-			tc = "/usr/sbin/tc";
-		else if (access("/sbin/tc", X_OK) == 0)
-			tc = "/sbin/tc";
-		else
-			tc = "tc";
-	}
-	return tc;
-}
 
 static bool policy_ifname_ok(const char *name)
 {
@@ -70,27 +55,6 @@ static bool policy_ifname_ok(const char *name)
 		      name[i] == '-' || name[i] == '.'))
 			return false;
 	return true;
-}
-
-static int policy_run(const char *fmt, ...)
-{
-	char cmd[1024];
-	va_list ap;
-	int ret;
-
-	va_start(ap, fmt);
-	vsnprintf(cmd, sizeof(cmd), fmt, ap);
-	va_end(ap);
-
-	if (IS_ZEBRA_DEBUG_SWITCHPORT)
-		zlog_debug("POLICY-HAL: %s", cmd);
-
-	ret = system(cmd);
-	if (ret == -1)
-		return -errno;
-	if (!WIFEXITED(ret))
-		return -EIO;
-	return WEXITSTATUS(ret);
 }
 
 struct zebra_policy_if *zebra_policy_if_get(const char *ifname, bool create)
@@ -234,36 +198,6 @@ static void policy_acl_sort(struct zebra_policy_acl *acl)
  * tc backend
  * ------------------------------------------------------------------------- */
 
-static void policy_chain_clear(const char *ifname, bool ingress, int chain)
-{
-	if (!policy_ifname_ok(ifname))
-		return;
-
-	(void)policy_run("%s filter del dev %s %s chain %d >/dev/null 2>&1",
-			 policy_tc(), ifname, ingress ? "ingress" : "egress",
-			 chain);
-}
-
-static void policy_pref_clear(const char *ifname, bool ingress, uint16_t pref)
-{
-	if (!policy_ifname_ok(ifname))
-		return;
-
-	(void)policy_run("%s filter del dev %s %s pref %u >/dev/null 2>&1",
-			 policy_tc(), ifname, ingress ? "ingress" : "egress",
-			 pref);
-}
-
-static int policy_clsact(const char *ifname)
-{
-	if (!policy_ifname_ok(ifname))
-		return -EINVAL;
-
-	(void)policy_run("%s qdisc add dev %s clsact >/dev/null 2>&1",
-			 policy_tc(), ifname);
-	return 0;
-}
-
 static void policy_acl_build_flower(const struct zebra_policy_ace *ace,
 				    enum zebra_policy_acl_type type, char *buf,
 				    size_t len)
@@ -336,9 +270,9 @@ static int policy_acl_apply_if(struct interface *ifp,
 	if (!ifp || !policy_ifname_ok(ifp->name))
 		return -EINVAL;
 
-	(void)policy_clsact(ifp->name);
-	policy_chain_clear(ifp->name, ingress, 20);
-	policy_pref_clear(ifp->name, ingress, 1);
+	(void)zebra_acl_hal_clsact(ifp->name);
+	(void)zebra_acl_hal_chain_clear(ifp->name, ingress, 20);
+	(void)zebra_acl_hal_pref_clear(ifp->name, ingress, 1);
 
 	if (!policy_name[0])
 		return 0;
@@ -355,16 +289,14 @@ static int policy_acl_apply_if(struct interface *ifp,
 
 	/* Jump from chain 0 into the ACL chain.  The ACL chain sits before QoS
 	 * so a police action cannot bypass the ACL decision. */
-	(void)policy_run(
-		"%s filter add dev %s %s chain 0 protocol all pref 1 matchall action goto chain 20",
-		policy_tc(), ifp->name, ingress ? "ingress" : "egress");
+	(void)zebra_acl_hal_chain0_jump(ifp->name, ingress, 20);
 
 	policy_acl_sort(acl);
 	for (size_t i = 0; i < ZEBRA_POLICY_MAX_ACE; i++) {
 		const struct zebra_policy_ace *ace = &acl->ace[i];
 		char match[512] = "";
 		char action[128] = "drop";
-		struct zebra_policy_policer *pol;
+		struct zebra_policy_policer *pol = NULL;
 
 		if (!ace->used)
 			continue;
@@ -402,24 +334,20 @@ static int policy_acl_apply_if(struct interface *ifp,
 					pol->cbs ? pol->cbs : 32000);
 		}
 		if (match[0])
-			(void)policy_run(
-				"%s filter add dev %s %s chain 20 protocol %s pref %u flower%s action %s",
-				policy_tc(), ifp->name,
-				ingress ? "ingress" : "egress",
+			(void)zebra_acl_hal_filter_add(
+				ifp->name, ingress, 20,
 				acl->type == ZEBRA_POLICY_ACL_IP ? "ip" : "all",
 				pref, match, action);
 		else
-			(void)policy_run(
-				"%s filter add dev %s %s chain 20 protocol all pref %u matchall action %s",
-				policy_tc(), ifp->name,
-				ingress ? "ingress" : "egress", pref, action);
+			(void)zebra_acl_hal_filter_add(
+				ifp->name, ingress, 20, "all", pref, NULL,
+				action);
 		pref++;
 	}
 
 	/* Implicit deny at the end of the policy. */
-	(void)policy_run(
-		"%s filter add dev %s %s chain 20 protocol %s pref %u matchall action drop",
-		policy_tc(), ifp->name, ingress ? "ingress" : "egress",
+	(void)zebra_acl_hal_default_deny(
+		ifp->name, ingress, 20,
 		acl->type == ZEBRA_POLICY_ACL_IP ? "ip" : "all",
 		ZEBRA_POLICY_ACL_DEFAULT_PREF);
 
@@ -449,8 +377,8 @@ static void policy_qos_queue_qdisc(const char *ifname, uint8_t q,
 				   const struct zebra_policy_if *cfg)
 {
 	struct zebra_policy_drop *drop;
-	char prob[16];
 	uint32_t max = 3000, p = 10;
+	uint32_t min;
 
 	drop = cfg->queue_drop[q][0] ? zebra_policy_drop_lookup(cfg->queue_drop[q])
 				     : NULL;
@@ -463,16 +391,11 @@ static void policy_qos_queue_qdisc(const char *ifname, uint8_t q,
 		max = 12000;
 	if (max > 30000)
 		max = 30000;
-	snprintf(prob, sizeof(prob), "%.2f", (double)p / 100.0);
+	min = (max / 8 > 9000) ? max / 8 : 9000;
 	if (drop || cfg->queue_red[q])
-		(void)policy_run(
-			"%s qdisc add dev %s parent 1:%u handle %u: red limit %u min %u max %u probability %s avpkt 1000 burst 1000",
-			policy_tc(), ifname, 10 + q, 10 + q, max * 4,
-			(max / 8 > 9000) ? max / 8 : 9000, max, prob);
+		(void)zebra_qos_hal_queue_red(ifname, q, max * 4, min, max, p);
 	else
-		(void)policy_run(
-			"%s qdisc add dev %s parent 1:%u handle %u: pfifo limit 1000",
-			policy_tc(), ifname, 10 + q, 10 + q);
+		(void)zebra_qos_hal_queue_pfifo(ifname, q);
 }
 
 static void policy_qos_build_queues(const struct zebra_policy_if *cfg)
@@ -481,17 +404,13 @@ static void policy_qos_build_queues(const struct zebra_policy_if *cfg)
 	struct zebra_policy_scheduler *sched;
 	struct zebra_policy_drop *drop;
 	uint32_t pir = policy_qos_port_pir(cfg);
-	uint8_t tc;
 
 	dom = zebra_policy_domain_lookup(cfg->domain);
 	if (!dom)
 		dom = zebra_policy_domain_lookup(0);
 
-	(void)policy_run("%s qdisc replace dev %s root handle 1: htb default 10",
-			 policy_tc(), cfg->ifname);
-	(void)policy_run(
-		"%s class replace dev %s parent 1: classid 1:1 htb rate %ukbit ceil %ukbit",
-		policy_tc(), cfg->ifname, pir, pir);
+	(void)zebra_qos_hal_root_htb_qdisc(cfg->ifname);
+	(void)zebra_qos_hal_root_htb_class(cfg->ifname, pir);
 
 	for (uint8_t q = 0; q < ZEBRA_POLICY_MAX_QUEUE; q++) {
 		uint32_t rate = pir / 8 ? pir / 8 : 1000;
@@ -512,16 +431,13 @@ static void policy_qos_build_queues(const struct zebra_policy_if *cfg)
 			else
 				prio = 0;
 		}
-		(void)policy_run(
-			"%s class replace dev %s parent 1:1 classid 1:%u htb rate %ukbit ceil %ukbit prio %u quantum %u",
-			policy_tc(), cfg->ifname, 10 + q, rate, ceil, prio,
-			quantum);
+		(void)zebra_qos_hal_queue_class(cfg->ifname, q, rate, ceil,
+						prio, quantum);
 		drop = cfg->queue_drop[q][0]
 			       ? zebra_policy_drop_lookup(cfg->queue_drop[q])
 			       : NULL;
 		if (drop)
-			zlog_info(
-				"POLICY-HAL: ASIC drop-profile %s green %u/%u yellow %u/%u red %u/%u",
+			zebra_qos_hal_log_drop(
 				drop->name, drop->green_max, drop->green_prob,
 				drop->yellow_max, drop->yellow_prob,
 				drop->red_max, drop->red_prob);
@@ -529,10 +445,8 @@ static void policy_qos_build_queues(const struct zebra_policy_if *cfg)
 	}
 
 	/* fw classifier: skb mark = TC + 1 */
-	for (tc = 0; tc < 8; tc++)
-		(void)policy_run(
-			"%s filter replace dev %s parent 1: protocol all handle %u fw flowid 1:%u",
-			policy_tc(), cfg->ifname, tc + 1, 10 + tc);
+	for (uint8_t tc = 0; tc < 8; tc++)
+		(void)zebra_qos_hal_fw_classifier(cfg->ifname, tc);
 
 	/* trust mapping: CoS -> TC/color -> skb mark */
 	if (cfg->trust[0] && !strcmp(cfg->trust, "cos")) {
@@ -540,32 +454,25 @@ static void policy_qos_build_queues(const struct zebra_policy_if *cfg)
 			uint8_t map_tc = dom ? dom->cos_tc[cos] : cos;
 			uint8_t color = dom ? dom->cos_color[cos] : 0;
 
-			(void)policy_run(
-				"%s filter add dev %s ingress chain 30 protocol 802.1Q pref %u flower vlan_prio %u action skbedit mark %u action skbedit priority %u action ok",
-				policy_tc(), cfg->ifname,
-				4000 + cos, cos, map_tc + 1, map_tc);
-			zlog_info(
-				"POLICY-HAL: qos domain %u cos %u -> tc %u color %u",
-				cfg->domain, cos, map_tc, color);
+			(void)zebra_qos_hal_trust_cos(cfg->ifname, cos,
+						      map_tc, 4000 + cos);
+			zebra_qos_hal_log_domain(cfg->domain, cos, map_tc,
+						 color);
 		}
 	} else if (cfg->set_cos) {
-		(void)policy_run(
-			"%s filter add dev %s ingress chain 30 protocol all pref 4000 matchall action skbedit mark %u action skbedit priority %u action ok",
-			policy_tc(), cfg->ifname, cfg->set_cos + 1,
-			cfg->set_cos);
+		(void)zebra_qos_hal_set_cos(cfg->ifname, cfg->set_cos, 4000);
 	}
 
 	for (uint8_t q = 0; q < ZEBRA_POLICY_MAX_QUEUE; q++) {
 		sched = cfg->queue_sched[q][0]
 				? zebra_policy_scheduler_lookup(cfg->queue_sched[q])
 				: NULL;
-		zlog_info(
-			"POLICY-HAL: ASIC queue %u sched=%s mode=%s weight=%u pir=%u drop=%s red=%s",
+		zebra_qos_hal_log_queue(
 			q, cfg->queue_sched[q][0] ? cfg->queue_sched[q] : "-",
-			sched ? (sched->mode == 0 ? "sp" : "dwrr") : "-",
-			sched ? sched->weight : 0, sched ? sched->pir : 0,
+			sched ? sched->mode : 0, sched ? sched->weight : 0,
+			sched ? sched->pir : 0,
 			cfg->queue_drop[q][0] ? cfg->queue_drop[q] : "-",
-			cfg->queue_red[q] ? "yes" : "no");
+			cfg->queue_red[q]);
 	}
 }
 
@@ -580,10 +487,13 @@ static int policy_qos_apply_if(struct interface *ifp,
 	if (!ifp || !policy_ifname_ok(ifp->name))
 		return -EINVAL;
 
-	policy_pref_clear(ifp->name, true, ZEBRA_POLICY_QOS_POLICER_PREF);
-	policy_pref_clear(ifp->name, false, ZEBRA_POLICY_QOS_POLICER_PREF);
-	policy_pref_clear(ifp->name, true, ZEBRA_POLICY_QOS_TRUST_PREF);
-	policy_chain_clear(ifp->name, true, 30);
+	(void)zebra_qos_hal_filter_del_pref(
+		ifp->name, true, ZEBRA_POLICY_QOS_POLICER_PREF);
+	(void)zebra_qos_hal_filter_del_pref(
+		ifp->name, false, ZEBRA_POLICY_QOS_POLICER_PREF);
+	(void)zebra_qos_hal_filter_del_pref(
+		ifp->name, true, ZEBRA_POLICY_QOS_TRUST_PREF);
+	(void)zebra_qos_hal_filter_del_chain(ifp->name, true, 30);
 
 	if (!zebra_policy_qos_enabled)
 		return 0;
@@ -593,9 +503,7 @@ static int policy_qos_apply_if(struct interface *ifp,
 	} else if (cfg->shape[0]) {
 		shape = zebra_policy_shape_lookup(cfg->shape);
 		if (shape && shape->pir)
-			(void)policy_run(
-				"%s qdisc replace dev %s root handle 1: tbf rate %ukbit burst 32k latency 50ms",
-				policy_tc(), ifp->name, shape->pir);
+			(void)zebra_qos_hal_root_tbf(ifp->name, shape->pir);
 	}
 
 	if (cfg->policer_in[0]) {
@@ -605,9 +513,8 @@ static int policy_qos_apply_if(struct interface *ifp,
 					 sizeof(actions) - used,
 					 " action police rate %ukbit burst %u drop",
 					 pol->cir, pol->cbs ? pol->cbs : 32000);
-			zlog_info(
-				"POLICY-HAL: ASIC port policer input profile=%s cir=%u cbs=%u",
-				cfg->policer_in, pol->cir,
+			zebra_qos_hal_log_port_policer(
+				"input", cfg->policer_in, pol->cir,
 				pol->cbs ? pol->cbs : 32000);
 		}
 	}
@@ -620,34 +527,28 @@ static int policy_qos_apply_if(struct interface *ifp,
 	if (cfg->policer_out[0]) {
 		pol = zebra_policy_policer_lookup(cfg->policer_out);
 		if (pol && pol->cir) {
-			(void)policy_clsact(ifp->name);
-			(void)policy_run(
-				"%s filter add dev %s egress pref %u matchall action police rate %ukbit burst %u drop",
-				policy_tc(), ifp->name,
-				ZEBRA_POLICY_QOS_POLICER_PREF, pol->cir,
-				pol->cbs ? pol->cbs : 32000);
-			zlog_info(
-				"POLICY-HAL: ASIC port policer output profile=%s cir=%u cbs=%u",
-				cfg->policer_out, pol->cir,
+			(void)zebra_qos_hal_clsact(ifp->name);
+			(void)zebra_qos_hal_port_policer(
+				ifp->name, false, pol->cir,
+				pol->cbs ? pol->cbs : 32000,
+				ZEBRA_POLICY_QOS_POLICER_PREF);
+			zebra_qos_hal_log_port_policer(
+				"output", cfg->policer_out, pol->cir,
 				pol->cbs ? pol->cbs : 32000);
 		}
 	}
 
 	if (used || policy_qos_ingress_present(cfg)) {
-		(void)policy_clsact(ifp->name);
+		(void)zebra_qos_hal_clsact(ifp->name);
 		if (used)
 			snprintf(actions + used, sizeof(actions) - used,
 				 " action ok");
 		else
 			snprintf(actions, sizeof(actions), "action ok");
 		if (!cfg->policy_in[0])
-			(void)policy_run(
-				"%s filter add dev %s ingress chain 0 protocol all pref 1 matchall action goto chain 30",
-				policy_tc(), ifp->name);
-		(void)policy_run(
-			"%s filter add dev %s ingress chain 30 pref %u matchall %s",
-			policy_tc(), ifp->name,
-			ZEBRA_POLICY_QOS_POLICER_PREF, actions);
+			(void)zebra_qos_hal_chain0_jump(ifp->name, 30);
+		(void)zebra_qos_hal_ingress_actions(
+			ifp->name, ZEBRA_POLICY_QOS_POLICER_PREF, actions);
 	}
 
 	return 0;

@@ -126,11 +126,15 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_mirror_hal.c \
 	zebra/zebra_switch_policy.c \
 	zebra/zebra_switch_policy_show.c \
+	zebra/zebra_switch_qos_hal.c \
+	zebra/zebra_switch_acl_hal.c \
+	zebra/zebra_switch_hal_util.c \
 	zebra/zebra_lacp.c \
 	zebra/zebra_stp.c \
 	zebra/zebra_dot1x.c \
 	zebra/zebra_lldp.c \
 	zebra/zebra_arp.c \
+	zebra/zebra_arp_hal.c \
 	zebra/zserv.c \
 	# end
 
@@ -196,12 +200,16 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_mcast.h \
 	zebra/zebra_mirror.h \
 	zebra/zebra_switch_policy.h \
+	zebra/zebra_switch_qos_hal.h \
+	zebra/zebra_switch_acl_hal.h \
+	zebra/zebra_switch_hal_util.h \
 	zebra/zebra_fdb.h \
 	zebra/zebra_lacp.h \
 	zebra/zebra_stp.h \
 	zebra/zebra_dot1x.h \
 	zebra/zebra_lldp.h \
 	zebra/zebra_arp.h \
+	zebra/zebra_arp_hal.h \
 	zebra/zebra_mroute.h \
 	zebra/zebra_nb.h \
 	zebra/zebra_netns_id.h \

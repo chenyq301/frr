@@ -6,9 +6,7 @@
 #include <zebra.h>
 
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
-#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -17,36 +15,7 @@
 #include "log.h"
 
 #include "ptpd.h"
-
-static pid_t ptpd_spawn(char **argv, const char *log_path)
-{
-	pid_t pid;
-	int fd;
-
-	pid = fork();
-	if (pid < 0) {
-		zlog_err("PTP: fork failed: %s", safe_strerror(errno));
-		return -1;
-	}
-
-	if (pid == 0) {
-		setpgid(0, 0);
-		prctl(PR_SET_PDEATHSIG, SIGTERM);
-
-		fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-		if (fd >= 0) {
-			dup2(fd, STDOUT_FILENO);
-			dup2(fd, STDERR_FILENO);
-			if (fd > STDERR_FILENO)
-				close(fd);
-		}
-
-		execvp(argv[0], argv);
-		_exit(127);
-	}
-
-	return pid;
-}
+#include "ptpd_hal.h"
 
 static struct ptpd_port *ptpd_first_enabled_port(void)
 {
@@ -118,7 +87,7 @@ int ptpd_engine_start(void)
 	argv[argc++] = level;
 	argv[argc] = NULL;
 
-	ptpd->ptp4l_pid = ptpd_spawn(argv, ptpd->log_path);
+	ptpd->ptp4l_pid = ptpd_hal_spawn(argv, ptpd->log_path);
 	if (ptpd->ptp4l_pid < 0) {
 		snprintf(ptpd->last_error, sizeof(ptpd->last_error),
 			 "cannot start ptp4l");
@@ -145,7 +114,7 @@ int ptpd_engine_start(void)
 			pargv[parc++] = "-m";
 			pargv[parc] = NULL;
 
-			ptpd->phc2sys_pid = ptpd_spawn(
+			ptpd->phc2sys_pid = ptpd_hal_spawn(
 				pargv, ptpd->phc2sys_log_path);
 			if (ptpd->phc2sys_pid < 0)
 				zlog_warn("PTP: cannot start phc2sys");

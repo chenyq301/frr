@@ -33,6 +33,7 @@
 
 #include "zebra/interface.h"
 #include "zebra/zebra_arp.h"
+#include "zebra/zebra_arp_hal.h"
 #include "zebra/zebra_router.h"
 
 #include "zebra/zebra_arp_clippy.c"
@@ -553,8 +554,8 @@ int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
 			 struct ethaddr *mac, bool add)
 {
 	char ipbuf[INET_ADDRSTRLEN], macbuf[18];
-	char cmd[256];
 	struct zebra_arp_static *st, **prev;
+	int ret;
 
 	if (!ifp || !mac)
 		return -1;
@@ -562,15 +563,11 @@ int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
 	snprintf(macbuf, sizeof(macbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 mac->octet[0], mac->octet[1], mac->octet[2], mac->octet[3],
 		 mac->octet[4], mac->octet[5]);
-	if (add)
-		snprintf(cmd, sizeof(cmd),
-			 "ip neigh replace %s lladdr %s dev %s nud permanent",
-			 ipbuf, macbuf, ifp->name);
-	else
-		snprintf(cmd, sizeof(cmd), "ip neigh del %s dev %s", ipbuf,
-			 ifp->name);
-	if (system(cmd) != 0) {
-		zlog_warn("ARP: static ARP command failed: %s", cmd);
+	ret = add ? zebra_arp_hal_neigh_add(ifp->name, ipbuf, macbuf)
+		  : zebra_arp_hal_neigh_del(ifp->name, ipbuf);
+	if (ret != 0) {
+		zlog_warn("ARP: static ARP HAL failed for %s on %s", ipbuf,
+			  ifp->name);
 		return -1;
 	}
 
