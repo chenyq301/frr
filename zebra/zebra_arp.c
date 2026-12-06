@@ -31,9 +31,12 @@
 #include "privs.h"
 #include "vty.h"
 
+#include "zebra/debug.h"
 #include "zebra/interface.h"
+#include "zebra/rib.h"
 #include "zebra/zebra_arp.h"
 #include "zebra/zebra_arp_hal.h"
+#include "zebra/zebra_neigh.h"
 #include "zebra/zebra_router.h"
 
 #include "zebra/zebra_arp_clippy.c"
@@ -51,6 +54,7 @@ struct zebra_arp_entry {
 	struct ethaddr mac;
 	uint16_t ndm_state;
 	bool static_entry;
+	bool host_route;
 	time_t last_update;
 };
 
@@ -152,6 +156,76 @@ static struct zebra_arp_if *zebra_arp_if_find(struct interface *ifp)
 	return NULL;
 }
 
+#ifndef RT_TABLE_MAIN
+#define RT_TABLE_MAIN 254
+#endif
+
+/*
+ * ARP HOST route.
+ *
+ * A resolved IPv4 neighbor is published as a /32 route on the ingress
+ * interface.  This is the "HOST" object used by the switch forwarding
+ * plane: (vrf, l3if, ip) -> mac + egress.  Routes that point at this
+ * neighbor can then resolve through the /32 host route.  The route is
+ * rebuilt on ARP delete and refreshed with rib_update().
+ */
+static void zebra_arp_host_route_add(struct interface *ifp,
+				     const struct ipaddr *ip)
+{
+	struct prefix_ipv4 p = {};
+	struct nexthop nh = {};
+
+	if (!ifp || !ip || ip->ipa_type != IPADDR_V4)
+		return;
+
+	p.family = AF_INET;
+	p.prefixlen = IPV4_MAX_BITLEN;
+	p.prefix = ip->ipaddr_v4;
+
+	nh.type = NEXTHOP_TYPE_IFINDEX;
+	nh.ifindex = ifp->ifindex;
+	nh.vrf_id = ifp->vrf->vrf_id;
+	SET_FLAG(nh.flags, NEXTHOP_FLAG_ACTIVE);
+
+	(void)rib_add(AFI_IP, SAFI_UNICAST, ifp->vrf->vrf_id,
+		      ZEBRA_ROUTE_STATIC, 0, 0, (struct prefix *)&p, NULL,
+		      &nh, 0, RT_TABLE_MAIN, 0, 0, 1, 0, false, false);
+
+	rib_update(RIB_UPDATE_OTHER, ZEBRA_ROUTE_ALL);
+
+	if (IS_ZEBRA_DEBUG_RIB)
+		zlog_debug("ARP: HOST route add %pI4/32 dev %s ifindex=%u",
+			   &p.prefix, ifp->name, ifp->ifindex);
+}
+
+static void zebra_arp_host_route_del(struct interface *ifp,
+				     const struct ipaddr *ip)
+{
+	struct prefix_ipv4 p = {};
+	struct nexthop nh = {};
+
+	if (!ifp || !ip || ip->ipa_type != IPADDR_V4)
+		return;
+
+	p.family = AF_INET;
+	p.prefixlen = IPV4_MAX_BITLEN;
+	p.prefix = ip->ipaddr_v4;
+
+	nh.type = NEXTHOP_TYPE_IFINDEX;
+	nh.ifindex = ifp->ifindex;
+	nh.vrf_id = ifp->vrf->vrf_id;
+
+	rib_delete(AFI_IP, SAFI_UNICAST, ifp->vrf->vrf_id,
+		   ZEBRA_ROUTE_STATIC, 0, 0, (struct prefix *)&p, NULL, &nh,
+		   0, RT_TABLE_MAIN, 0, 1, false);
+
+	rib_update(RIB_UPDATE_OTHER, ZEBRA_ROUTE_ALL);
+
+	if (IS_ZEBRA_DEBUG_RIB)
+		zlog_debug("ARP: HOST route del %pI4/32 dev %s ifindex=%u",
+			   &p.prefix, ifp->name, ifp->ifindex);
+}
+
 void zebra_arp_neigh_add(struct interface *ifp, struct ipaddr *ip,
 			 struct ethaddr *mac, uint16_t ndm_state)
 {
@@ -172,6 +246,10 @@ void zebra_arp_neigh_add(struct interface *ifp, struct ipaddr *ip,
 	e->ndm_state = ndm_state;
 	e->static_entry = !!(ndm_state & NUD_PERMANENT);
 	e->last_update = monotime(NULL);
+	if (!e->host_route) {
+		zebra_arp_host_route_add(ifp, ip);
+		e->host_route = true;
+	}
 }
 
 void zebra_arp_neigh_del(struct interface *ifp, struct ipaddr *ip)
@@ -182,6 +260,8 @@ void zebra_arp_neigh_del(struct interface *ifp, struct ipaddr *ip)
 		return;
 	e = zebra_arp_find(ifp, ip);
 	if (e) {
+		if (e->host_route)
+			zebra_arp_host_route_del(ifp, ip);
 		RB_REMOVE(zebra_arp_rb, &zebra_arp_head, e);
 		XFREE(MTYPE_ZEBRA_ARP_ENT, e);
 	}
@@ -200,9 +280,62 @@ void zebra_arp_neigh_del_all(struct interface *ifp)
 	     e && e->ns_id == key.ns_id && e->ifindex == key.ifindex;
 	     e = next) {
 		next = RB_NEXT(zebra_arp_rb, e);
+		if (e->host_route)
+			zebra_arp_host_route_del(ifp, &e->ip);
 		RB_REMOVE(zebra_arp_rb, &zebra_arp_head, e);
 		XFREE(MTYPE_ZEBRA_ARP_ENT, e);
 	}
+}
+
+/*
+ * ARP frame from the HSL packet broker.
+ *
+ * The switch traps ARP to CPU; zebra's ARP module learns the sender as a
+ * dynamic neighbor.  zebra_neigh_add() updates the neighbor table and
+ * zebra_arp_neigh_add() publishes the /32 HOST route.
+ */
+void zebra_arp_rx_frame(struct interface *ifp, const uint8_t *frame,
+			size_t len)
+{
+	const uint8_t *arp;
+	struct ethaddr mac;
+	struct ipaddr ip;
+	struct in_addr spa;
+	uint16_t op;
+
+	if (!ifp || !frame || len < 14 + 28)
+		return;
+	if (ntohs(*(const uint16_t *)(frame + 12)) != ETH_P_ARP)
+		return;
+
+	arp = frame + 14;
+	if (ntohs(*(const uint16_t *)(arp)) != ARPHRD_ETHER)
+		return;
+	if (ntohs(*(const uint16_t *)(arp + 2)) != ETH_P_IP)
+		return;
+	if (arp[4] != ETH_ALEN || arp[5] != 4)
+		return;
+
+	op = ntohs(*(const uint16_t *)(arp + 6));
+	if (op != ARPOP_REQUEST && op != ARPOP_REPLY)
+		return;
+
+	memcpy(mac.octet, arp + 8, ETH_ALEN);
+	memcpy(&spa, arp + 14, sizeof(spa));
+	if (spa.s_addr == INADDR_ANY || IN_MULTICAST(ntohl(spa.s_addr)) ||
+	    spa.s_addr == INADDR_BROADCAST)
+		return;
+
+	memset(&ip, 0, sizeof(ip));
+	ip.ipa_type = IPADDR_V4;
+	ip.ipaddr_v4 = spa;
+
+	if (IS_ZEBRA_DEBUG_NEIGH)
+		zlog_debug("ARP: RX %s from %pI4 %pEA ifindex=%u",
+			   op == ARPOP_REQUEST ? "request" : "reply", &spa,
+			   &mac, ifp->ifindex);
+
+	zebra_neigh_add(ifp->vrf->vrf_id, ifp, &ip, &mac, NUD_REACHABLE);
 }
 
 /* -------------------------------------------------------------------------

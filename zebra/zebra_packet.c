@@ -21,6 +21,7 @@
 #include "zebra/debug.h"
 #include "zebra/interface.h"
 #include "zebra/zapi_msg.h"
+#include "zebra/zebra_arp.h"
 #include "zebra/zebra_packet.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zserv.h"
@@ -134,17 +135,25 @@ static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
 static void zebra_packet_arp_rx(const struct hsl_pkt_meta *meta,
 				const uint8_t *data, size_t len, void *cookie)
 {
-	/* ARP has two consumers: the kernel stack and arpd.  Inject one
-	 * copy into the kernel TAP and let the normal subscription path
-	 * deliver the other copy to arpd. */
+	struct interface *ifp;
+
+	/* ARP has two consumers: the kernel stack and zebra's internal ARP
+	 * module.  The kernel copy is injected through pkt-kernel; the zebra
+	 * copy updates the neighbor table and the /32 HOST route. */
 	(void)hsl_packet_linux_inject_kernel(data, len);
 	if (IS_ZEBRA_DEBUG_PACKET)
 		zlog_debug("packet: ARP kernel copy ifindex=%u len=%zu",
 			   meta->port_index, len);
-	if (IS_ZEBRA_DEBUG_PACKET)
-		zlog_debug("packet: ARP arpd copy ifindex=%u len=%zu",
-			   meta->port_index, len);
-	zebra_packet_hsl_rx(meta, data, len, cookie);
+
+	ifp = if_lookup_by_index(meta->port_index, VRF_DEFAULT);
+	if (ifp) {
+		zebra_arp_rx_frame(ifp, data, len);
+		if (IS_ZEBRA_DEBUG_PACKET)
+			zlog_debug("packet: ARP zebra-arp ifindex=%u len=%zu",
+				   meta->port_index, len);
+	}
+
+	(void)cookie;
 }
 
 static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,

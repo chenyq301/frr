@@ -29,6 +29,8 @@ void zebra_arp_neigh_add(struct interface *ifp, struct ipaddr *ip,
 			 struct ethaddr *mac, uint16_t ndm_state);
 void zebra_arp_neigh_del(struct interface *ifp, struct ipaddr *ip);
 void zebra_arp_neigh_del_all(struct interface *ifp);
+void zebra_arp_rx_frame(struct interface *ifp, const uint8_t *frame,
+			size_t len);
 
 /* CLI / dataplane helpers. */
 int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
