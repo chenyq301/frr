@@ -1,0 +1,198 @@
+HSL ACL/QoS unit test
+compiler: gcc
+hsl_sdk_ctc.c: In function ‘hsl_hsai_ext_acl_entry_add_fields’:
+hsl_sdk_ctc.c:813:71: warning: unused parameter ‘fields’ [-Wunused-parameter]
+  813 |                                       const struct hsl_ctc_field_key *fields,
+      |                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~
+hsl_sdk_ctc.c:815:78: warning: unused parameter ‘actions’ [-Wunused-parameter]
+  815 |                                       const struct hsl_ctc_acl_action_field *actions,
+      |                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~
+HSL ACL/QoS unit test
+debug mask=0xffffffff
+
+[ACL] IPv4 table / entries / binding
+  PASS  create IPv4 ACL table
+  PASS  install IPv4 ACL table
+  PASS  add IPv4 permit+stats rule
+  PASS  ACL entry id limited to HSAI range (0x00000001)
+  PASS  add IPv4 deny rule
+  PASS  add IPv4 policer+redirect rule
+  PASS  bind IPv4 ACL to p1
+  PASS  duplicate bind is idempotent
+
+[ACL] MAC table / EtherType / VLAN
+  PASS  create MAC ACL table
+  PASS  install MAC ACL table
+  PASS  add MAC rule with EtherType/VLAN
+  PASS  bind MAC ACL to p2
+
+[ACL] IPv6 table / bind (HSAI ipv6 port API)
+  PASS  create IPv6 ACL table
+  PASS  install IPv6 ACL table
+  PASS  add IPv6 deny rule
+  PASS  bind IPv6 ACL to p3
+  PASS  unbind IPv6 p3
+  PASS  destroy IPv6 table
+
+[ACL] HSAI color/priority action coverage
+  PASS  buffer color action entry
+  PASS  buffer color/priority action
+  PASS  install color/priority action entry
+  PASS  remove color/priority action entry
+
+[ACL] Dump / unbind / destroy
+  PASS  unbind p1
+  PASS  unbind p2
+  PASS  destroy IPv4 table
+  PASS  destroy MAC table
+
+[ACL] SDK failure injection
+  PASS  create failure-test table
+  PASS  install failure-test table
+  PASS  arm hsai_acl_entry_add failure
+  PASS  rule add propagates HSAI failure
+  PASS  destroy failure-test table
+
+[QoS] policer / shape / domain / sched / drop
+  PASS  create flow policer
+  PASS  set port shape
+  PASS  set queue shape (HSAI extension)
+  PASS  set domain 1
+  PASS  create DWRR scheduler
+  PASS  create SP scheduler
+  PASS  create WRED drop profile
+
+[QoS] port properties / queue map / queue sched / queue drop
+  PASS  set trust cos
+  PASS  set-cos 3
+  PASS  bind port policer
+  PASS  bind port shape
+  PASS  bind port domain
+  PASS  priority->queue map 0
+  PASS  priority->queue map 1
+  PASS  priority->queue map 2
+  PASS  priority->queue map 3
+  PASS  priority->queue map 4
+  PASS  priority->queue map 5
+  PASS  priority->queue map 6
+  PASS  priority->queue map 7
+  PASS  queue red 0
+  PASS  queue sched 0
+  PASS  queue drop 0
+  PASS  queue red 1
+  PASS  queue sched 1
+  PASS  queue drop 1
+  PASS  queue red 2
+  PASS  queue sched 2
+  PASS  queue drop 2
+  PASS  queue red 3
+  PASS  queue sched 3
+  PASS  queue drop 3
+  PASS  queue red 4
+  PASS  queue sched 4
+  PASS  queue drop 4
+  PASS  queue red 5
+  PASS  queue sched 5
+  PASS  queue drop 5
+  PASS  queue red 6
+  PASS  queue sched 6
+  PASS  queue drop 6
+  PASS  queue red 7
+  PASS  queue sched 7
+  PASS  queue drop 7
+
+[QoS] stats / dump / reference protection
+  PASS  HSAI queue shape getter
+  PASS  HSAI queue map getter
+  PASS  HSAI policer getter
+  PASS  query queue stats
+  PASS  queue stats returned data
+  PASS  query policer stats
+  PASS  policer delete blocked by refcnt
+  PASS  QoS fini clears policers
+
+[Summary] PASS=83 FAIL=0
+  PASS  unit test binary exit code 0
+  PASS  all C assertions passed
+  PASS  HSAI failure injection exercised
+  PASS  HSAI API reached: hsai_module_init
+  PASS  HSAI API reached: hsai_acl_module_init
+  PASS  HSAI API reached: hsai_acl_group_add
+  PASS  HSAI API reached: hsai_acl_group_install
+  PASS  HSAI API reached: hsai_acl_entry_add
+  PASS  HSAI API reached: hsai_acl_entry_uninstall
+  PASS  HSAI API reached: hsai_acl_entry_del
+  PASS  HSAI API reached: hsai_acl_entry_action_field_flow_policer_add
+  PASS  HSAI API reached: hsai_acl_entry_action_field_color_priority_add
+  PASS  HSAI API reached: hsai_acl_group_uninstall
+  PASS  HSAI API reached: hsai_acl_group_del
+  PASS  HSAI API reached: hsai_acl_group_node_search
+  PASS  HSAI API reached: hsai_acl_entry_node_search
+  PASS  HSAI API reached: hsai_acl_port_ipv4_enable
+  PASS  HSAI API reached: hsai_acl_port_ipv4_disable
+  PASS  HSAI API reached: hsai_acl_port_ipv6_enable
+  PASS  HSAI API reached: hsai_acl_port_ipv6_disable
+  PASS  HSAI API reached: hsai_ext_acl_entry_add_fields
+  PASS  HSAI API reached: hsai_ext_acl_entry_stats_add
+  PASS  HSAI API reached: hsai_ext_acl_entry_redirect_nh
+  PASS  HSAI API reached: hsai_qos_module_init
+  PASS  HSAI API reached: hsai_ext_qos_global_config_set
+  PASS  HSAI API reached: hsai_qos_flow_policer_add
+  PASS  HSAI API reached: hsai_ext_qos_port_policer_set
+  PASS  HSAI API reached: hsai_qos_port_shape_set
+  PASS  HSAI API reached: hsai_ext_qos_queue_shape_set
+  PASS  HSAI API reached: hsai_qos_domain_set
+  PASS  HSAI API reached: hsai_qos_queue_profile_add
+  PASS  HSAI API reached: hsai_qos_port_queue_profile_apply
+  PASS  HSAI API reached: hsai_qos_port_queue_schedule_shape_set
+  PASS  HSAI API reached: hsai_qos_queue_profile_set
+  PASS  HSAI API reached: hsai_qos_wred_profile_add
+  PASS  HSAI API reached: hsai_qos_port_queue_profile_unapply
+  PASS  HSAI API reached: hsai_qos_queue_profile_del
+  PASS  HSAI API reached: hsai_qos_port_queuen_map_add
+  PASS  HSAI API reached: hsai_ext_qos_port_trust_set
+  PASS  HSAI API reached: hsai_ext_qos_port_default_cos_set
+  PASS  HSAI API reached: hsai_qos_flow_policer_search
+  PASS  HSAI API reached: hsai_qos_port_shape_search
+  PASS  HSAI API reached: hsai_ext_qos_get_shape
+  PASS  HSAI API reached: hsai_qos_port_queue_search
+  PASS  HSAI API reached: hsai_ext_qos_get_sched
+  PASS  HSAI API reached: hsai_ext_qos_get_drop
+  PASS  HSAI API reached: hsai_ext_qos_get_domain_map
+  PASS  HSAI API reached: hsai_ext_qos_queue_stats_get
+  PASS  HSAI API reached: hsai_ext_qos_policer_stats_get
+  PASS  HSAI API reached: hsai_ext_qos_get_queue_map
+  PASS  HSAI API reached: hsai_ext_qos_get_policer
+  PASS  HSL API covered: hsl_acl_init
+  PASS  HSL API covered: hsl_acl_table_create
+  PASS  HSL API covered: hsl_acl_table_install
+  PASS  HSL API covered: hsl_acl_rule_add
+  PASS  HSL API covered: hsl_acl_bind
+  PASS  HSL API covered: hsl_acl_unbind
+  PASS  HSL API covered: hsl_acl_table_destroy
+  PASS  HSL API covered: hsl_acl_dump
+  PASS  HSL API covered: hsl_qos_init
+  PASS  HSL API covered: hsl_qos_fini
+  PASS  HSL API covered: hsl_qos_policer_create
+  PASS  HSL API covered: hsl_qos_policer_delete
+  PASS  HSL API covered: hsl_qos_policer_lookup
+  PASS  HSL API covered: hsl_qos_policer_stats
+  PASS  HSL API covered: hsl_qos_shape_set
+  PASS  HSL API covered: hsl_qos_domain_set
+  PASS  HSL API covered: hsl_qos_sched_set
+  PASS  HSL API covered: hsl_qos_drop_set
+  PASS  HSL API covered: hsl_qos_port_set_trust
+  PASS  HSL API covered: hsl_qos_port_set_cos
+  PASS  HSL API covered: hsl_qos_port_set_policer
+  PASS  HSL API covered: hsl_qos_port_set_shape
+  PASS  HSL API covered: hsl_qos_port_set_domain
+  PASS  HSL API covered: hsl_qos_port_set_queue_map
+  PASS  HSL API covered: hsl_qos_port_set_queue_red
+  PASS  HSL API covered: hsl_qos_port_set_queue_sched
+  PASS  HSL API covered: hsl_qos_port_set_queue_drop
+  PASS  HSL API covered: hsl_qos_port_stats
+  PASS  HSL API covered: hsl_qos_dump
+  PASS  HSL API covered: hsl_debug_set
+
+Result: PASS=81 FAIL=0
+Artifacts: ./artifacts

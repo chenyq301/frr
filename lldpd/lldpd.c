@@ -190,6 +190,8 @@ bool lldpd_if_eligible(const char *ifname)
 		return false;
 	if (!strncmp(ifname, "dummy", 5))
 		return false;
+	if (!strncmp(ifname, "pkt-", 4))
+		return false;
 	return true;
 }
 

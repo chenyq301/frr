@@ -132,6 +132,7 @@ lib_libfrr_la_SOURCES = \
 	lib/yang_translator.c \
 	lib/yang_wrappers.c \
 	lib/zclient.c \
+	lib/packet_broker.c \
 	lib/zlog.c \
 	lib/zlog_5424.c \
 	lib/zlog_5424_cli.c \
@@ -332,6 +333,7 @@ nobase_pkginclude_HEADERS += \
 	lib/zlog_recirculate.h \
 	lib/zlog_targets.h \
 	lib/pbr.h \
+	lib/packet_broker.h \
 	lib/tc.h \
 	lib/routing_nb.h \
 	\

@@ -189,7 +189,9 @@ uint16_t dot1x_session_count(struct dot1x_port *port);
 void dot1x_port_update_state(struct dot1x_port *port);
 
 /* PAE / EAPOL / EAP */
+extern bool dot1x_broker_active;
 int dot1x_eapol_init(struct event_loop *loop);
+void dot1x_eapol_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len);
 void dot1x_eapol_fini(void);
 int dot1x_eapol_send(struct dot1x_port *port, const struct ethaddr *dst,
 		     const void *data, size_t len);

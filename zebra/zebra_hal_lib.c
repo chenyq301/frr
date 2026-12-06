@@ -9,6 +9,7 @@
 
 #include "hsl/hsl_acl.h"
 #include "hsl/hsl_lag.h"
+#include "hsl/hsl_mirror.h"
 #include "hsl/hsl_qos.h"
 #include "zebra/zebra_hal_lib.h"
 #include "zebra/zebra_switch_acl_hal.h"
@@ -132,6 +133,7 @@ void zebra_hal_lib_init(void)
 	hsl_acl_init();
 	hsl_qos_init();
 	hsl_lag_init();
+	hsl_mirror_init();
 }
 
 void zebra_hal_lib_fini(void)
@@ -139,6 +141,7 @@ void zebra_hal_lib_fini(void)
 	hsl_acl_fini();
 	hsl_qos_fini();
 	hsl_lag_fini();
+	hsl_mirror_fini();
 }
 
 static uint8_t hsl_acl_hw_class_id(uint16_t zebra_class)

@@ -14,6 +14,7 @@
 
 #include "zebra/interface.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_hal_if.h"
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch.h"
@@ -484,6 +485,7 @@ void zebra_switch_if_init(struct interface *ifp, struct zebra_if *zif)
 	if (zebra_switch_svi_parse(ifp->name, &vlan_id)) {
 		zebra_switch_vlan_members_string(vlan_id, members,
 						 sizeof(members));
+		(void)zebra_hal_if_svi_create(ifp, vlan_id);
 		zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_CREATE, ifp,
 					   vlan_id, members);
 	}
@@ -493,9 +495,11 @@ void zebra_switch_if_fini(struct interface *ifp, struct zebra_if *zif)
 {
 	uint16_t vlan_id;
 
-	if (zebra_switch_svi_parse(ifp->name, &vlan_id))
+	if (zebra_switch_svi_parse(ifp->name, &vlan_id)) {
+		(void)zebra_hal_if_svi_delete(ifp, vlan_id);
 		zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_DELETE, ifp,
 					   vlan_id, NULL);
+	}
 
 	zebra_switchport_fini(&zif->switchport);
 }

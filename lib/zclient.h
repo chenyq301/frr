@@ -249,6 +249,10 @@ typedef enum {
 	ZEBRA_DOT1X_SESSION,
 	ZEBRA_DOT1X_VLAN,
 	ZEBRA_DOT1X_ACL,
+	ZEBRA_PACKET_SUBSCRIBE,
+	ZEBRA_PACKET_UNSUBSCRIBE,
+	ZEBRA_PACKET_RX,
+	ZEBRA_PACKET_TX,
 } zebra_message_types_t;
 /* Zebra message types. Please update the corresponding
  * command_types array with any changes!

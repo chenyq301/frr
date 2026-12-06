@@ -12,6 +12,7 @@
 #include "hook.h"
 #include "if.h"
 #include "log.h"
+#include "packet_broker.h"
 #include "stream.h"
 #include "vrf.h"
 #include "zclient.h"
@@ -147,10 +148,38 @@ void mstpd_sync_vlan_map(void)
 	}
 }
 
+static int mstpd_packet_rx(ZAPI_CALLBACK_ARGS)
+{
+	uint8_t frame[2048];
+	struct zapi_packet_rx rx;
+
+	if (zapi_packet_rx_decode(zclient->ibuf, &rx, frame, sizeof(frame)) <
+	    0) {
+		zlog_warn("mstpd: malformed packet RX message");
+		return -1;
+	}
+	if (rx.cls != ZAPI_PKT_CLASS_BPDU)
+		return 0;
+
+	mstpd_broker_active = true;
+	mstpd_bpdu_rx(rx.ifindex, frame, rx.len);
+	return 0;
+}
+
+static zclient_handler *const mstpd_handlers[] = {
+	[ZEBRA_PACKET_RX] = mstpd_packet_rx,
+};
+
 void mstpd_zebra_connected(struct zclient *zclient)
 {
+	struct zapi_packet_sub sub = {
+		.version = ZAPI_PACKET_VERSION,
+		.cls = ZAPI_PKT_CLASS_BPDU,
+	};
+
 	zlog_info("mstpd: connected to zebra");
 	zclient_send_reg_requests(zclient, VRF_DEFAULT);
+	(void)zapi_packet_subscribe_send(zclient, &sub);
 	mstpd_sync_vlan_map();
 	mstpd_force_sync = true;
 	for (struct mstpd_port_cfg *port = mstpd_ports; port;
@@ -214,7 +243,9 @@ static int mstpd_ifp_unreal(struct interface *ifp)
 
 void mstpd_zebra_init(void)
 {
-	mstpd_zclient = zclient_new(master, &zclient_options_default, NULL, 0);
+	mstpd_zclient = zclient_new(master, &zclient_options_default,
+				    mstpd_handlers,
+				    array_size(mstpd_handlers));
 	if (!mstpd_zclient) {
 		zlog_err("mstpd: failed to create zebra client");
 		return;

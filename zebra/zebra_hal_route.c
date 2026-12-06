@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Zebra HAL route/host adapter and host-mock test CLI.
+ */
+
+#include <zebra.h>
+
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "command.h"
+#include "if.h"
+#include "log.h"
+#include "prefix.h"
+#include "vty.h"
+
+#include "hsl/hsl_route.h"
+#include "zebra/zebra_hal_route.h"
+
+static bool hal_route_inited;
+
+static int parse_ipv4(const char *str, uint32_t *ip)
+{
+	struct in_addr a;
+
+	if (!str || inet_pton(AF_INET, str, &a) != 1)
+		return -1;
+	*ip = a.s_addr;
+	return 0;
+}
+
+static int parse_mac(const char *str, uint8_t mac[6])
+{
+	unsigned int b[6];
+	char tail;
+
+	if (!str)
+		return -1;
+	if (sscanf(str, "%x:%x:%x:%x:%x:%x%c", &b[0], &b[1], &b[2], &b[3],
+		   &b[4], &b[5], &tail) != 6)
+		return -1;
+	for (int i = 0; i < 6; i++) {
+		if (b[i] > 0xff)
+			return -1;
+		mac[i] = (uint8_t)b[i];
+	}
+	return 0;
+}
+
+static int parse_prefix4(const char *str, uint32_t *prefix, uint8_t *len)
+{
+	char buf[64];
+	char *slash;
+	struct in_addr a;
+	unsigned long l;
+
+	if (!str)
+		return -1;
+	snprintf(buf, sizeof(buf), "%s", str);
+	slash = strchr(buf, '/');
+	if (!slash)
+		return -1;
+	*slash = '\0';
+	if (inet_pton(AF_INET, buf, &a) != 1)
+		return -1;
+	l = strtoul(slash + 1, NULL, 10);
+	if (l > 32)
+		return -1;
+	*prefix = a.s_addr;
+	*len = (uint8_t)l;
+	if (*len < 32)
+		*prefix &= htonl(0xffffffffu << (32 - *len));
+	return 0;
+}
+
+static int parse_u32(const char *str, uint32_t *value)
+{
+	char *end = NULL;
+	unsigned long v;
+
+	if (!str)
+		return -1;
+	v = strtoul(str, &end, 0);
+	if (!end || *end)
+		return -1;
+	*value = (uint32_t)v;
+	return 0;
+}
+
+static void show_host_cb(const struct hsl_host_entry *h, void *arg)
+{
+	struct vty *vty = arg;
+	char ip[INET_ADDRSTRLEN];
+	char mac[32];
+	char fdb[32];
+
+	hsl_ipv4_str(h->key.ip, ip, sizeof(ip));
+	hsl_mac_str(h->mac, mac, sizeof(mac));
+	if (h->fdb_seen)
+		snprintf(fdb, sizeof(fdb), "%u", h->fdb_gport);
+	else
+		snprintf(fdb, sizeof(fdb), "-");
+
+	vty_out(vty, "%-3u %-15s %-17s %-5u %-8u %-10s %-7s %-5u %s\n",
+		h->key.vrf_id, ip, mac, h->key.vlan, h->gport,
+		hsl_host_state_str(h->state), "static", h->refcnt, fdb);
+}
+
+static void show_route_cb(const struct hsl_route_entry *r, void *arg)
+{
+	struct vty *vty = arg;
+	char pfx[INET_ADDRSTRLEN];
+	char nh[INET_ADDRSTRLEN];
+
+	hsl_ipv4_str(r->prefix, pfx, sizeof(pfx));
+	hsl_ipv4_str(r->nh_ip, nh, sizeof(nh));
+
+	vty_out(vty, "%-3u %-15s/%-2u %-10s %-10s %-15s %-8llu\n",
+		r->vrf_id, pfx, r->prefix_len, hsl_route_type_str(r->type),
+		hsl_route_state_str(r->state), nh,
+		(unsigned long long)r->updates);
+}
+
+static void show_fdb_cb(const struct hsl_fdb_entry *f, void *arg)
+{
+	struct vty *vty = arg;
+	char mac[32];
+
+	hsl_mac_str(f->mac, mac, sizeof(mac));
+	vty_out(vty, "%-5u %-17s %-10u %llu\n", f->vlan, mac, f->gport,
+		(unsigned long long)f->updates);
+}
+
+static void show_route_summary(struct vty *vty)
+{
+	const struct hsl_route_stats *s = hsl_route_get_stats();
+
+	vty_out(vty, "HAL-ROUTE summary\n");
+	vty_out(vty, "  hosts: %u\n", s->hosts);
+	vty_out(vty, "  host_routes: %u\n", s->host_routes);
+	vty_out(vty, "  routes: %u\n", s->routes);
+	vty_out(vty, "  fdb_entries: %u\n", s->fdb_entries);
+	vty_out(vty, "  host_adds: %llu\n",
+		(unsigned long long)s->host_adds);
+	vty_out(vty, "  host_updates: %llu\n",
+		(unsigned long long)s->host_updates);
+	vty_out(vty, "  host_dels: %llu\n",
+		(unsigned long long)s->host_dels);
+	vty_out(vty, "  route_adds: %llu\n",
+		(unsigned long long)s->route_adds);
+	vty_out(vty, "  route_updates: %llu\n",
+		(unsigned long long)s->route_updates);
+	vty_out(vty, "  route_dels: %llu\n",
+		(unsigned long long)s->route_dels);
+	vty_out(vty, "  host_route_adds: %llu\n",
+		(unsigned long long)s->host_route_adds);
+	vty_out(vty, "  host_route_updates: %llu\n",
+		(unsigned long long)s->host_route_updates);
+	vty_out(vty, "  fdb_updates: %llu\n",
+		(unsigned long long)s->fdb_updates);
+	vty_out(vty, "  errors: %llu\n", (unsigned long long)s->errors);
+}
+
+/* -------------------------------------------------------------------------
+ * show commands
+ * ------------------------------------------------------------------------- */
+
+DEFUN(show_hal_route, show_hal_route_cmd, "show hal route [summary]",
+      SHOW_STR
+      "HAL\n"
+      "Route/FIB objects\n"
+      "Summary only\n")
+{
+	if (argc > 3 && !strcmp(argv[3]->arg, "summary")) {
+		show_route_summary(vty);
+		return CMD_SUCCESS;
+	}
+
+	vty_out(vty, "%-3s %-16s %-10s %-10s %-15s %s\n", "VRF", "Prefix",
+		"Type", "State", "NextHop", "Updates");
+	hsl_route_walk(show_route_cb, vty);
+	return CMD_SUCCESS;
+}
+
+DEFUN(show_hal_host, show_hal_host_cmd, "show hal host",
+      SHOW_STR
+      "HAL\n"
+      "Host/ARP objects\n")
+{
+	vty_out(vty, "%-3s %-15s %-17s %-5s %-8s %-10s %-7s %-5s %s\n",
+		"VRF", "IP", "MAC", "VLAN", "gport", "State", "Source",
+		"Ref", "FDB");
+	hsl_host_walk(show_host_cb, vty);
+	return CMD_SUCCESS;
+}
+
+DEFUN(show_hal_fdb, show_hal_fdb_cmd, "show hal fdb",
+      SHOW_STR
+      "HAL\n"
+      "FDB observation table\n")
+{
+	vty_out(vty, "%-5s %-17s %-10s %s\n", "VLAN", "MAC", "gport",
+		"Updates");
+	hsl_fdb_walk(show_fdb_cb, vty);
+	return CMD_SUCCESS;
+}
+
+/* -------------------------------------------------------------------------
+ * test/injection commands
+ * ------------------------------------------------------------------------- */
+
+DEFUN(hal_host_add, hal_host_add_cmd,
+      "hal host add A.B.C.D WORD [vlan (1-4094)]",
+      "HAL test commands\n"
+      "Host/ARP object\n"
+      "Add host\n"
+      "Host IP address\n"
+      "MAC address\n"
+      "SVI VLAN\n"
+      "VLAN id\n")
+{
+	struct hsl_host_key key = {};
+	uint8_t mac[6];
+	uint32_t ip;
+
+	if (parse_ipv4(argv[3]->arg, &ip) || parse_mac(argv[4]->arg, mac)) {
+		vty_out(vty, "%% invalid host IP or MAC\n");
+		return CMD_WARNING;
+	}
+	key.vrf_id = 0;
+	key.vlan = 10;
+	key.ip = ip;
+	if (argc > 6)
+		key.vlan = (uint16_t)strtoul(argv[6]->arg, NULL, 10);
+
+	if (hsl_host_add(&key, mac, HSL_HOST_SRC_STATIC,
+			 HSL_HOST_F_STATIC | HSL_HOST_F_HOST_ROUTE) !=
+	    HSL_OK) {
+		vty_out(vty, "%% host add failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "host add ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_host_update, hal_host_update_cmd,
+      "hal host update A.B.C.D WORD",
+      "HAL test commands\n"
+      "Host/ARP object\n"
+      "Update host\n"
+      "Host IP address\n"
+      "MAC address\n")
+{
+	struct hsl_host_key key = {};
+	struct hsl_host_entry *host;
+	uint8_t mac[6];
+	uint32_t ip;
+
+	if (parse_ipv4(argv[3]->arg, &ip) || parse_mac(argv[4]->arg, mac)) {
+		vty_out(vty, "%% invalid host IP or MAC\n");
+		return CMD_WARNING;
+	}
+	host = hsl_host_find(0, ip);
+	if (host)
+		key = host->key;
+	else {
+		key.vrf_id = 0;
+		key.vlan = 10;
+		key.ip = ip;
+	}
+	if (hsl_host_update(&key, mac, HSL_HOST_F_STATIC |
+					    HSL_HOST_F_HOST_ROUTE) != HSL_OK) {
+		vty_out(vty, "%% host update failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "host update ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_host_del, hal_host_del_cmd, "hal host del A.B.C.D",
+      "HAL test commands\n"
+      "Host/ARP object\n"
+      "Delete host\n"
+      "Host IP address\n")
+{
+	struct hsl_host_key key = {};
+	uint32_t ip;
+
+	if (parse_ipv4(argv[3]->arg, &ip)) {
+		vty_out(vty, "%% invalid host IP\n");
+		return CMD_WARNING;
+	}
+	key.vrf_id = 0;
+	key.ip = ip;
+	if (hsl_host_del(&key) != HSL_OK) {
+		vty_out(vty, "%% host delete failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "host del ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_fdb_update, hal_fdb_update_cmd,
+      "hal fdb update (1-4094) WORD WORD",
+      "HAL test commands\n"
+      "FDB observation\n"
+      "Update FDB entry and refresh matching hosts\n"
+      "VLAN id\n"
+      "MAC address\n"
+      "Physical gport\n")
+{
+	uint8_t mac[6];
+	uint32_t gport;
+	uint16_t vlan = (uint16_t)strtoul(argv[3]->arg, NULL, 10);
+
+	if (parse_mac(argv[4]->arg, mac) || parse_u32(argv[5]->arg, &gport)) {
+		vty_out(vty, "%% invalid MAC or gport\n");
+		return CMD_WARNING;
+	}
+	if (hsl_fdb_update(vlan, mac, gport, true) != HSL_OK) {
+		vty_out(vty, "%% fdb update failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "fdb update ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_fdb_del, hal_fdb_del_cmd, "hal fdb del (1-4094) WORD",
+      "HAL test commands\n"
+      "FDB observation\n"
+      "Delete FDB entry\n"
+      "VLAN id\n"
+      "MAC address\n")
+{
+	uint8_t mac[6];
+	uint16_t vlan = (uint16_t)strtoul(argv[3]->arg, NULL, 10);
+
+	if (parse_mac(argv[4]->arg, mac)) {
+		vty_out(vty, "%% invalid MAC\n");
+		return CMD_WARNING;
+	}
+	if (hsl_fdb_del(vlan, mac) != HSL_OK) {
+		vty_out(vty, "%% fdb delete failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "fdb del ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_route_add, hal_route_add_cmd,
+      "hal route add A.B.C.D/M via A.B.C.D",
+      "HAL test commands\n"
+      "Route/FIB object\n"
+      "Add route\n"
+      "Destination prefix\n"
+      "Next-hop\n"
+      "Next-hop IP\n")
+{
+	uint32_t prefix, nh;
+	uint8_t len;
+
+	if (parse_prefix4(argv[3]->arg, &prefix, &len) ||
+	    parse_ipv4(argv[5]->arg, &nh)) {
+		vty_out(vty, "%% invalid prefix or next-hop\n");
+		return CMD_WARNING;
+	}
+	if (hsl_route_add(0, prefix, len, nh, HSL_ROUTE_STATIC, 0) !=
+	    HSL_OK) {
+		vty_out(vty, "%% route add failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "route add ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_route_del, hal_route_del_cmd, "hal route del A.B.C.D/M",
+      "HAL test commands\n"
+      "Route/FIB object\n"
+      "Delete route\n"
+      "Destination prefix\n")
+{
+	uint32_t prefix;
+	uint8_t len;
+
+	if (parse_prefix4(argv[3]->arg, &prefix, &len)) {
+		vty_out(vty, "%% invalid prefix\n");
+		return CMD_WARNING;
+	}
+	if (hsl_route_del(0, prefix, len) != HSL_OK) {
+		vty_out(vty, "%% route delete failed\n");
+		return CMD_WARNING;
+	}
+	vty_out(vty, "route del ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_route_bulk_add, hal_route_bulk_add_cmd,
+      "hal route bulk add (1-10000) A.B.C.D/M via A.B.C.D",
+      "HAL test commands\n"
+      "Route/FIB object\n"
+      "Bulk operation\n"
+      "Add routes\n"
+      "Number of routes\n"
+      "Base prefix\n"
+      "Next-hop\n"
+      "Next-hop IP\n")
+{
+	uint32_t count, prefix, nh;
+	uint8_t len;
+	int ret;
+
+	count = (uint32_t)strtoul(argv[4]->arg, NULL, 10);
+	if (parse_prefix4(argv[5]->arg, &prefix, &len) ||
+	    parse_ipv4(argv[7]->arg, &nh)) {
+		vty_out(vty, "%% invalid prefix or next-hop\n");
+		return CMD_WARNING;
+	}
+	ret = hsl_route_bulk_add(0, prefix, len, count, nh);
+	if (ret != HSL_OK) {
+		vty_out(vty, "%% bulk add stopped: %s\n",
+			hsl_status_str(ret));
+		return CMD_WARNING;
+	}
+	vty_out(vty, "route bulk add ok count=%u\n", count);
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_route_bulk_update, hal_route_bulk_update_cmd,
+      "hal route bulk update via A.B.C.D",
+      "HAL test commands\n"
+      "Route/FIB object\n"
+      "Bulk operation\n"
+      "Update routes\n"
+      "Next-hop\n"
+      "Next-hop IP\n")
+{
+	uint32_t nh;
+
+	if (parse_ipv4(argv[5]->arg, &nh)) {
+		vty_out(vty, "%% invalid next-hop\n");
+		return CMD_WARNING;
+	}
+	(void)hsl_route_bulk_update(0, nh);
+	vty_out(vty, "route bulk update ok\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(hal_route_clear, hal_route_clear_cmd, "hal route clear",
+      "HAL test commands\n"
+      "Route/FIB object\n"
+      "Clear all host/route/fdb objects\n")
+{
+	hsl_route_clear();
+	vty_out(vty, "route clear ok\n");
+	return CMD_SUCCESS;
+}
+
+/* -------------------------------------------------------------------------
+ * Init / RIB hooks
+ * ------------------------------------------------------------------------- */
+
+void zebra_hal_route_init(void)
+{
+	if (hal_route_inited)
+		return;
+
+	hsl_route_init();
+	hal_route_inited = true;
+
+	install_element(VIEW_NODE, &show_hal_route_cmd);
+	install_element(VIEW_NODE, &show_hal_host_cmd);
+	install_element(VIEW_NODE, &show_hal_fdb_cmd);
+
+	install_element(ENABLE_NODE, &hal_host_add_cmd);
+	install_element(ENABLE_NODE, &hal_host_update_cmd);
+	install_element(ENABLE_NODE, &hal_host_del_cmd);
+	install_element(ENABLE_NODE, &hal_fdb_update_cmd);
+	install_element(ENABLE_NODE, &hal_fdb_del_cmd);
+	install_element(ENABLE_NODE, &hal_route_add_cmd);
+	install_element(ENABLE_NODE, &hal_route_del_cmd);
+	install_element(ENABLE_NODE, &hal_route_bulk_add_cmd);
+	install_element(ENABLE_NODE, &hal_route_bulk_update_cmd);
+	install_element(ENABLE_NODE, &hal_route_clear_cmd);
+
+	zlog_info("HAL-ROUTE: initialized");
+}
+
+void zebra_hal_route_fini(void)
+{
+	if (!hal_route_inited)
+		return;
+	hsl_route_fini();
+	hal_route_inited = false;
+}
+
+void zebra_hal_route_install(struct route_node *rn, struct route_entry *re,
+			     struct route_entry *old)
+{
+	(void)rn;
+	(void)re;
+	(void)old;
+	/* Reserved for the zebra RIB integration. */
+}
+
+void zebra_hal_route_uninstall(struct route_node *rn,
+			       struct route_entry *re)
+{
+	(void)rn;
+	(void)re;
+	/* Reserved for the zebra RIB integration. */
+}

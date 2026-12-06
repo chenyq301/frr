@@ -1,0 +1,416 @@
+HSL-DEBUG: ACL init
+HSL-DEBUG: HSAI init: hsai_module_init() (zebra HSL LIB mode; adapter process initializes itself)
+HSL-DEBUG: HSAI-API hsai_module_init ret=0 (simulated success)
+HSL-DEBUG: ACL HSAI init (hsai_module_init already initialized ACL)
+HSL-DEBUG: HSAI-API hsai_acl_module_init ret=0 (simulated success)
+HSL-DEBUG: QoS init
+HSL-DEBUG: QoS HSAI init (hsai_module_init already initialized QoS)
+HSL-DEBUG: HSAI-API hsai_qos_module_init ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=0 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=2 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=1 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=3 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=4 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group add: group=125 key_type=1 dir=0 class=10 prio=0
+HSL-DEBUG: HSAI-API hsai_acl_group_add ret=0 (simulated success)
+HSL-DEBUG: ACL table create: name=ACL-IP table=1 group=125 class=10 key=IPV4 tcam=L3 dir=0 prio=0
+HSL-DEBUG: HSAI ACL group install (idempotent): group=125 class=10
+HSL-DEBUG: HSAI-API hsai_acl_group_install ret=0 (simulated success)
+HSL-DEBUG: ACL table install: table=1 group=125
+HSL-DEBUG: HSAI ACL group search: 125
+HSL-DEBUG: HSAI-API hsai_acl_group_node_search ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group entry walk: group=125
+HSL-DEBUG: HSAI-API hsai_acl_entry_node_search ret=0 (simulated success)
+HSL-DEBUG: ACL entry buffer: group=125 entry=0x00000001 key_type=1 mode=1
+HSL-DEBUG: ACL key buffer: entry=0x00000001 field=7 data=0x2010a0a mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000001 field=8 data=0x3010a0a mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000001 field=9 data=0x6 mask=0xff
+HSL-DEBUG: ACL key buffer: entry=0x00000001 field=11 data=0x4d2 mask=0xffff
+HSL-DEBUG: ACL key buffer: entry=0x00000001 field=12 data=0x50 mask=0xffff
+HSL-DEBUG: ACL action buffer: entry=0x00000001 action=4 data0=0x64 data1=0x0
+HSL-DEBUG: ACL priority buffer: entry=0x00000001 hw_prio=0x7ffffff5 hsai_prio=0x0000000a
+HSL-DEBUG: HSAI ACL entry add: group=125 entry=0x00000001 key_type=1 fields=5 hsai_prio=0x0000000a
+HSL-DEBUG: HSAI-API hsai_acl_entry_add ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT ACL stats action: entry=0x00000001 stats=100
+HSL-DEBUG: HSAI-API hsai_ext_acl_entry_stats_add ret=0 (simulated success)
+HSL-DEBUG: ACL rule add: table=1 group=125 entry=0x00000001 seq=10 hw_prio=0x7ffffff5 discard=0 policer=0 redirect=0 stats=1
+HSL-DEBUG: ACL entry buffer: group=125 entry=0x00000002 key_type=1 mode=1
+HSL-DEBUG: ACL key buffer: entry=0x00000002 field=7 data=0x2010a0a mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000002 field=8 data=0x3010a0a mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000002 field=9 data=0x6 mask=0xff
+HSL-DEBUG: ACL key buffer: entry=0x00000002 field=11 data=0x4d2 mask=0xffff
+HSL-DEBUG: ACL key buffer: entry=0x00000002 field=12 data=0x50 mask=0xffff
+HSL-DEBUG: ACL action buffer: entry=0x00000002 action=0 data0=0x0 data1=0x0
+HSL-DEBUG: ACL priority buffer: entry=0x00000002 hw_prio=0x7fffffeb hsai_prio=0x00000014
+HSL-DEBUG: HSAI ACL entry add: group=125 entry=0x00000002 key_type=1 fields=5 hsai_prio=0x00000014
+HSL-DEBUG: HSAI-API hsai_acl_entry_add ret=0 (simulated success)
+HSL-DEBUG: ACL rule add: table=1 group=125 entry=0x00000002 seq=20 hw_prio=0x7fffffeb discard=1 policer=0 redirect=0 stats=0
+HSL-DEBUG: ACL entry buffer: group=125 entry=0x00000003 key_type=1 mode=1
+HSL-DEBUG: ACL key buffer: entry=0x00000003 field=7 data=0x2010a0a mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000003 field=8 data=0x3010a0a mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000003 field=9 data=0x6 mask=0xff
+HSL-DEBUG: ACL key buffer: entry=0x00000003 field=11 data=0x4d2 mask=0xffff
+HSL-DEBUG: ACL key buffer: entry=0x00000003 field=12 data=0x50 mask=0xffff
+HSL-DEBUG: ACL action buffer: entry=0x00000003 action=1 data0=0x1 data1=0x0
+HSL-DEBUG: ACL action buffer: entry=0x00000003 action=2 data0=0x5 data1=0x0
+HSL-DEBUG: ACL priority buffer: entry=0x00000003 hw_prio=0x7fffffe1 hsai_prio=0x0000001e
+HSL-DEBUG: HSAI ACL entry add: group=125 entry=0x00000003 key_type=1 fields=5 hsai_prio=0x0000001e
+HSL-DEBUG: HSAI-API hsai_acl_entry_add ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL policer action: entry=0x00000003 policer=1
+HSL-DEBUG: HSAI-API hsai_acl_entry_action_field_flow_policer_add ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT ACL redirect-nh: entry=0x00000003 nh=5
+HSL-DEBUG: HSAI-API hsai_ext_acl_entry_redirect_nh ret=0 (simulated success)
+HSL-DEBUG: ACL rule add: table=1 group=125 entry=0x00000003 seq=30 hw_prio=0x7fffffe1 discard=0 policer=1 redirect=1 stats=0
+HSL-DEBUG: HSAI port ACL enable: port_index=1 gport=1 dir=0 class=10 key_type=1
+HSL-DEBUG: HSAI-API hsai_acl_port_ipv4_enable ret=0 (simulated success)
+HSL-DEBUG: ACL bind: if=p1 gport=1 dir=0 table=1 group=125 class=10 refcnt=1
+HSL-DEBUG: ACL bind: if=p1 dir=0 table=1 already bound
+HSL-DEBUG: HSAI ACL group add: group=126 key_type=0 dir=0 class=11 prio=1
+HSL-DEBUG: HSAI-API hsai_acl_group_add ret=0 (simulated success)
+HSL-DEBUG: ACL table create: name=ACL-MAC table=2 group=126 class=11 key=MAC tcam=L2 dir=0 prio=1
+HSL-DEBUG: HSAI ACL group install (idempotent): group=126 class=11
+HSL-DEBUG: HSAI-API hsai_acl_group_install ret=0 (simulated success)
+HSL-DEBUG: ACL table install: table=2 group=126
+HSL-DEBUG: HSAI ACL group search: 126
+HSL-DEBUG: HSAI-API hsai_acl_group_node_search ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group entry walk: group=126
+HSL-DEBUG: HSAI-API hsai_acl_entry_node_search ret=0 (simulated success)
+HSL-DEBUG: ACL entry buffer: group=126 entry=0x00000004 key_type=0 mode=1
+HSL-DEBUG: ACL key buffer: entry=0x00000004 field=0 data=0x33221100 mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000004 field=1 data=0x99887766 mask=0xffffffff
+HSL-DEBUG: ACL key buffer: entry=0x00000004 field=3 data=0xa mask=0xfff
+HSL-DEBUG: ACL key buffer: entry=0x00000004 field=2 data=0x800 mask=0xffff
+HSL-DEBUG: ACL action buffer: entry=0x00000004 action=4 data0=0x65 data1=0x0
+HSL-DEBUG: ACL priority buffer: entry=0x00000004 hw_prio=0x7ffffff5 hsai_prio=0x0000000a
+HSL-DEBUG: HSAI EXT ACL entry add fields: group=126 entry=0x00000004 fields=4 actions=1
+HSL-DEBUG: HSAI-API hsai_ext_acl_entry_add_fields ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT ACL stats action: entry=0x00000004 stats=101
+HSL-DEBUG: HSAI-API hsai_ext_acl_entry_stats_add ret=0 (simulated success)
+HSL-DEBUG: ACL rule add: table=2 group=126 entry=0x00000004 seq=10 hw_prio=0x7ffffff5 discard=0 policer=0 redirect=0 stats=1
+HSL-DEBUG: HSAI port ACL enable: port_index=2 gport=2 dir=0 class=11 key_type=0
+HSL-DEBUG: HSAI-API hsai_acl_port_ipv4_enable ret=0 (simulated success)
+HSL-DEBUG: ACL bind: if=p2 gport=2 dir=0 table=2 group=126 class=11 refcnt=1
+HSL-DEBUG: HSAI ACL group add: group=127 key_type=3 dir=0 class=12 prio=2
+HSL-DEBUG: HSAI-API hsai_acl_group_add ret=0 (simulated success)
+HSL-DEBUG: ACL table create: name=ACL-IP6 table=3 group=127 class=12 key=IPV6 tcam=L3 dir=0 prio=2
+HSL-DEBUG: HSAI ACL group install (idempotent): group=127 class=12
+HSL-DEBUG: HSAI-API hsai_acl_group_install ret=0 (simulated success)
+HSL-DEBUG: ACL table install: table=3 group=127
+HSL-DEBUG: HSAI ACL group search: 127
+HSL-DEBUG: HSAI-API hsai_acl_group_node_search ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group entry walk: group=127
+HSL-DEBUG: HSAI-API hsai_acl_entry_node_search ret=0 (simulated success)
+HSL-DEBUG: ACL entry buffer: group=127 entry=0x00000005 key_type=3 mode=1
+HSL-DEBUG: ACL action buffer: entry=0x00000005 action=0 data0=0x0 data1=0x0
+HSL-DEBUG: ACL priority buffer: entry=0x00000005 hw_prio=0x7ffffff5 hsai_prio=0x0000000a
+HSL-DEBUG: HSAI ACL entry add: group=127 entry=0x00000005 key_type=3 fields=0 hsai_prio=0x0000000a
+HSL-DEBUG: HSAI-API hsai_acl_entry_add ret=0 (simulated success)
+HSL-DEBUG: ACL rule add: table=3 group=127 entry=0x00000005 seq=10 hw_prio=0x7ffffff5 discard=1 policer=0 redirect=0 stats=0
+HSL-DEBUG: HSAI port ACL enable: port_index=3 gport=3 dir=0 class=12 key_type=3
+HSL-DEBUG: HSAI-API hsai_acl_port_ipv6_enable ret=0 (simulated success)
+HSL-DEBUG: ACL bind: if=p3 gport=3 dir=0 table=3 group=127 class=12 refcnt=1
+HSL-DEBUG: HSAI port ACL disable: port_index=3 gport=3 dir=0 class=12 key_type=3
+HSL-DEBUG: HSAI-API hsai_acl_port_ipv6_disable ret=0 (simulated success)
+HSL-DEBUG: ACL unbind: if=p3 dir=0 table=3 refcnt=0
+HSL-DEBUG: HSAI ACL entry uninstall: 0x00000005
+HSL-DEBUG: HSAI-API hsai_acl_entry_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x00000005
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: ACL rule del: table=3 group=127 entry=0x00000005 seq=10
+HSL-DEBUG: HSAI ACL group uninstall: 127
+HSL-DEBUG: HSAI-API hsai_acl_group_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group del: 127
+HSL-DEBUG: HSAI-API hsai_acl_group_del ret=0 (simulated success)
+HSL-DEBUG: ACL table destroy: name=ACL-IP6 table=3 group=127
+HSL-DEBUG: ACL entry buffer: group=125 entry=0x0000fffe key_type=1 mode=1
+HSL-DEBUG: ACL action buffer: entry=0x0000fffe action=6 data0=0x1 data1=0x2
+HSL-DEBUG: HSAI ACL entry add: group=125 entry=0x0000fffe key_type=1 fields=0 hsai_prio=0x7fffffff
+HSL-DEBUG: HSAI-API hsai_acl_entry_add ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL color/priority action: entry=0x0000fffe data0=0x1 data1=0x2
+HSL-DEBUG: HSAI-API hsai_acl_entry_action_field_color_priority_add ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x0000fffe
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: ACL table 1 name=ACL-IP group=125 class=10 dir=0 key=IPV4 tcam=L3 refcnt=1 state=1 rules=3
+HSL-DEBUG:   rule entry=0x00000001 seq=10 hw_prio=0x7ffffff5 installed=1
+HSL-DEBUG:   rule entry=0x00000002 seq=20 hw_prio=0x7fffffeb installed=1
+HSL-DEBUG:   rule entry=0x00000003 seq=30 hw_prio=0x7fffffe1 installed=1
+HSL-DEBUG: ACL table 2 name=ACL-MAC group=126 class=11 dir=0 key=MAC tcam=L2 refcnt=1 state=1 rules=1
+HSL-DEBUG:   rule entry=0x00000004 seq=10 hw_prio=0x7ffffff5 installed=1
+HSL-DEBUG: ACL binding if=p1 gport=1 dir=0 table=1 class=10 bound=1
+HSL-DEBUG: ACL binding if=p2 gport=2 dir=0 table=2 class=11 bound=1
+HSL-DEBUG: HSAI port ACL disable: port_index=1 gport=1 dir=0 class=10 key_type=1
+HSL-DEBUG: HSAI-API hsai_acl_port_ipv4_disable ret=0 (simulated success)
+HSL-DEBUG: ACL unbind: if=p1 dir=0 table=1 refcnt=0
+HSL-DEBUG: HSAI port ACL disable: port_index=2 gport=2 dir=0 class=11 key_type=0
+HSL-DEBUG: HSAI-API hsai_acl_port_ipv4_disable ret=0 (simulated success)
+HSL-DEBUG: ACL unbind: if=p2 dir=0 table=2 refcnt=0
+HSL-DEBUG: HSAI ACL entry uninstall: 0x00000001
+HSL-DEBUG: HSAI-API hsai_acl_entry_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x00000001
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: ACL rule del: table=1 group=125 entry=0x00000001 seq=10
+HSL-DEBUG: HSAI ACL entry uninstall: 0x00000002
+HSL-DEBUG: HSAI-API hsai_acl_entry_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x00000002
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: ACL rule del: table=1 group=125 entry=0x00000002 seq=20
+HSL-DEBUG: HSAI ACL entry uninstall: 0x00000003
+HSL-DEBUG: HSAI-API hsai_acl_entry_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x00000003
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: ACL rule del: table=1 group=125 entry=0x00000003 seq=30
+HSL-DEBUG: HSAI ACL group uninstall: 125
+HSL-DEBUG: HSAI-API hsai_acl_group_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group del: 125
+HSL-DEBUG: HSAI-API hsai_acl_group_del ret=0 (simulated success)
+HSL-DEBUG: ACL table destroy: name=ACL-IP table=1 group=125
+HSL-DEBUG: HSAI ACL entry uninstall: 0x00000004
+HSL-DEBUG: HSAI-API hsai_acl_entry_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x00000004
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: ACL rule del: table=2 group=126 entry=0x00000004 seq=10
+HSL-DEBUG: HSAI ACL group uninstall: 126
+HSL-DEBUG: HSAI-API hsai_acl_group_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group del: 126
+HSL-DEBUG: HSAI-API hsai_acl_group_del ret=0 (simulated success)
+HSL-DEBUG: ACL table destroy: name=ACL-MAC table=2 group=126
+HSL-DEBUG: HSAI ACL group add: group=128 key_type=1 dir=0 class=12 prio=2
+HSL-DEBUG: HSAI-API hsai_acl_group_add ret=0 (simulated success)
+HSL-DEBUG: ACL table create: name=ACL-FAIL table=4 group=128 class=12 key=IPV4 tcam=L3 dir=0 prio=2
+HSL-DEBUG: HSAI ACL group install (idempotent): group=128 class=12
+HSL-DEBUG: HSAI-API hsai_acl_group_install ret=0 (simulated success)
+HSL-DEBUG: ACL table install: table=4 group=128
+HSL-DEBUG: HSAI ACL group search: 128
+HSL-DEBUG: HSAI-API hsai_acl_group_node_search ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group entry walk: group=128
+HSL-DEBUG: HSAI-API hsai_acl_entry_node_search ret=0 (simulated success)
+HSL-DEBUG: ACL entry buffer: group=128 entry=0x00000001 key_type=1 mode=1
+HSL-DEBUG: ACL action buffer: entry=0x00000001 action=0 data0=0x0 data1=0x0
+HSL-DEBUG: ACL priority buffer: entry=0x00000001 hw_prio=0x7ffffffe hsai_prio=0x00000001
+HSL-DEBUG: HSAI ACL entry add: group=128 entry=0x00000001 key_type=1 fields=0 hsai_prio=0x00000001
+HSL-DEBUG: HSAI-API hsai_acl_entry_add ret=-100 (injected failure)
+HSL-DEBUG: ACL rule add failed table=4 seq=1
+HSL-DEBUG: HSAI ACL entry uninstall: 0x00000001
+HSL-DEBUG: HSAI-API hsai_acl_entry_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL entry del: 0x00000001
+HSL-DEBUG: HSAI-API hsai_acl_entry_del ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group uninstall: 128
+HSL-DEBUG: HSAI-API hsai_acl_group_uninstall ret=0 (simulated success)
+HSL-DEBUG: HSAI ACL group del: 128
+HSL-DEBUG: HSAI-API hsai_acl_group_del ret=0 (simulated success)
+HSL-DEBUG: ACL table destroy: name=ACL-FAIL table=4 group=128
+HSL-DEBUG: QoS init
+HSL-DEBUG: QoS HSAI init (hsai_module_init already initialized QoS)
+HSL-DEBUG: HSAI-API hsai_qos_module_init ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=0 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=2 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=1 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=3 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS global config: type=4 value=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_global_config_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS flow policer add: id=1 cir=1000 cbs=32 pir=2000 pbs=64000
+HSL-DEBUG: HSAI-API hsai_qos_flow_policer_add ret=0 (simulated success)
+HSL-DEBUG: QoS policer create: name=P-1M id=1 type=1 dir=0 mode=1 cir=1000 cbs=32000->32KB pir=2000 pbs=64000
+HSL-DEBUG: HSAI QoS port shape set: port_index=1 gport=1 enable=1 pir=100000 pbs=0
+HSL-DEBUG: HSAI-API hsai_qos_port_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS shape set: name=S-100M type=0 gport=1 queue=0 pir=100000 pbs=0
+HSL-DEBUG: HSAI EXT QoS queue shape: port_index=1 gport=1 queue=3 enable=1 pir=1000 pbs=0
+HSL-DEBUG: HSAI-API hsai_ext_qos_queue_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS shape set: name=S-Q3 type=1 gport=1 queue=3 pir=1000 pbs=0
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=0 prio=0 color=1
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=1 prio=1 color=2
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=2 prio=2 color=3
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=3 prio=3 color=1
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=4 prio=4 color=2
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=5 prio=5 color=3
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=6 prio=6 color=1
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS domain map set: domain=1 type=0 hsai_type=0 cos=7 prio=7 color=2
+HSL-DEBUG: HSAI-API hsai_qos_domain_set ret=0 (simulated success)
+HSL-DEBUG: QoS domain set: domain=1 maps=8 (full)
+HSL-DEBUG: QoS sched profile: name=S1 mode=1 weight=10 pir=100000
+HSL-DEBUG: QoS sched profile: name=S2 mode=0 weight=20 pir=100000
+HSL-DEBUG: QoS drop profile: name=DP1 mode=2 green=9000/30000/10 yellow=12000/36000/20 red=15000/42000/30
+HSL-DEBUG: HSAI EXT QoS port trust: port_index=1 gport=1 trust=2
+HSL-DEBUG: HSAI-API hsai_ext_qos_port_trust_set ret=0 (simulated success)
+HSL-DEBUG: QoS port trust: if=p1 gport=1 trust=2
+HSL-DEBUG: HSAI QoS port replace-stag-cos state: port_index=1 gport=1 enable=1
+HSL-DEBUG: HSAI QoS port replace-ctag-cos state: port_index=1 gport=1 enable=1
+HSL-DEBUG: HSAI EXT QoS port default-cos: port_index=1 gport=1 cos=3 stag=1 ctag=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_port_default_cos_set ret=0 (simulated success)
+HSL-DEBUG: QoS port set-cos: if=p1 gport=1 cos=3
+HSL-DEBUG: HSAI EXT QoS port policer: port_index=1 gport=1 dir=0 mode=1 cir=1000 cbs=32 pir=2000 pbs=64000
+HSL-DEBUG: HSAI-API hsai_ext_qos_port_policer_set ret=0 (simulated success)
+HSL-DEBUG: QoS port policer: if=p1 gport=1 dir=0 profile=P-1M id=1 refcnt=1
+HSL-DEBUG: HSAI QoS port shape set: port_index=1 gport=1 enable=1 pir=100000 pbs=0
+HSL-DEBUG: HSAI-API hsai_qos_port_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS shape set: name=p1 type=0 gport=1 queue=0 pir=100000 pbs=0
+HSL-DEBUG: QoS port shape: if=p1 gport=1 pir=100000
+HSL-DEBUG: HSAI QoS port domain bind: port_index=1 gport=1 dir=0 domain=1 trust=2
+HSL-DEBUG: HSAI-API hsai_qos_port_queuen_map_add ret=0 (simulated success)
+HSL-DEBUG: QoS domain bind: gport=1 dir=0 domain=1
+HSL-DEBUG: HSAI QoS queue profile add: port_index=1 gport=1 profile=hslq-1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_add ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS port queue profile apply: port_index=1 gport=1 profile=hslq-1
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_profile_apply ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=0 pri=0 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=0 queue=0 color=1 drop_prec=0
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=1 pri=1 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=1 queue=1 color=2 drop_prec=1
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=2 pri=2 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=2 queue=2 color=3 drop_prec=2
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=3 pri=3 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=3 queue=3 color=1 drop_prec=0
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=4 pri=4 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=4 queue=4 color=2 drop_prec=1
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=5 pri=5 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=5 queue=5 color=3 drop_prec=2
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=6 pri=6 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=6 queue=6 color=1 drop_prec=0
+HSL-DEBUG: HSAI QoS queue map (pri): port_index=1 gport=1 queue=7 pri=7 weight=1 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue map: if=p1 gport=1 prio=7 queue=7 color=2 drop_prec=1
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=0 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=0 pri=0 weight=20 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=0 profile=S2 mode=0 weight=20
+HSL-DEBUG: HSAI QoS WRED profile add: name=DP1 max(red/yellow/green)=145/125/104 min=52/41/31 prob=30/20/10
+HSL-DEBUG: HSAI-API hsai_qos_wred_profile_add ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=0 pri=0 weight=20 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=0 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=1 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=1 pri=0 weight=10 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=1 profile=S1 mode=1 weight=10
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=1 pri=0 weight=10 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=1 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=2 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=2 pri=0 weight=20 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=2 profile=S2 mode=0 weight=20
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=2 pri=0 weight=20 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=2 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=3 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=3 pri=0 weight=10 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=3 profile=S1 mode=1 weight=10
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=3 pri=0 weight=10 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=3 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=4 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=4 pri=0 weight=20 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=4 profile=S2 mode=0 weight=20
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=4 pri=0 weight=20 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=4 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=5 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=5 pri=0 weight=10 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=5 profile=S1 mode=1 weight=10
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=5 pri=0 weight=10 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=5 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=6 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=6 pri=0 weight=20 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=6 profile=S2 mode=0 weight=20
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=6 pri=0 weight=20 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=6 profile=DP1 mode=2
+HSL-DEBUG: QoS queue red: if=p1 gport=1 queue=7 enable=1
+HSL-DEBUG: HSAI QoS queue sched: port_index=1 gport=1 queue=7 pri=0 weight=10 shape=0 wred=-
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_schedule_shape_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue sched: if=p1 gport=1 queue=7 profile=S1 mode=1 weight=10
+HSL-DEBUG: HSAI QoS queue drop: port_index=1 gport=1 queue=7 pri=0 weight=10 shape=0 wred=DP1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_set ret=0 (simulated success)
+HSL-DEBUG: QoS queue drop: if=p1 gport=1 queue=7 profile=DP1 mode=2
+HSL-DEBUG: HSAI EXT QoS queue shape get: port_index=1 gport=1 queue=3
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_shape ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get queue map: gport=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_queue_map ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get policer: id=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_policer ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS queue stats: port_index=1 gport=1 queue=3
+HSL-DEBUG: HSAI-API hsai_ext_qos_queue_stats_get ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS policer stats: policer=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_policer_stats_get ret=0 (simulated success)
+HSL-DEBUG: QoS policer P-1M id=1 type=1 dir=0 mode=1 cir=1000 cbs=32000 pir=2000 pbs=64000 refcnt=1
+HSL-DEBUG: HSAI QoS flow policer search: id=1
+HSL-DEBUG: HSAI-API hsai_qos_flow_policer_search ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get domain map: domain=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_domain_map ret=0 (simulated success)
+HSL-DEBUG: QoS port p1 gport=1 trust=2 cos=3 domain=1 shape=100000 policer_in=1 policer_out=0 sched_group=1
+HSL-DEBUG: HSAI QoS port shape search: port_index=1 gport=1
+HSL-DEBUG: HSAI-API hsai_qos_port_shape_search ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS port queue search: port_index=1 gport=1
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_search ret=0 (simulated success)
+HSL-DEBUG:   queue 0 sched=S2 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=0
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=0
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 1 sched=S1 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=1
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 2 sched=S2 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=2
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=2
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 3 sched=S1 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=3
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=3
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 4 sched=S2 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=4
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=4
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 5 sched=S1 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=5
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=5
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 6 sched=S2 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=6
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=6
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG:   queue 7 sched=S1 drop=DP1 red=1
+HSL-DEBUG: HSAI EXT QoS get sched: port_index=1 gport=1 queue=7
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_sched ret=0 (simulated success)
+HSL-DEBUG: HSAI EXT QoS get drop: port_index=1 gport=1 queue=7
+HSL-DEBUG: HSAI-API hsai_ext_qos_get_drop ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS port queue profile unapply: port_index=1 gport=1 profile=hslq-1
+HSL-DEBUG: HSAI-API hsai_qos_port_queue_profile_unapply ret=0 (simulated success)
+HSL-DEBUG: HSAI QoS queue profile del: profile=hslq-1
+HSL-DEBUG: HSAI-API hsai_qos_queue_profile_del ret=0 (simulated success)

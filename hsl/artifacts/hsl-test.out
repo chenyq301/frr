@@ -1,0 +1,105 @@
+HSL ACL/QoS unit test
+debug mask=0xffffffff
+
+[ACL] IPv4 table / entries / binding
+  PASS  create IPv4 ACL table
+  PASS  install IPv4 ACL table
+  PASS  add IPv4 permit+stats rule
+  PASS  ACL entry id limited to HSAI range (0x00000001)
+  PASS  add IPv4 deny rule
+  PASS  add IPv4 policer+redirect rule
+  PASS  bind IPv4 ACL to p1
+  PASS  duplicate bind is idempotent
+
+[ACL] MAC table / EtherType / VLAN
+  PASS  create MAC ACL table
+  PASS  install MAC ACL table
+  PASS  add MAC rule with EtherType/VLAN
+  PASS  bind MAC ACL to p2
+
+[ACL] IPv6 table / bind (HSAI ipv6 port API)
+  PASS  create IPv6 ACL table
+  PASS  install IPv6 ACL table
+  PASS  add IPv6 deny rule
+  PASS  bind IPv6 ACL to p3
+  PASS  unbind IPv6 p3
+  PASS  destroy IPv6 table
+
+[ACL] HSAI color/priority action coverage
+  PASS  buffer color action entry
+  PASS  buffer color/priority action
+  PASS  install color/priority action entry
+  PASS  remove color/priority action entry
+
+[ACL] Dump / unbind / destroy
+  PASS  unbind p1
+  PASS  unbind p2
+  PASS  destroy IPv4 table
+  PASS  destroy MAC table
+
+[ACL] SDK failure injection
+  PASS  create failure-test table
+  PASS  install failure-test table
+  PASS  arm hsai_acl_entry_add failure
+  PASS  rule add propagates HSAI failure
+  PASS  destroy failure-test table
+
+[QoS] policer / shape / domain / sched / drop
+  PASS  create flow policer
+  PASS  set port shape
+  PASS  set queue shape (HSAI extension)
+  PASS  set domain 1
+  PASS  create DWRR scheduler
+  PASS  create SP scheduler
+  PASS  create WRED drop profile
+
+[QoS] port properties / queue map / queue sched / queue drop
+  PASS  set trust cos
+  PASS  set-cos 3
+  PASS  bind port policer
+  PASS  bind port shape
+  PASS  bind port domain
+  PASS  priority->queue map 0
+  PASS  priority->queue map 1
+  PASS  priority->queue map 2
+  PASS  priority->queue map 3
+  PASS  priority->queue map 4
+  PASS  priority->queue map 5
+  PASS  priority->queue map 6
+  PASS  priority->queue map 7
+  PASS  queue red 0
+  PASS  queue sched 0
+  PASS  queue drop 0
+  PASS  queue red 1
+  PASS  queue sched 1
+  PASS  queue drop 1
+  PASS  queue red 2
+  PASS  queue sched 2
+  PASS  queue drop 2
+  PASS  queue red 3
+  PASS  queue sched 3
+  PASS  queue drop 3
+  PASS  queue red 4
+  PASS  queue sched 4
+  PASS  queue drop 4
+  PASS  queue red 5
+  PASS  queue sched 5
+  PASS  queue drop 5
+  PASS  queue red 6
+  PASS  queue sched 6
+  PASS  queue drop 6
+  PASS  queue red 7
+  PASS  queue sched 7
+  PASS  queue drop 7
+
+[QoS] stats / dump / reference protection
+  PASS  HSAI queue shape getter
+  PASS  HSAI queue map getter
+  PASS  HSAI policer getter
+  PASS  query queue stats
+  PASS  queue stats returned data
+  PASS  query policer stats
+  PASS  policer delete blocked by refcnt
+  PASS  QoS fini clears policers
+
+[Summary] PASS=83 FAIL=0

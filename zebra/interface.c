@@ -27,10 +27,13 @@
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_hal_if.h"
+#include "zebra/zebra_hal_route.h"
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_stp.h"
 #include "zebra/zebra_dot1x.h"
 #include "zebra/zebra_lldp.h"
+#include "zebra/zebra_packet.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/zebra_router.h"
@@ -4274,6 +4277,9 @@ void zebra_if_init(void)
 	zebra_stp_init();
 	zebra_dot1x_init();
 	zebra_fdb_init();
+	zebra_hal_if_init();
+	zebra_hal_route_init();
 	zebra_mcast_init();
 	zebra_lldp_init();
+	zebra_packet_init();
 }

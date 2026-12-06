@@ -11,6 +11,7 @@
 #include "if.h"
 #include "libfrr.h"
 #include "log.h"
+#include "packet_broker.h"
 #include "stream.h"
 #include "vrf.h"
 #include "zclient.h"
@@ -125,10 +126,38 @@ static void dot1xd_zebra_resync(void)
 	}
 }
 
+static int dot1xd_packet_rx(ZAPI_CALLBACK_ARGS)
+{
+	uint8_t frame[2048];
+	struct zapi_packet_rx rx;
+
+	if (zapi_packet_rx_decode(zclient->ibuf, &rx, frame, sizeof(frame)) <
+	    0) {
+		zlog_warn("dot1xd: malformed packet RX message");
+		return -1;
+	}
+	if (rx.cls != ZAPI_PKT_CLASS_EAPOL)
+		return 0;
+
+	dot1x_broker_active = true;
+	dot1x_eapol_rx_frame(rx.ifindex, frame, rx.len);
+	return 0;
+}
+
+static zclient_handler *const dot1xd_handlers[] = {
+	[ZEBRA_PACKET_RX] = dot1xd_packet_rx,
+};
+
 static void dot1xd_zebra_connected(struct zclient *zclient)
 {
+	struct zapi_packet_sub sub = {
+		.version = ZAPI_PACKET_VERSION,
+		.cls = ZAPI_PKT_CLASS_EAPOL,
+	};
+
 	zlog_info("dot1xd: connected to zebra");
 	zclient_send_reg_requests(zclient, VRF_DEFAULT);
+	(void)zapi_packet_subscribe_send(zclient, &sub);
 	dot1xd_zebra_resync();
 }
 
@@ -177,7 +206,8 @@ static int dot1xd_if_unreal(struct interface *ifp)
 void dot1xd_zebra_init(void)
 {
 	dot1xd_zclient =
-		zclient_new(master, &zclient_options_default, NULL, 0);
+		zclient_new(master, &zclient_options_default, dot1xd_handlers,
+			    array_size(dot1xd_handlers));
 	if (!dot1xd_zclient) {
 		zlog_err("dot1xd: failed to create zebra client");
 		return;

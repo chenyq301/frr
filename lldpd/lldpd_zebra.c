@@ -9,6 +9,7 @@
 #include "hook.h"
 #include "if.h"
 #include "log.h"
+#include "packet_broker.h"
 #include "stream.h"
 #include "vrf.h"
 #include "zclient.h"
@@ -47,10 +48,15 @@ static void lldpd_send_register(struct zclient *zclient)
 static void lldpd_zebra_connected(struct zclient *zclient)
 {
 	struct interface *ifp;
+	struct zapi_packet_sub sub = {
+		.version = ZAPI_PACKET_VERSION,
+		.cls = ZAPI_PKT_CLASS_LLDP,
+	};
 
 	zlog_info("LLDP: connected to zebra");
 	zclient_send_reg_requests(zclient, VRF_DEFAULT);
 	lldpd_send_register(zclient);
+	(void)zapi_packet_subscribe_send(zclient, &sub);
 
 	/* Existing interfaces may already be present before we connect. */
 	FOR_ALL_INTERFACES (vrf_lookup_by_id(VRF_DEFAULT), ifp) {
@@ -225,10 +231,39 @@ static int lldpd_ifp_unreal(struct interface *ifp)
 	return 0;
 }
 
+static int lldpd_packet_rx(ZAPI_CALLBACK_ARGS)
+{
+	uint8_t frame[2048];
+	char ifname[IFNAMSIZ] = {};
+	struct zapi_packet_rx rx;
+	struct lldpd_hardware *hw;
+
+	if (zapi_packet_rx_decode(zclient->ibuf, &rx, frame, sizeof(frame)) <
+	    0) {
+		zlog_warn("LLDP: malformed packet RX message");
+		return -1;
+	}
+	if (rx.cls != ZAPI_PKT_CLASS_LLDP)
+		return 0;
+	if (!if_indextoname(rx.ifindex, ifname))
+		return 0;
+
+	hw = lldpd_hardware_find(ifname);
+	if (!hw)
+		return 0;
+
+	lldpd_broker_active = true;
+	if (lldpd_debug_packets)
+		zlog_debug("LLDP: broker RX %s size=%u", ifname, rx.len);
+	lldpd_recv(lldpd, hw, (char *)frame, rx.len);
+	return 0;
+}
+
 void lldpd_zebra_init(void)
 {
 	static zclient_handler *const lldp_handlers[] = {
 		[ZEBRA_LLDP_PORT] = lldpd_zebra_port_update,
+		[ZEBRA_PACKET_RX] = lldpd_packet_rx,
 	};
 
 	zlog_debug("LLDP: zebra init");

@@ -309,9 +309,111 @@ struct hsl_ctc_qos_stats {
 	uint64_t drops;
 };
 
+/* -------------------------------------------------------------------------
+ * Packet / CPU exception SDK boundary
+ *
+ * HSAI today exposes:
+ *   - xnt_tl_packet_rx_callback_registry()
+ *   - xnt_tl_packet_tx()
+ *   - xnt_tl_cpu_traffic_l2hdr_proto_*()  (custom EtherType only)
+ *
+ * HSL needs a slightly richer model:
+ *   - BPDU/LACP/EAPOL/LLDP/PTP class + per-port action
+ *   - RX metadata (VLAN/outer VLAN/gport/reason/timestamp)
+ *   - TX flags (direct port / ingress / multicast / FROM_CPU)
+ *
+ * These are declared as HSAI extensions.  On a board they are implemented
+ * in HSAI (hsai_ext.c); on the host reference build they are simulated so
+ * the HSL object layer and zebra packet broker can be tested without an
+ * ASIC or the HSAI/SDK libraries.
+ * ------------------------------------------------------------------------- */
+
+enum hsl_sdk_pkt_class {
+	HSL_SDK_PKT_BPDU = 0,
+	HSL_SDK_PKT_LACP,
+	HSL_SDK_PKT_EAPOL,
+	HSL_SDK_PKT_LLDP,
+	HSL_SDK_PKT_PTP,
+	HSL_SDK_PKT_OTHER,
+	HSL_SDK_PKT_CLASS_MAX
+};
+
+enum hsl_sdk_pkt_action {
+	HSL_SDK_PKT_ACTION_FWD = 0,
+	HSL_SDK_PKT_ACTION_REDIRECT,
+	HSL_SDK_PKT_ACTION_COPY,
+	HSL_SDK_PKT_ACTION_DISCARD,
+};
+
+enum hsl_sdk_pkt_tx_flags {
+	HSL_SDK_PKT_TX_F_DIRECT_PORT = (1U << 0),
+	HSL_SDK_PKT_TX_F_INGRESS = (1U << 1),
+	HSL_SDK_PKT_TX_F_MCAST = (1U << 2),
+	HSL_SDK_PKT_TX_F_FROM_CPU = (1U << 3),
+};
+
+struct hsl_sdk_pkt_meta {
+	uint32_t port_index;
+	uint32_t gport;
+	uint16_t vlan;
+	uint16_t outer_vlan;
+	uint16_t ethertype;
+	uint8_t reason;
+	uint8_t cls;
+	uint8_t flags;
+	uint16_t len;
+	uint64_t timestamp_ns;
+};
+
+typedef void (*hsl_sdk_pkt_rx_cb)(const struct hsl_sdk_pkt_meta *meta,
+				  const uint8_t *data, size_t len,
+				  void *cookie);
+
+int hsl_sdk_ctc_pkt_init(void);
+int hsl_sdk_ctc_pkt_rx_register(hsl_sdk_pkt_rx_cb cb, void *cookie);
+int hsl_sdk_ctc_pkt_port_add(uint32_t port_index, uint32_t gport,
+			     const char *name);
+int hsl_sdk_ctc_pkt_port_del(uint32_t port_index);
+int hsl_sdk_ctc_pkt_class_set(uint8_t cls, bool enable, uint8_t action);
+int hsl_sdk_ctc_pkt_port_action_set(uint32_t port_index, uint8_t cls,
+				    uint8_t action);
+int hsl_sdk_ctc_pkt_tx(uint32_t port_index, uint16_t vlan, uint32_t flags,
+		       const void *data, size_t len);
+
+/* Host-reference test injection.  No-op on a real board build. */
+void hsl_sdk_ctc_pkt_sim_rx(uint32_t port_index, uint16_t vlan,
+			    const uint8_t *data, size_t len);
+
 /* HSL -> CTC wrappers.  The real ctc_* calls live in hsl_sdk_ctc.c. */
 int hsl_sdk_ctc_init(void);
 int hsl_sdk_ctc_acl_init(void);
+
+/* Interface / SVI SDK boundary. */
+int hsl_sdk_ctc_if_init(void);
+int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
+			      const char *ifname, uint32_t *gport,
+			      uint16_t *l3if_id);
+int hsl_sdk_ctc_if_svi_delete(uint16_t vlan);
+
+/* Host (ARP) / route (FIB) SDK boundary. */
+int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
+			 uint16_t vlan, uint32_t gport, uint8_t subif,
+			 uint32_t *arp_id, uint32_t *nexthop_id);
+int hsl_sdk_ctc_host_update(uint16_t vrf_id, uint32_t ip,
+			    const uint8_t *mac, uint16_t vlan, uint32_t gport);
+int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip);
+int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			  uint32_t nh_ip, uint32_t flags);
+int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			     uint32_t nh_ip, uint32_t flags);
+int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len);
+int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,
+			       uint32_t gport, const uint8_t *mac,
+			       uint32_t flags);
+int hsl_sdk_ctc_host_route_update(uint16_t vrf_id, uint32_t ip, uint8_t len,
+				  uint32_t gport, const uint8_t *mac,
+				  uint32_t flags);
+int hsl_sdk_ctc_host_route_del(uint16_t vrf_id, uint32_t ip, uint8_t len);
 
 int hsl_sdk_ctc_acl_create_group(const struct hsl_ctc_acl_group *g);
 int hsl_sdk_ctc_acl_install_group(const struct hsl_ctc_acl_group *g);
@@ -461,6 +563,10 @@ struct hsl_hsai_qos_port_state {
 	struct hsl_hsai_qos_queue_state queue[HSL_HSAI_QUEUES];
 };
 
+int hsl_hsai_ext_pkt_l2pdu_set(uint8_t cls, bool enable, uint8_t action);
+int hsl_hsai_ext_pkt_l2pdu_port_set(uint32_t port_index, uint8_t cls,
+				    uint8_t action);
+
 int hsl_hsai_ext_acl_entry_add_fields(uint32_t group_id, uint32_t entry_id,
 				      uint32_t priority,
 				      const struct hsl_ctc_field_key *fields,
@@ -551,6 +657,51 @@ int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash);
 int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash);
 int hsl_sdk_ctc_lag_set_mac(uint8_t tid, const uint8_t mac[6]);
 int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members);
+
+/* -------------------------------------------------------------------------
+ * Mirror / SPAN SDK boundary
+ *
+ * The HSL mirror object calls these functions.  On a board they invoke the
+ * HSAI xnt_tl_mirror_* API; the direct CTC ctc_mirror_* calls are kept as
+ * commented reference code in hsl_sdk_ctc.c.
+ * ------------------------------------------------------------------------- */
+
+#define HSL_SDK_MIRROR_MAX_SESSIONS 4
+#define HSL_SDK_MIRROR_MAX_PORTS 256
+
+/* Keep in sync with XNT_TL_MIRROR_DIR_* and CTC directions. */
+enum hsl_ctc_mirror_dir {
+	HSL_CTC_MIRROR_DIR_INGRESS = 0,
+	HSL_CTC_MIRROR_DIR_EGRESS,
+	HSL_CTC_MIRROR_DIR_BOTH,
+};
+
+struct hsl_ctc_mirror_session {
+	uint8_t session_id;       /* HSAI session id, 0..3 */
+	uint32_t dest_port_index; /* HSAI port_index, not Linux ifindex */
+	uint8_t type;             /* L2SPAN; reserved */
+};
+
+int hsl_sdk_ctc_mirror_init(void);
+int hsl_sdk_ctc_mirror_max_sessions(void);
+int hsl_sdk_ctc_mirror_session_add(const struct hsl_ctc_mirror_session *s);
+int hsl_sdk_ctc_mirror_session_del(uint8_t session_id,
+				   uint32_t dest_port_index);
+int hsl_sdk_ctc_mirror_source_add(uint8_t session_id, uint32_t port_index,
+				  uint8_t dir);
+int hsl_sdk_ctc_mirror_source_del(uint8_t session_id, uint32_t port_index,
+				  uint8_t dir);
+int hsl_sdk_ctc_mirror_info_getall(uint8_t lchip);
+
+/*
+ * Readback helpers.  HSAI has no structured get, so a board build returns
+ * HSL_ERR_NOTSUP.  The simulated path implements them for unit tests.
+ */
+int hsl_sdk_ctc_mirror_session_get(uint8_t session_id,
+				   uint32_t *dest_port_index,
+				   uint16_t *source_count);
+int hsl_sdk_ctc_mirror_source_get(uint8_t session_id, uint32_t port_index,
+				  uint8_t *dir, bool *present);
 
 /* Failure injection used by the unit test. */
 void hsl_sdk_ctc_fail_clear(void);

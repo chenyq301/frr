@@ -29,6 +29,7 @@
 #include "log.h"
 #include "memory.h"
 #include "monotime.h"
+#include "packet_broker.h"
 #include "privs.h"
 #include "sigevent.h"
 #include "stream.h"
@@ -49,6 +50,7 @@ struct lacpd_global lacpd_global = {
 	.system_id_set = false,
 };
 bool lacpd_debug = false;
+static bool lacpd_broker_active;
 
 static struct lacpd_port *lacpd_ports;
 struct lacp_group *lacpd_groups;
@@ -655,6 +657,8 @@ static void lacpd_port_read(struct event *event)
 				(void)write(agg->tap_fd, buf, n);
 			continue;
 		}
+		if (lacpd_broker_active)
+			continue;
 		if (n < LACP_FRAME_LEN)
 			continue;
 		if (!member)
@@ -685,6 +689,45 @@ static void lacpd_port_read(struct event *event)
 			       &port->read_event);
 }
 
+static struct lacpd_port *lacpd_port_by_ifindex(uint32_t ifindex)
+{
+	struct lacpd_port *port;
+
+	for (port = lacpd_ports; port; port = port->next)
+		if (port->ifindex == ifindex)
+			return port;
+	return NULL;
+}
+
+void lacpd_port_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len)
+{
+	struct lacpd_port *port;
+	struct lacp_member *member;
+
+	if (!frame || len < LACP_FRAME_LEN)
+		return;
+	if (ntohs(*(const uint16_t *)(frame + 12)) != LACP_ETH_TYPE)
+		return;
+
+	if (lacpd_debug)
+		zlog_debug("lacpd: broker RX LACPDU ifindex=%u len=%zu",
+			   ifindex, len);
+
+	port = lacpd_port_by_ifindex(ifindex);
+	if (!port)
+		return;
+	member = lacpd_port_member(port);
+	if (!member)
+		return;
+
+	if (lacpd_debug)
+		zlog_debug("lacpd: broker RX LACPDU %s ifindex=%u len=%zu",
+			   port->name, ifindex, len);
+	if (lacp_member_rx(member, (struct lacp_pdu *)(frame + 14),
+			   lacpd_now_ms()))
+		port->group->changed = true;
+}
+
 static void lacpd_send_pdu(void *aux, const void *pdu, size_t len)
 {
 	struct lacpd_port *port = aux;
@@ -713,6 +756,9 @@ static void lacpd_send_pdu(void *aux, const void *pdu, size_t len)
 		   (struct sockaddr *)&sll, sizeof(sll)) < 0)
 		zlog_warn("lacpd: sendto(%s) failed: %s", port->name,
 			  strerror(errno));
+	else if (lacpd_debug)
+		zlog_debug("lacpd: TX LACPDU %s ifindex=%u len=%zu",
+			   port->name, port->ifindex, sizeof(frame));
 	lacpd_caps_lower();
 }
 
@@ -1062,8 +1108,13 @@ void lacpd_sync_all(void)
 
 void lacpd_zebra_connected(struct zclient *zc)
 {
-	(void)zc;
+	struct zapi_packet_sub sub = {
+		.version = ZAPI_PACKET_VERSION,
+		.cls = ZAPI_PKT_CLASS_LACP,
+	};
+
 	zlog_info("lacpd: connected to zebra");
+	(void)zapi_packet_subscribe_send(zc, &sub);
 	lacpd_sync_all();
 }
 
@@ -1233,8 +1284,27 @@ stream_failure:
 	return -1;
 }
 
+static int lacpd_packet_rx(ZAPI_CALLBACK_ARGS)
+{
+	uint8_t frame[2048];
+	struct zapi_packet_rx rx;
+
+	if (zapi_packet_rx_decode(zclient->ibuf, &rx, frame, sizeof(frame)) <
+	    0) {
+		zlog_warn("lacpd: malformed packet RX message");
+		return -1;
+	}
+	if (rx.cls != ZAPI_PKT_CLASS_LACP)
+		return 0;
+
+	lacpd_broker_active = true;
+	lacpd_port_rx_frame(rx.ifindex, frame, rx.len);
+	return 0;
+}
+
 static zclient_handler *const lacpd_handlers[] = {
 	[ZEBRA_LAG_REJECT] = zread_lag_reject,
+	[ZEBRA_PACKET_RX] = lacpd_packet_rx,
 };
 
 void lacpd_zebra_init(void)

@@ -41,6 +41,12 @@ enum hsl_debug_flag {
 	HSL_DBG_ERROR = 1u << 5,
 	HSL_DBG_TRACE = 1u << 6,
 	HSL_DBG_LAG = 1u << 7,
+	HSL_DBG_IF = 1u << 8,
+	HSL_DBG_PKT = 1u << 9,
+	HSL_DBG_HOST = 1u << 10,
+	HSL_DBG_ROUTE = 1u << 11,
+	HSL_DBG_FDB = 1u << 12,
+	HSL_DBG_MIRROR = 1u << 13,
 	HSL_DBG_ALL = 0xffffffffu,
 };
 

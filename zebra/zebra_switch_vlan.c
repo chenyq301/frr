@@ -13,6 +13,7 @@
 
 #include "zebra/interface.h"
 #include "zebra/zebra_fdb.h"
+#include "zebra/zebra_hal_if.h"
 #include "zebra/zebra_switch.h"
 
 static bitfield_t zebra_switch_vlans;
@@ -211,6 +212,7 @@ void zebra_switch_vlan_members_update(uint16_t vid)
 		return;
 
 	zebra_switch_vlan_members_string(vid, members, sizeof(members));
+	zebra_hal_if_svi_members_update(vid, members);
 	zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_MEMBERS_UPDATE, NULL,
 				   vid, members);
 }

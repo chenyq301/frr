@@ -87,6 +87,29 @@ bool zebra_mirror_is_source(const struct interface *ifp);
 const char *zebra_mirror_state_str(enum zebra_mirror_state state);
 const char *zebra_mirror_dir_str(enum zebra_mirror_dir dir);
 
+/* Dataplane backend selection.  Default is the Linux tc backend; the HSL
+ * backend is selected with FRR_MIRROR_BACKEND=hsl (lab/board). */
+enum zebra_mirror_backend {
+	ZEBRA_MIRROR_BACKEND_LINUX_TC = 0,
+	ZEBRA_MIRROR_BACKEND_HSL,
+};
+
+void zebra_mirror_backend_init(void);
+enum zebra_mirror_backend zebra_mirror_backend_get(void);
+const char *zebra_mirror_backend_name(void);
+int zebra_mirror_backend_max_sessions(void);
+bool zebra_mirror_backend_supports_stats(void);
+
+/* HSL backend adapter (zebra_mirror_hsl.c). */
+void zebra_mirror_hsl_init(void);
+void zebra_mirror_hsl_fini(void);
+int zebra_mirror_hsl_max_sessions(void);
+bool zebra_mirror_hsl_supports_stats(void);
+int zebra_mirror_hsl_session_sync(struct zebra_mirror_session *s);
+int zebra_mirror_hsl_session_clear(uint8_t id);
+int zebra_mirror_hsl_stats(const char *ifname, bool ingress, uint16_t pref,
+			   uint64_t *packets, uint64_t *bytes);
+
 /* HAL / dataplane */
 int zebra_mirror_hal_filter_add(const char *ifname, bool ingress,
 				uint16_t pref, const char *dest);

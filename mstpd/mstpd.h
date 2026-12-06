@@ -116,6 +116,7 @@ void mstpd_sync_port_state(struct mstpd_port_cfg *port);
 void mstpd_send_fdb_flush(struct mstpd_port_cfg *port, uint16_t mstid);
 
 /* BPDU / HAL. */
+extern bool mstpd_broker_active;
 void mstpd_packet_init(void);
 void mstpd_packet_fini(void);
 void mstpd_bpdu_rx(uint32_t ifindex, const uint8_t *data, size_t len);

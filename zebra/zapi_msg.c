@@ -39,6 +39,7 @@
 #include "zebra/zebra_stp.h"
 #include "zebra/zebra_dot1x.h"
 #include "zebra/zebra_lldp.h"
+#include "zebra/zebra_packet.h"
 #include "zebra/zebra_ptm.h"
 #include "zebra/rtadv.h"
 #include "zebra/zebra_mpls.h"
@@ -4136,6 +4137,9 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_DOT1X_SESSION] = zread_dot1x_session,
 	[ZEBRA_DOT1X_VLAN] = zread_dot1x_vlan,
 	[ZEBRA_DOT1X_ACL] = zread_dot1x_acl,
+	[ZEBRA_PACKET_SUBSCRIBE] = zread_packet_subscribe,
+	[ZEBRA_PACKET_UNSUBSCRIBE] = zread_packet_unsubscribe,
+	[ZEBRA_PACKET_TX] = zread_packet_tx,
 	[ZEBRA_LLDP_REGISTER] = zread_lldp_register,
 	[ZEBRA_ROUTE_ADD] = zread_route_add,
 	[ZEBRA_ROUTE_DELETE] = zread_route_del,

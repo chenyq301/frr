@@ -80,6 +80,7 @@ bool lacpd_port_join(struct lacpd_port *port, uint16_t group_id,
 void lacpd_port_leave(struct lacpd_port *port);
 void lacpd_port_reject(struct lacpd_port *port, const char *reason);
 void lacpd_port_show_config(struct vty *vty, const struct lacpd_port *port);
+void lacpd_port_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len);
 
 /* Group database. */
 struct lacp_group *lacpd_group_find(const char *name);

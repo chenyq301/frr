@@ -39,6 +39,12 @@ static void mirror_show_stats_line(struct vty *vty,
 	uint64_t pkts = 0, bytes = 0;
 	int ret;
 
+	if (!zebra_mirror_backend_supports_stats()) {
+		vty_out(vty, "  %-18s %-11s %-14s %s\n", src->ifname,
+			ingress ? "rx" : "tx", "-", "unsupported");
+		return;
+	}
+
 	ret = zebra_mirror_hal_stats(src->ifname, ingress, src->pref, &pkts,
 				     &bytes);
 	vty_out(vty, "  %-18s %-11s %-14llu %llu\n", src->ifname,
@@ -126,32 +132,41 @@ static void mirror_show_session_text(struct vty *vty, uint8_t id, bool detail,
 			s->last_error);
 
 	if (detail) {
-		vty_out(vty, "Filters                  :\n");
-		if (!mirror_source_count(s)) {
-			vty_out(vty, "    none\n");
+		if (zebra_mirror_backend_get() == ZEBRA_MIRROR_BACKEND_HSL) {
+			vty_out(vty, "Programming              : HSL/HSAI\n");
+			vty_out(vty, "HSL session id           : %u (HSAI %u)\n",
+				s->id, s->id - 1);
 		} else {
-			for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++) {
-				src = &s->sources[i];
-				if (!src->ifname[0])
-					continue;
-				if (src->installed_rx || src->dir ==
-								ZEBRA_MIRROR_DIR_RX ||
-				    src->dir == ZEBRA_MIRROR_DIR_BOTH)
-					vty_out(vty,
-						"    %-12s ingress  pref %-6u mirred -> %s %s\n",
-						src->ifname, src->pref,
-						s->dest.ifname,
-						src->installed_rx ? "installed"
-								  : "not installed");
-				if (src->installed_tx || src->dir ==
-								ZEBRA_MIRROR_DIR_TX ||
-				    src->dir == ZEBRA_MIRROR_DIR_BOTH)
-					vty_out(vty,
-						"    %-12s egress   pref %-6u mirred -> %s %s\n",
-						src->ifname, src->pref,
-						s->dest.ifname,
-						src->installed_tx ? "installed"
-								  : "not installed");
+			vty_out(vty, "Filters                  :\n");
+			if (!mirror_source_count(s)) {
+				vty_out(vty, "    none\n");
+			} else {
+				for (uint16_t i = 0;
+				     i < ZEBRA_MIRROR_MAX_SOURCES; i++) {
+					src = &s->sources[i];
+					if (!src->ifname[0])
+						continue;
+					if (src->installed_rx ||
+					    src->dir == ZEBRA_MIRROR_DIR_RX ||
+					    src->dir == ZEBRA_MIRROR_DIR_BOTH)
+						vty_out(vty,
+							"    %-12s ingress  pref %-6u mirred -> %s %s\n",
+							src->ifname, src->pref,
+							s->dest.ifname,
+							src->installed_rx
+								? "installed"
+								: "not installed");
+					if (src->installed_tx ||
+					    src->dir == ZEBRA_MIRROR_DIR_TX ||
+					    src->dir == ZEBRA_MIRROR_DIR_BOTH)
+						vty_out(vty,
+							"    %-12s egress   pref %-6u mirred -> %s %s\n",
+							src->ifname, src->pref,
+							s->dest.ifname,
+							src->installed_tx
+								? "installed"
+								: "not installed");
+				}
 			}
 		}
 		vty_out(vty, "Warnings                 :\n");
@@ -182,6 +197,13 @@ static struct json_object *mirror_show_stats_json(
 	struct json_object *stats = json_object_new_object();
 	uint64_t pkts = 0, bytes = 0;
 	int ret;
+
+	if (!zebra_mirror_backend_supports_stats()) {
+		json_object_boolean_add(stats, "available", false);
+		json_object_string_add(stats, "reason",
+				       "unsupported by backend");
+		return stats;
+	}
 
 	ret = zebra_mirror_hal_stats(src->ifname, ingress, src->pref, &pkts,
 				     &bytes);
@@ -257,8 +279,21 @@ static int mirror_show_common(struct vty *vty, uint8_t id, bool detail,
 
 	if (json) {
 		root = json_object_new_object();
+		json_object_string_add(root, "backend",
+				       zebra_mirror_backend_name());
+		json_object_int_add(root, "maxSessions",
+				    zebra_mirror_backend_max_sessions());
+		json_object_boolean_add(
+			root, "statisticsSupported",
+			zebra_mirror_backend_supports_stats());
 		json_object_object_add(root, "sessions",
 				       json_object_new_array());
+	} else {
+		vty_out(vty, "Mirror backend: %s (max sessions %d, statistics %s)\n\n",
+			zebra_mirror_backend_name(),
+			zebra_mirror_backend_max_sessions(),
+			zebra_mirror_backend_supports_stats() ? "supported"
+							      : "unsupported");
 	}
 
 	for (uint8_t i = 1; i <= ZEBRA_MIRROR_MAX_SESSIONS; i++) {

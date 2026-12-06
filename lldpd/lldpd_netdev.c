@@ -28,6 +28,8 @@ static const uint8_t lldp_multicast[ETHER_ADDR_LEN] = {
 	0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e,
 };
 
+bool lldpd_broker_active;
+
 static void lldpd_netdev_read(struct event *event)
 {
 	struct lldpd_hardware *hw = EVENT_ARG(event);
@@ -41,7 +43,8 @@ static void lldpd_netdev_read(struct event *event)
 
 	n = recvfrom(hw->fd, buf, sizeof(buf), 0, (struct sockaddr *)&sll,
 		     &slen);
-	if (n > 0 && sll.sll_pkttype != PACKET_OUTGOING &&
+	if (n > 0 && !lldpd_broker_active &&
+	    sll.sll_pkttype != PACKET_OUTGOING &&
 	    !(sll.sll_halen == ETHER_ADDR_LEN &&
 	      !memcmp(sll.sll_addr, hw->h_lladdr, ETHER_ADDR_LEN))) {
 		if (lldpd_debug_packets)

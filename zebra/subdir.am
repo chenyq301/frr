@@ -124,6 +124,7 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_mirror.c \
 	zebra/zebra_mirror_show.c \
 	zebra/zebra_mirror_hal.c \
+	zebra/zebra_mirror_hsl.c \
 	zebra/zebra_switch_policy.c \
 	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_switch_qos_hal.c \
@@ -134,11 +135,19 @@ zebra_zebra_SOURCES = \
 	hsl/hsl_acl.c \
 	hsl/hsl_qos.c \
 	hsl/hsl_lag.c \
+	hsl/hsl_if.c \
+	hsl/hsl_mirror.c \
+	hsl/hsl_route.c \
+	hsl/hsl_packet.c \
+	hsl/hsl_packet_linux.c \
 	zebra/zebra_hal_lib.c \
+	zebra/zebra_hal_if.c \
+	zebra/zebra_hal_route.c \
 	zebra/zebra_lacp.c \
 	zebra/zebra_stp.c \
 	zebra/zebra_dot1x.c \
 	zebra/zebra_lldp.c \
+	zebra/zebra_packet.c \
 	zebra/zebra_arp.c \
 	zebra/zebra_arp_hal.c \
 	zebra/zserv.c \
@@ -213,13 +222,21 @@ nobase_pkginclude_HEADERS += \
 	hsl/hsl_acl.h \
 	hsl/hsl_qos.h \
 	hsl/hsl_lag.h \
+	hsl/hsl_if.h \
+	hsl/hsl_mirror.h \
+	hsl/hsl_route.h \
+	hsl/hsl_packet.h \
+	hsl/hsl_packet_linux.h \
 	zebra/zebra_hal_lib.h \
+	zebra/zebra_hal_if.h \
+	zebra/zebra_hal_route.h \
 	zebra/zebra_switch_hal_util.h \
 	zebra/zebra_fdb.h \
 	zebra/zebra_lacp.h \
 	zebra/zebra_stp.h \
 	zebra/zebra_dot1x.h \
 	zebra/zebra_lldp.h \
+	zebra/zebra_packet.h \
 	zebra/zebra_arp.h \
 	zebra/zebra_arp_hal.h \
 	zebra/zebra_mroute.h \

@@ -360,6 +360,7 @@ DECLARE_MTYPE(LLDP_CFG_STR);
 
 /* Global runtime, defined in lldpd.c. */
 extern struct lldpd *lldpd;
+extern bool lldpd_broker_active;
 extern struct event_loop *lldpd_master;
 extern bool lldpd_debug_packets;
 extern bool lldpd_debug_events;

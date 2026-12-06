@@ -53,6 +53,7 @@ struct mstpd_global mstpd_global = {
 bridge_t *mstpd_bridge;
 bool mstpd_debug;
 bool mstpd_force_sync;
+bool mstpd_broker_active;
 
 struct mstpd_port_cfg *mstpd_ports;
 static int mstpd_packet_fd = -1;
@@ -572,6 +573,9 @@ void MSTP_OUT_tx_bpdu(port_t *prt, bpdu_t *bpdu, int size)
 		     (struct sockaddr *)&sll, sizeof(sll));
 	mstpd_caps_lower();
 
+	if (mstpd_debug)
+		zlog_debug("mstpd: TX BPDU ifindex=%u len=%zu",
+			   prt->sysdeps.if_index, total);
 	prt->num_tx_bpdu++;
 }
 
@@ -632,6 +636,8 @@ void mstpd_bpdu_rx(uint32_t ifindex, const uint8_t *data, size_t len)
 	if (!port || !port->prt || !port->up)
 		return;
 
+	if (mstpd_debug)
+		zlog_debug("mstpd: RX BPDU ifindex=%u len=%zu", ifindex, len);
 	MSTP_IN_rx_bpdu(port->prt, (bpdu_t *)(data + sizeof(*h)),
 			l - 3);
 	mstpd_sync_port_state(port);
@@ -657,6 +663,8 @@ static void mstpd_packet_read(struct event *event)
 			break;
 		}
 		if (from.sll_pkttype == PACKET_OUTGOING)
+			continue;
+		if (mstpd_broker_active)
 			continue;
 		mstpd_bpdu_rx(from.sll_ifindex, buf, n);
 	}

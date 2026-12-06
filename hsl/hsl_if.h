@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSL interface / SVI object layer.
+ *
+ * The Linux ifindex is the control-plane handle.  The SDK gport is the
+ * forwarding-plane handle.  This module owns both directions of the mapping
+ * and the SVI VLAN -> (ifindex, gport, l3if) object.
+ *
+ * It is intentionally independent of zebra: zebra_hal_if.c is the adapter
+ * between FRR interfaces and this HSL object layer.
+ */
+
+#ifndef HSL_IF_H
+#define HSL_IF_H
+
+#include "hsl_sdk_ctc.h"
+#include "hsl_types.h"
+
+#define HSL_IF_MAX_ENTRIES 512
+#define HSL_IF_MIN_VLAN 1
+#define HSL_IF_MAX_VLAN 4094
+/* FRR pseudo SVIs have IFINDEX_INTERNAL (0); keep a stable synthetic key. */
+#define HSL_IF_SYNTHETIC_IFINDEX_BASE 0x80000000u
+
+enum hsl_if_type {
+	HSL_IF_TYPE_PORT = 0,
+	HSL_IF_TYPE_SVI = 1,
+};
+
+struct hsl_if_entry {
+	bool used;
+	uint8_t type;
+	uint16_t vlan;       /* SVI VLAN; 0 for physical ports */
+	uint32_t ifindex;    /* Linux ifindex */
+	uint32_t port_index; /* HSAI port index (defaults to ifindex) */
+	uint32_t gport;      /* SDK global port */
+	uint16_t l3if_id;    /* SDK L3 interface id; 0 if not applicable */
+	char name[HSL_IFNAME_LEN];
+};
+
+void hsl_if_init(void);
+void hsl_if_fini(void);
+
+/* Port mapping: board bring-up or if_add can register physical ports. */
+int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
+		   uint16_t vlan, uint16_t l3if_id, const char *name);
+int hsl_if_map_del(uint32_t ifindex);
+
+/*
+ * HSAI port_index is not always equal to the Linux ifindex.  Board bring-up
+ * can override the default mapping (which is ifindex -> ifindex) after
+ * hsl_if_map_add().  The mirror module uses this mapping to call
+ * xnt_tl_mirror_*; LAG keeps its own compatibility map for now.
+ */
+int hsl_if_port_index_set(uint32_t ifindex, uint32_t port_index);
+int hsl_if_port_index_by_ifindex(uint32_t ifindex, uint32_t *port_index);
+
+/* ifindex <-> gport forward/reverse lookup. */
+int hsl_if_gport_by_ifindex(uint32_t ifindex, uint32_t *gport);
+int hsl_if_ifindex_by_gport(uint32_t gport, uint32_t *ifindex);
+
+/* SVI lifecycle.  gport is returned by the SDK/HSAI if_create path. */
+int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
+		      uint32_t *gport, uint16_t *l3if_id);
+int hsl_if_svi_delete(uint16_t vlan);
+int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex);
+struct hsl_if_entry *hsl_if_svi_lookup(uint16_t vlan);
+struct hsl_if_entry *hsl_if_lookup_ifindex(uint32_t ifindex);
+
+/* Iteration / debug. */
+void hsl_if_walk(void (*cb)(const struct hsl_if_entry *entry, void *arg),
+		 void *arg);
+void hsl_if_dump(void);
+const char *hsl_if_type_str(uint8_t type);
+
+#endif /* HSL_IF_H */

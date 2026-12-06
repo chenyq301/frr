@@ -29,6 +29,47 @@
 struct zebra_mirror_session
 	zebra_mirror_sessions[ZEBRA_MIRROR_MAX_SESSIONS + 1];
 
+static enum zebra_mirror_backend mirror_backend =
+	ZEBRA_MIRROR_BACKEND_LINUX_TC;
+
+void zebra_mirror_backend_init(void)
+{
+	const char *env = getenv("FRR_MIRROR_BACKEND");
+
+	if (env && (!strcmp(env, "hsl") || !strcmp(env, "hsai")))
+		mirror_backend = ZEBRA_MIRROR_BACKEND_HSL;
+	else
+		mirror_backend = ZEBRA_MIRROR_BACKEND_LINUX_TC;
+
+	zlog_info("MIRROR: dataplane backend %s",
+		  zebra_mirror_backend_name());
+}
+
+enum zebra_mirror_backend zebra_mirror_backend_get(void)
+{
+	return mirror_backend;
+}
+
+const char *zebra_mirror_backend_name(void)
+{
+	return mirror_backend == ZEBRA_MIRROR_BACKEND_HSL ? "hsl"
+							  : "linux-tc";
+}
+
+int zebra_mirror_backend_max_sessions(void)
+{
+	if (mirror_backend == ZEBRA_MIRROR_BACKEND_HSL)
+		return zebra_mirror_hsl_max_sessions();
+	return ZEBRA_MIRROR_MAX_SESSIONS;
+}
+
+bool zebra_mirror_backend_supports_stats(void)
+{
+	if (mirror_backend == ZEBRA_MIRROR_BACKEND_HSL)
+		return zebra_mirror_hsl_supports_stats();
+	return true;
+}
+
 const char *zebra_mirror_state_str(enum zebra_mirror_state state)
 {
 	switch (state) {
@@ -130,6 +171,15 @@ static void mirror_clear_filters(struct zebra_mirror_session *s)
 {
 	if (!s)
 		return;
+
+	if (mirror_backend == ZEBRA_MIRROR_BACKEND_HSL) {
+		(void)zebra_mirror_hsl_session_clear(s->id);
+		for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++) {
+			s->sources[i].installed_rx = false;
+			s->sources[i].installed_tx = false;
+		}
+		return;
+	}
 
 	for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++) {
 		struct zebra_mirror_source *src = &s->sources[i];
@@ -348,14 +398,6 @@ int zebra_mirror_session_sync(uint8_t id)
 	s->dest.clean = true;
 	s->dest.mtu = ifp->mtu;
 
-	if (zebra_mirror_hal_nomaster(s->dest.ifname) != 0) {
-		mirror_clear_filters(s);
-		s->state = ZEBRA_MIRROR_STATE_ERROR;
-		snprintf(s->last_error, sizeof(s->last_error),
-			 "failed to remove %s from bridge", s->dest.ifname);
-		return -EIO;
-	}
-
 	bool has_source = false;
 
 	for (uint16_t i = 0; i < ZEBRA_MIRROR_MAX_SOURCES; i++)
@@ -368,6 +410,17 @@ int zebra_mirror_session_sync(uint8_t id)
 		mirror_clear_filters(s);
 		s->state = ZEBRA_MIRROR_STATE_INACTIVE;
 		return 0;
+	}
+
+	if (mirror_backend == ZEBRA_MIRROR_BACKEND_HSL)
+		return zebra_mirror_hsl_session_sync(s);
+
+	if (zebra_mirror_hal_nomaster(s->dest.ifname) != 0) {
+		mirror_clear_filters(s);
+		s->state = ZEBRA_MIRROR_STATE_ERROR;
+		snprintf(s->last_error, sizeof(s->last_error),
+			 "failed to remove %s from bridge", s->dest.ifname);
+		return -EIO;
 	}
 
 	/* Full reinstall keeps destination changes and direction edits simple. */
@@ -684,18 +737,26 @@ void zebra_mirror_init(void)
 	for (uint8_t id = 1; id <= ZEBRA_MIRROR_MAX_SESSIONS; id++)
 		zebra_mirror_sessions[id].id = id;
 
+	zebra_mirror_backend_init();
+
 	hook_register_prio(if_add, 10, mirror_if_add_hook);
 	hook_register_prio(if_del, -100, mirror_if_del_hook);
 	hook_register_prio(if_up, 10, mirror_if_up_hook);
 	hook_register_prio(if_down, 10, mirror_if_down_hook);
 
-	zebra_mirror_hal_startup_sweep();
+	if (mirror_backend == ZEBRA_MIRROR_BACKEND_HSL)
+		zebra_mirror_hsl_init();
+	else
+		zebra_mirror_hal_startup_sweep();
 }
 
 void zebra_mirror_fini(void)
 {
 	for (uint8_t id = 1; id <= ZEBRA_MIRROR_MAX_SESSIONS; id++)
 		mirror_session_destroy(id);
+
+	if (mirror_backend == ZEBRA_MIRROR_BACKEND_HSL)
+		zebra_mirror_hsl_fini();
 }
 
 /* -------------------------------------------------------------------------
@@ -816,12 +877,20 @@ static int mirror_dest_validate(uint8_t id, const char *ifname, char *errmsg,
 int zebra_mirror_session_create(struct nb_cb_create_args *args)
 {
 	uint8_t id;
+	int max_sessions;
 
 	id = yang_dnode_get_uint8(args->dnode, "id");
+	max_sessions = zebra_mirror_backend_max_sessions();
 	if (id < 1 || id > ZEBRA_MIRROR_MAX_SESSIONS)
 		return mirror_nb_error(args->errmsg, args->errmsg_len,
 				       "session id must be in 1..%u",
 				       ZEBRA_MIRROR_MAX_SESSIONS);
+
+	if (id > max_sessions)
+		return mirror_nb_error(
+			args->errmsg, args->errmsg_len,
+			"session id %u exceeds %s backend limit %d", id,
+			zebra_mirror_backend_name(), max_sessions);
 
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;

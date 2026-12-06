@@ -1,0 +1,64 @@
+  PASS  map p10
+  PASS  map p20
+  PASS  map p30
+  PASS  p10 port_index=1
+  PASS  p20 port_index=2
+  PASS  p30 port_index=3
+  PASS  HSL backend max sessions = 4
+  PASS  HSL backend stats unsupported
+
+[Mirror] create session 1
+  PASS  sync session 1
+  PASS  session 1 installed
+  PASS  session 1 source count
+  PASS  SDK session 0 exists
+  PASS  SDK dest port_index = 2
+  PASS  SDK source count = 2
+  PASS  SDK source p10 ingress
+  PASS  SDK source p30 both
+
+[Mirror] idempotent sync
+  PASS  sync session 1 again
+  PASS  SDK source count still 2
+
+[Mirror] direction change
+  PASS  change p10 to egress
+  PASS  SDK source p10 egress
+
+[Mirror] source removal
+  PASS  remove p30
+  PASS  SDK source count = 1
+  PASS  SDK source p30 removed
+
+[Mirror] cross-session conflict
+  PASS  reject dst reuse
+  PASS  reject source reuse
+
+[Mirror] session limit
+  PASS  session 5 rejected
+
+[Mirror] clear session 1 before failure tests
+  PASS  clear session 1
+  PASS  SDK session 0 removed
+  PASS  session 1 not installed
+
+[Mirror] failure injection
+  PASS  inject session add failure
+  PASS  session add failure propagates
+  PASS  failed session not present
+  PASS  inject source add failure
+  PASS  source add failure propagates
+  PASS  source failure rolled back session
+
+[Mirror] lab fallback port_index
+  PASS  sync with unmapped source ifindex
+  PASS  fallback port_index used
+
+[Mirror] clear
+  PASS  clear session 2
+  PASS  SDK session 1 removed
+  PASS  session 2 not installed
+  PASS  invalid clear rejected
+  PASS  stats unsupported
+
+[Summary] PASS=42 FAIL=0

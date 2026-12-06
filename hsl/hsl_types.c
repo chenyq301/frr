@@ -81,4 +81,16 @@ void hsl_debug_set(const char *spec)
 		hsl_debug_mask |= HSL_DBG_TRACE;
 	if (strstr(spec, "lag"))
 		hsl_debug_mask |= HSL_DBG_LAG;
+	if (strstr(spec, "if"))
+		hsl_debug_mask |= HSL_DBG_IF;
+	if (strstr(spec, "host"))
+		hsl_debug_mask |= HSL_DBG_HOST;
+	if (strstr(spec, "route"))
+		hsl_debug_mask |= HSL_DBG_ROUTE;
+	if (strstr(spec, "fdb"))
+		hsl_debug_mask |= HSL_DBG_FDB;
+	if (strstr(spec, "mirror") || strstr(spec, "span"))
+		hsl_debug_mask |= HSL_DBG_MIRROR;
+	if (strstr(spec, "pkt") || strstr(spec, "packet"))
+		hsl_debug_mask |= HSL_DBG_PKT;
 }

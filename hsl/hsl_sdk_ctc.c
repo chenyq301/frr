@@ -51,6 +51,7 @@
 #include "hsai_acl.h"
 #include "hsai_qos.h"
 #include "hsai_if.h"
+#include "hsai_svi.h"
 #include "xnt_tl_api.h"
 #endif
 
@@ -187,6 +188,86 @@ static uint32_t hsai_gport(uint32_t port_index)
 #else
 	return port_index;
 #endif
+}
+
+/* -------------------------------------------------------------------------
+ * Interface / SVI boundary
+ * ------------------------------------------------------------------------- */
+
+int hsl_sdk_ctc_if_init(void)
+{
+	/*
+	 * HSAI API: hsai_module_init() initializes HSAI_MODULE_INTERFACE.
+	 * On a board this is done once by the adapter; keep the call
+	 * idempotent for the HSL reference build.
+	 */
+	(void)hsl_sdk_ctc_init();
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI IF init: hsai_if_module_init()");
+	return hsai_done("hsai_if_module_init", 0);
+}
+
+int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
+			      const char *ifname, uint32_t *gport,
+			      uint16_t *l3if_id)
+{
+	int ret;
+
+	if (!gport || !l3if_id || !ifindex)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * Board path: hsai_svi_create() enables the VLAN L3 interface, reads
+	 * the SDK-assigned gport from the L3IF create path and publishes the
+	 * ifindex <-> gport mapping in the HSAI interface module.
+	 *
+	 * The host reference build keeps a deterministic fake gport so the
+	 * forward/reverse mapping can be tested without hardware.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI-API hsai_svi_create vlan=%u ifindex=%u name=%s", vlan,
+		ifindex, ifname ? ifname : "-");
+
+#ifdef HSL_USE_REAL_HSAI
+	ret = hsai_svi_create(vlan, ifindex, l3if_id, gport);
+	if (ret < 0) {
+		HSL_LOG(HSL_DBG_ERROR,
+			"HSAI hsai_svi_create vlan=%u failed: %d", vlan, ret);
+		return HSL_ERR_SDK;
+	}
+#else
+	ret = hsai_done("hsai_svi_create", 0);
+	if (ret)
+		return HSL_ERR_SDK;
+
+	*l3if_id = (uint16_t)(0x100 + vlan);
+	*gport = (uint32_t)(0x1000 + vlan);
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI-API hsai_svi_create returned vlan=%u gport=%u l3if=%u",
+		vlan, *gport, *l3if_id);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_if_svi_delete(uint16_t vlan)
+{
+	int ret;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI-API hsai_svi_delete vlan=%u", vlan);
+#ifdef HSL_USE_REAL_HSAI
+	ret = hsai_svi_delete(vlan);
+	if (ret < 0 && ret != HSAI_E_NOT_EXIST) {
+		HSL_LOG(HSL_DBG_ERROR,
+			"HSAI hsai_svi_delete vlan=%u failed: %d", vlan, ret);
+		return HSL_ERR_SDK;
+	}
+#else
+	ret = hsai_done("hsai_svi_delete", 0);
+	if (ret)
+		return HSL_ERR_SDK;
+#endif
+	return HSL_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -1929,4 +2010,730 @@ int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members)
 	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG max members: %u", *max_members);
 	return sdk_done("xnt_tl_linkagg_get_max_members", 0);
+}
+
+/* =========================================================================
+ * Packet / CPU exception boundary
+ * ========================================================================= */
+
+static hsl_sdk_pkt_rx_cb pkt_rx_cb;
+static void *pkt_rx_cookie;
+static bool pkt_inited;
+
+static uint32_t pkt_class_ethertype(uint8_t cls)
+{
+	switch (cls) {
+	case HSL_SDK_PKT_LACP:
+		return 0x8809;
+	case HSL_SDK_PKT_EAPOL:
+		return 0x888E;
+	case HSL_SDK_PKT_LLDP:
+		return 0x88CC;
+	case HSL_SDK_PKT_PTP:
+		return 0x88F7;
+	default:
+		return 0;
+	}
+}
+
+static uint32_t pkt_class_reason(uint8_t cls)
+{
+	/* HSAI XNT_TL_PACKET_TO_CPU_REASON_USER_DEFINED_INDEXn.
+	 * The host build does not include xnt_tl_api.h, so keep the numeric
+	 * values in sync with that enum. */
+	switch (cls) {
+	case HSL_SDK_PKT_LACP:
+		return 1;
+	case HSL_SDK_PKT_EAPOL:
+		return 2;
+	case HSL_SDK_PKT_LLDP:
+		return 3;
+	case HSL_SDK_PKT_PTP:
+		return 5;
+	default:
+		return 0;
+	}
+}
+
+#ifdef HSL_USE_REAL_HSAI
+static void hsl_sdk_pkt_hsai_rx(xnt_tl_packet_rx_t *rx)
+{
+	struct hsl_sdk_pkt_meta meta;
+
+	if (!rx || !rx->pkt || !pkt_rx_cb)
+		return;
+
+	memset(&meta, 0, sizeof(meta));
+	meta.port_index = rx->port_index;
+	meta.gport = rx->gport;
+	meta.vlan = rx->vlan;
+	meta.outer_vlan = rx->outer_vlan;
+	meta.ethertype = 0;
+	meta.reason = (uint8_t)rx->reason;
+	meta.cls = HSL_SDK_PKT_OTHER;
+	meta.flags = 0;
+	meta.len = rx->len;
+	meta.timestamp_ns = rx->timestamp_ns;
+
+	pkt_rx_cb(&meta, rx->pkt, rx->len, pkt_rx_cookie);
+}
+#endif
+
+int hsl_sdk_ctc_pkt_init(void)
+{
+	if (pkt_inited)
+		return HSL_OK;
+	pkt_inited = true;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet SDK init via HSAI");
+
+#ifdef HSL_USE_REAL_HSAI
+	{
+		struct xnt_tl_cpu_traffic_l2hdr_proto_config cfg;
+		static const struct {
+			uint8_t cls;
+			uint32_t ethertype;
+			xnt_tl_packet_to_cpu_reason_t reason;
+		} customs[] = {
+			{HSL_SDK_PKT_LACP, 0x8809,
+			 XNT_TL_PACKET_TO_CPU_REASON_USER_DEFINED_INDEX1},
+			{HSL_SDK_PKT_EAPOL, 0x888E,
+			 XNT_TL_PACKET_TO_CPU_REASON_USER_DEFINED_INDEX2},
+			{HSL_SDK_PKT_LLDP, 0x88CC,
+			 XNT_TL_PACKET_TO_CPU_REASON_USER_DEFINED_INDEX3},
+			{HSL_SDK_PKT_PTP, 0x88F7,
+			 XNT_TL_PACKET_TO_CPU_REASON_USER_DEFINED_INDEX5},
+		};
+
+		for (size_t i = 0; i < array_size(customs); i++) {
+			memset(&cfg, 0, sizeof(cfg));
+			cfg.l2hdr_proto = customs[i].ethertype;
+			cfg.cpu_reason = customs[i].reason;
+			(void)xnt_tl_cpu_traffic_l2hdr_proto_cpu_reason_add(&cfg);
+			HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+				"HSAI-API l2hdr_proto_add ethertype=0x%04x class=%u",
+				customs[i].ethertype, customs[i].cls);
+		}
+	}
+	(void)xnt_tl_packet_rx_callback_registry(hsl_sdk_pkt_hsai_rx);
+#else
+	(void)hsai_done("xnt_tl_packet_rx_callback_registry", 0);
+#endif
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet SDK init done");
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_pkt_rx_register(hsl_sdk_pkt_rx_cb cb, void *cookie)
+{
+	pkt_rx_cb = cb;
+	pkt_rx_cookie = cookie;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet RX callback register cb=%p cookie=%p", (void *)cb,
+		cookie);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_pkt_port_add(uint32_t port_index, uint32_t gport,
+			     const char *name)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet port add port_index=%u gport=%u name=%s", port_index,
+		gport, name ? name : "-");
+	return hsai_done("xnt_tl_cpu_traffic_port_add", 0);
+}
+
+int hsl_sdk_ctc_pkt_port_del(uint32_t port_index)
+{
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet port del port_index=%u", port_index);
+	return hsai_done("xnt_tl_cpu_traffic_port_del", 0);
+}
+
+int hsl_sdk_ctc_pkt_class_set(uint8_t cls, bool enable, uint8_t action)
+{
+	uint32_t ethertype = pkt_class_ethertype(cls);
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet class set cls=%u enable=%d action=%u ethertype=0x%04x reason=%u",
+		cls, enable, action, ethertype, pkt_class_reason(cls));
+
+#ifdef HSL_USE_REAL_HSAI
+	if (cls == HSL_SDK_PKT_BPDU) {
+		if (hsl_hsai_ext_pkt_l2pdu_set(cls, enable, action) < 0)
+			return HSL_ERR_SDK;
+		return HSL_OK;
+	}
+
+	if (!ethertype)
+		return HSL_ERR_NOTSUP;
+
+	if (enable) {
+		struct xnt_tl_cpu_traffic_l2hdr_proto_config cfg;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.l2hdr_proto = ethertype;
+		cfg.cpu_reason = (xnt_tl_packet_to_cpu_reason_t)
+			(XNT_TL_PACKET_TO_CPU_REASON_USER_DEFINED_INDEX_DEFAULT +
+			 pkt_class_reason(cls) - 1);
+		if (xnt_tl_cpu_traffic_l2hdr_proto_cpu_reason_add(&cfg) < 0)
+			return HSL_ERR_SDK;
+	} else {
+		if (xnt_tl_cpu_traffic_l2hdr_proto_cpu_reason_del(ethertype) < 0)
+			return HSL_ERR_SDK;
+	}
+	return HSL_OK;
+#else
+	return hsai_done(enable ? "xnt_tl_cpu_traffic_cpu_reason_add"
+				: "xnt_tl_cpu_traffic_cpu_reason_del",
+			 0);
+#endif
+}
+
+int hsl_sdk_ctc_pkt_port_action_set(uint32_t port_index, uint8_t cls,
+				    uint8_t action)
+{
+	uint32_t ethertype = pkt_class_ethertype(cls);
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet port action port_index=%u cls=%u action=%u ethertype=0x%04x",
+		port_index, cls, action, ethertype);
+
+#ifdef HSL_USE_REAL_HSAI
+	if (cls == HSL_SDK_PKT_BPDU)
+		return hsl_hsai_ext_pkt_l2pdu_port_set(port_index, cls, action) < 0
+			       ? HSL_ERR_SDK
+			       : HSL_OK;
+
+	if (!ethertype)
+		return HSL_ERR_NOTSUP;
+
+	{
+		struct xnt_tl_cpu_traffic_port_config cfg;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.port_index = (uint8_t)port_index;
+		cfg.l2hdr_proto = ethertype;
+		switch (action) {
+		case HSL_SDK_PKT_ACTION_REDIRECT:
+			cfg.action = XNT_TL_L2PDU_ACTION_TYPE_REDIRECT_TO_CPU;
+			break;
+		case HSL_SDK_PKT_ACTION_COPY:
+			cfg.action = XNT_TL_L2PDU_ACTION_TYPE_COPY_TO_CPU;
+			break;
+		case HSL_SDK_PKT_ACTION_DISCARD:
+			cfg.action = XNT_TL_L2PDU_ACTION_TYPE_DISCARD;
+			break;
+		default:
+			cfg.action = XNT_TL_L2PDU_ACTION_TYPE_FWD;
+			break;
+		}
+		if (action == HSL_SDK_PKT_ACTION_FWD)
+			(void)xnt_tl_cpu_traffic_l2hdr_proto_port_action_del(
+				cfg.port_index, cfg.l2hdr_proto);
+		else if (xnt_tl_cpu_traffic_l2hdr_proto_port_action_add(&cfg) < 0)
+			return HSL_ERR_SDK;
+	}
+	return HSL_OK;
+#else
+	return hsai_done("xnt_tl_cpu_traffic_port_action", 0);
+#endif
+}
+
+int hsl_sdk_ctc_pkt_tx(uint32_t port_index, uint16_t vlan, uint32_t flags,
+		       const void *data, size_t len)
+{
+	if (!data || !len)
+		return HSL_ERR_INVAL;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet TX port_index=%u vlan=%u flags=0x%x len=%zu",
+		port_index, vlan, flags, len);
+
+#ifdef HSL_USE_REAL_HSAI
+	{
+		xnt_tl_packet_tx_t tx;
+
+		memset(&tx, 0, sizeof(tx));
+		tx.port_index = (uint8_t)port_index;
+		tx.vlan = vlan;
+		tx.len = len;
+		tx.pkt = (uint8_t *)data;
+		/* Extended flags; existing HSAI ignores tx.flags. */
+		tx.flags = flags;
+		if (xnt_tl_packet_tx(&tx) < 0)
+			return HSL_ERR_SDK;
+	}
+	return HSL_OK;
+#else
+	return hsai_done("xnt_tl_packet_tx", 0);
+#endif
+}
+
+void hsl_sdk_ctc_pkt_sim_rx(uint32_t port_index, uint16_t vlan,
+			    const uint8_t *data, size_t len)
+{
+	struct hsl_sdk_pkt_meta meta;
+
+	if (!pkt_rx_cb || !data || !len)
+		return;
+
+	memset(&meta, 0, sizeof(meta));
+	meta.port_index = port_index;
+	meta.gport = port_index;
+	meta.vlan = vlan;
+	meta.len = len;
+	meta.cls = HSL_SDK_PKT_OTHER;
+
+	pkt_rx_cb(&meta, data, len, pkt_rx_cookie);
+}
+
+/* -------------------------------------------------------------------------
+ * Host (ARP) / route (FIB) boundary
+ * ------------------------------------------------------------------------- */
+
+static uint32_t hsl_sdk_host_seq;
+static uint32_t hsl_sdk_nexthop_seq = 0x1000;
+
+int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
+			 uint16_t vlan, uint32_t gport, uint8_t subif,
+			 uint32_t *arp_id, uint32_t *nexthop_id)
+{
+	int ret;
+
+	if (!mac || !arp_id || !nexthop_id)
+		return HSL_ERR_INVAL;
+
+	ret = hsai_done("hsai_ipuc_arp_ipv4_add", 0);
+	if (ret)
+		return HSL_ERR_SDK;
+
+	hsl_sdk_host_seq++;
+	*arp_id = 0x100 + hsl_sdk_host_seq;
+	*nexthop_id = hsl_sdk_nexthop_seq++;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
+		"HSAI-API hsai_ipuc_arp_ipv4_add vrf=%u ip=0x%08x "
+		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u "
+		"subif=%u arp=%u nh=%u",
+		vrf_id, ip, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+		vlan, gport, subif, *arp_id, *nexthop_id);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_host_update(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
+			    uint16_t vlan, uint32_t gport)
+{
+	int ret;
+
+	if (!mac)
+		return HSL_ERR_INVAL;
+
+	ret = hsai_done("hsai_ipuc_arp_ipv4_update", 0);
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
+		"HSAI-API hsai_ipuc_arp_ipv4_update vrf=%u ip=0x%08x "
+		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u",
+		vrf_id, ip, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+		vlan, gport);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip)
+{
+	int ret = hsai_done("hsai_ipuc_arp_ipv4_del", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
+		"HSAI-API hsai_ipuc_arp_ipv4_del vrf=%u ip=0x%08x", vrf_id,
+		ip);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			  uint32_t nh_ip, uint32_t flags)
+{
+	int ret = hsai_done("hsai_ipuc_fib_ipv4_default_add", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_ipuc_fib_ipv4_default_add vrf=%u "
+		"prefix=0x%08x/%u nh=0x%08x flags=0x%x",
+		vrf_id, prefix, len, nh_ip, flags);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			     uint32_t nh_ip, uint32_t flags)
+{
+	int ret = hsai_done("hsai_ipuc_fib_ipv4_default_set", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_ipuc_fib_ipv4_default_set vrf=%u "
+		"prefix=0x%08x/%u nh=0x%08x flags=0x%x",
+		vrf_id, prefix, len, nh_ip, flags);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
+{
+	int ret = hsai_done("hsai_ipuc_fib_ipv4_del", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_ipuc_fib_ipv4_del vrf=%u prefix=0x%08x/%u",
+		vrf_id, prefix, len);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,
+			       uint32_t gport, const uint8_t *mac,
+			       uint32_t flags)
+{
+	int ret = hsai_done("hsai_ipuc_fib_host_add", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_ipuc_fib_host_add vrf=%u ip=0x%08x/%u "
+		"gport=%u mac=%02x:%02x:%02x:%02x:%02x:%02x flags=0x%x",
+		vrf_id, ip, len, gport, mac ? mac[0] : 0, mac ? mac[1] : 0,
+		mac ? mac[2] : 0, mac ? mac[3] : 0, mac ? mac[4] : 0,
+		mac ? mac[5] : 0, flags);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_host_route_update(uint16_t vrf_id, uint32_t ip, uint8_t len,
+				  uint32_t gport, const uint8_t *mac,
+				  uint32_t flags)
+{
+	int ret = hsai_done("hsai_ipuc_fib_host_update", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_ipuc_fib_host_update vrf=%u ip=0x%08x/%u "
+		"gport=%u mac=%02x:%02x:%02x:%02x:%02x:%02x flags=0x%x",
+		vrf_id, ip, len, gport, mac ? mac[0] : 0, mac ? mac[1] : 0,
+		mac ? mac[2] : 0, mac ? mac[3] : 0, mac ? mac[4] : 0,
+		mac ? mac[5] : 0, flags);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_host_route_del(uint16_t vrf_id, uint32_t ip, uint8_t len)
+{
+	int ret = hsai_done("hsai_ipuc_fib_host_del", 0);
+
+	if (ret)
+		return HSL_ERR_SDK;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_ipuc_fib_host_del vrf=%u ip=0x%08x/%u",
+		vrf_id, ip, len);
+	return HSL_OK;
+}
+
+/* =========================================================================
+ * Mirror / SPAN boundary
+ *
+ * HSAI 2.0.21 exposes a narrow local L2SPAN model:
+ *   - at most 4 sessions (CTC MAX_CTC_MIRROR_SESSION_ID);
+ *   - destination port is created implicitly by dst_port_en_add();
+ *   - source ports carry ingress/egress/both direction;
+ *   - no structured stats/get API.
+ *
+ * The HSL mirror object owns the session/source state and capability checks.
+ * This boundary only translates HSL calls to HSAI and keeps the direct CTC
+ * reference calls commented.
+ * ========================================================================= */
+
+static struct {
+	bool used;
+	uint32_t dest_port_index;
+	bool source_present[HSL_SDK_MIRROR_MAX_PORTS];
+	uint8_t source_dir[HSL_SDK_MIRROR_MAX_PORTS];
+} sdk_mirror[HSL_SDK_MIRROR_MAX_SESSIONS];
+
+int hsl_sdk_ctc_mirror_init(void)
+{
+	memset(sdk_mirror, 0, sizeof(sdk_mirror));
+
+	/*
+	 * HSAI has no explicit mirror module init in this SDK release.  The
+	 * platform/NOS bring-up owns ctc_mirror_init(); FRR HSL must not call
+	 * it directly.
+	 */
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+		"Mirror SDK init via HSAI (no explicit init API)");
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_mirror_max_sessions(void)
+{
+	return HSL_SDK_MIRROR_MAX_SESSIONS;
+}
+
+int hsl_sdk_ctc_mirror_session_add(const struct hsl_ctc_mirror_session *s)
+{
+	if (!s || s->session_id >= HSL_SDK_MIRROR_MAX_SESSIONS ||
+	    !s->dest_port_index)
+		return HSL_ERR_INVAL;
+	if (s->dest_port_index > 0xff)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API (preferred):
+	 *   xnt_tl_mirror_dst_port_en_add(dest_port_index, session_id);
+	 *
+	 * Meaning: create a local L2SPAN session and set its destination port.
+	 * This is the only create path; source ports must be added afterwards.
+	 *
+	 * Direct CTC SDK reference (do NOT call from FRR HSL):
+	 *   ctc_mirror_dest_t dest = {0};
+	 *   dest.session_id = session_id;
+	 *   dest.dest_gport = gport;
+	 *   dest.type = CTC_MIRROR_L2SPAN_SESSION;
+	 *   dest.dir = CTC_BOTH_DIRECTION;
+	 *   ctc_mirror_add_session(&dest);
+	 */
+	if (sdk_mirror[s->session_id].used)
+		return HSL_ERR_EXIST;
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_mirror_dst_port_en_add((uint8_t)s->dest_port_index,
+					  s->session_id))
+		return HSL_ERR_SDK;
+#endif
+	{
+		int ret = sdk_done("xnt_tl_mirror_dst_port_en_add", 0);
+
+		if (ret)
+			return ret;
+	}
+	sdk_mirror[s->session_id].used = true;
+	sdk_mirror[s->session_id].dest_port_index = s->dest_port_index;
+	memset(sdk_mirror[s->session_id].source_present, 0,
+	       sizeof(sdk_mirror[s->session_id].source_present));
+	memset(sdk_mirror[s->session_id].source_dir, 0,
+	       sizeof(sdk_mirror[s->session_id].source_dir));
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+		"Mirror session add: session_id=%u dest_port_index=%u type=%u",
+		s->session_id, s->dest_port_index, s->type);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_mirror_session_del(uint8_t session_id,
+				   uint32_t dest_port_index)
+{
+	if (session_id >= HSL_SDK_MIRROR_MAX_SESSIONS)
+		return HSL_ERR_INVAL;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_mirror_dst_port_en_del(session_id);
+	 *
+	 * Meaning: remove the session.  Note the HSAI implementation currently
+	 * writes dest_gport = session_id instead of the real destination port;
+	 * HSL passes dest_port_index for logging and future HSAI fixes.
+	 *
+	 * Direct CTC SDK reference (do NOT call from FRR HSL):
+	 *   ctc_mirror_dest_t dest = {0};
+	 *   dest.session_id = session_id;
+	 *   dest.dest_gport = real_dest_gport;
+	 *   dest.type = CTC_MIRROR_L2SPAN_SESSION;
+	 *   dest.dir = CTC_BOTH_DIRECTION;
+	 *   ctc_mirror_remove_session(&dest);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_mirror_dst_port_en_del(session_id))
+		return HSL_ERR_SDK;
+#endif
+	{
+		int ret = sdk_done("xnt_tl_mirror_dst_port_en_del", 0);
+
+		if (ret)
+			return ret;
+	}
+	memset(&sdk_mirror[session_id], 0, sizeof(sdk_mirror[session_id]));
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+		"Mirror session del: session_id=%u dest_port_index=%u",
+		session_id, dest_port_index);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_mirror_source_add(uint8_t session_id, uint32_t port_index,
+				  uint8_t dir)
+{
+	if (session_id >= HSL_SDK_MIRROR_MAX_SESSIONS || !port_index ||
+	    port_index >= HSL_SDK_MIRROR_MAX_PORTS ||
+	    dir > HSL_CTC_MIRROR_DIR_BOTH)
+		return HSL_ERR_INVAL;
+	if (!sdk_mirror[session_id].used)
+		return HSL_ERR_NOENT;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_mirror_src_port_en_add(port_index, dir, session_id);
+	 *
+	 * Meaning: bind one source port and direction to the session.  The
+	 * session must already exist (dst_port_en_add was called first).
+	 *
+	 * Direct CTC SDK reference (do NOT call from FRR HSL):
+	 *   ctc_mirror_set_port_en(gport, ctc_dir, TRUE, session_id);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	{
+		xnt_tl_mirror_dir_t ha_dir = XNT_TL_MIRROR_DIR_BOTH_DIRECTION;
+
+		if (dir == HSL_CTC_MIRROR_DIR_INGRESS)
+			ha_dir = XNT_TL_MIRROR_DIR_INGRESS;
+		else if (dir == HSL_CTC_MIRROR_DIR_EGRESS)
+			ha_dir = XNT_TL_MIRROR_DIR_EGRESS;
+		if (xnt_tl_mirror_src_port_en_add((uint8_t)port_index, ha_dir,
+						  session_id))
+			return HSL_ERR_SDK;
+	}
+#endif
+	{
+		int ret = sdk_done("xnt_tl_mirror_src_port_en_add", 0);
+
+		if (ret)
+			return ret;
+	}
+	sdk_mirror[session_id].source_present[port_index] = true;
+	sdk_mirror[session_id].source_dir[port_index] = dir;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+		"Mirror source add: session_id=%u port_index=%u dir=%u",
+		session_id, port_index, dir);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_mirror_source_del(uint8_t session_id, uint32_t port_index,
+				  uint8_t dir)
+{
+	if (session_id >= HSL_SDK_MIRROR_MAX_SESSIONS || !port_index ||
+	    port_index >= HSL_SDK_MIRROR_MAX_PORTS ||
+	    dir > HSL_CTC_MIRROR_DIR_BOTH)
+		return HSL_ERR_INVAL;
+	if (!sdk_mirror[session_id].used)
+		return HSL_ERR_NOENT;
+
+	/*
+	 * HSAI API:
+	 *   xnt_tl_mirror_src_port_en_del(port_index, dir, session_id);
+	 *
+	 * Meaning: unbind one source port/direction from the session.
+	 *
+	 * Known HSAI bug: hsai_mirror_src_port_del() passes session_id 0 to
+	 * ctc_mirror_set_port_en() instead of the caller's session_id.  HSL
+	 * keeps the full tuple so the board fix can be verified from logs.
+	 *
+	 * Direct CTC SDK reference (do NOT call from FRR HSL):
+	 *   ctc_mirror_set_port_en(gport, ctc_dir, FALSE, session_id);
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	{
+		xnt_tl_mirror_dir_t ha_dir = XNT_TL_MIRROR_DIR_BOTH_DIRECTION;
+
+		if (dir == HSL_CTC_MIRROR_DIR_INGRESS)
+			ha_dir = XNT_TL_MIRROR_DIR_INGRESS;
+		else if (dir == HSL_CTC_MIRROR_DIR_EGRESS)
+			ha_dir = XNT_TL_MIRROR_DIR_EGRESS;
+		if (xnt_tl_mirror_src_port_en_del((uint8_t)port_index, ha_dir,
+						  session_id))
+			return HSL_ERR_SDK;
+	}
+#endif
+	{
+		int ret = sdk_done("xnt_tl_mirror_src_port_en_del", 0);
+
+		if (ret)
+			return ret;
+	}
+	sdk_mirror[session_id].source_present[port_index] = false;
+	sdk_mirror[session_id].source_dir[port_index] = 0;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+		"Mirror source del: session_id=%u port_index=%u dir=%u",
+		session_id, port_index, dir);
+	return HSL_OK;
+}
+
+int hsl_sdk_ctc_mirror_info_getall(uint8_t lchip)
+{
+	/*
+	 * HSAI API:
+	 *   xnt_tl_mirror_info_getall(lchip);
+	 *
+	 * Meaning: print the chip mirror table (sys_usw_mirror_show_brief).
+	 * There is no structured readback; HSL must not parse the text.
+	 */
+#ifdef HSL_USE_REAL_HSAI
+	if (xnt_tl_mirror_info_getall(lchip))
+		return HSL_ERR_SDK;
+#endif
+	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+		"Mirror info getall: lchip=%u (text output only)", lchip);
+	return sdk_done("xnt_tl_mirror_info_getall", 0);
+}
+
+int hsl_sdk_ctc_mirror_session_get(uint8_t session_id,
+				   uint32_t *dest_port_index,
+				   uint16_t *source_count)
+{
+	uint16_t count = 0;
+
+	if (session_id >= HSL_SDK_MIRROR_MAX_SESSIONS)
+		return HSL_ERR_INVAL;
+#ifdef HSL_USE_REAL_HSAI
+	/* HSAI has no structured mirror get. */
+	return HSL_ERR_NOTSUP;
+#else
+	if (!sdk_mirror[session_id].used)
+		return HSL_ERR_NOENT;
+	for (uint32_t p = 0; p < HSL_SDK_MIRROR_MAX_PORTS; p++)
+		if (sdk_mirror[session_id].source_present[p])
+			count++;
+	if (dest_port_index)
+		*dest_port_index = sdk_mirror[session_id].dest_port_index;
+	if (source_count)
+		*source_count = count;
+	return HSL_OK;
+#endif
+}
+
+int hsl_sdk_ctc_mirror_source_get(uint8_t session_id, uint32_t port_index,
+				  uint8_t *dir, bool *present)
+{
+	if (session_id >= HSL_SDK_MIRROR_MAX_SESSIONS ||
+	    port_index >= HSL_SDK_MIRROR_MAX_PORTS)
+		return HSL_ERR_INVAL;
+#ifdef HSL_USE_REAL_HSAI
+	/* HSAI has no structured mirror get. */
+	return HSL_ERR_NOTSUP;
+#else
+	if (!sdk_mirror[session_id].used)
+		return HSL_ERR_NOENT;
+	if (dir)
+		*dir = sdk_mirror[session_id].source_dir[port_index];
+	if (present)
+		*present = sdk_mirror[session_id].source_present[port_index];
+	return HSL_OK;
+#endif
 }

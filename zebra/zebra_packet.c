@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Zebra packet broker implementation.
+ */
+
+#include <zebra.h>
+
+#include "command.h"
+#include "if.h"
+#include "log.h"
+#include "memory.h"
+#include "privs.h"
+#include "stream.h"
+#include "vrf.h"
+#include "vty.h"
+#include "zclient.h"
+
+#include "hsl/hsl_packet.h"
+#include "hsl/hsl_packet_linux.h"
+#include "lib/packet_broker.h"
+#include "zebra/debug.h"
+#include "zebra/interface.h"
+#include "zebra/zapi_msg.h"
+#include "zebra/zebra_packet.h"
+#include "zebra/zebra_router.h"
+#include "zebra/zserv.h"
+
+DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_PACKET_SUB, "zebra packet subscription");
+
+extern struct zebra_privs_t zserv_privs;
+
+static void zebra_packet_hsl_log(const char *msg)
+{
+	if (IS_ZEBRA_DEBUG_PACKET)
+		zlog_debug("hsl-packet: %s", msg);
+}
+
+struct zebra_packet_sub {
+	struct zebra_packet_sub *next;
+	struct zserv *client;
+	uint8_t cls;
+	uint32_t ifindex;
+	uint16_t vid;
+	uint16_t ethertype;
+	uint8_t dmac[6];
+	uint8_t dmac_mask[6];
+	uint32_t flags;
+};
+
+static struct zebra_packet_sub *packet_subs;
+static struct event *packet_read_event;
+
+static const char *packet_class_str(uint8_t cls)
+{
+	return hsl_packet_class_str(cls);
+}
+
+static bool packet_sub_match(const struct zebra_packet_sub *sub,
+			     const struct hsl_pkt_meta *meta)
+{
+	bool dmac_filter = false;
+
+	if (sub->cls != meta->cls)
+		return false;
+	if (sub->ifindex && sub->ifindex != meta->port_index)
+		return false;
+	if (sub->vid && sub->vid != meta->vlan)
+		return false;
+	if (sub->ethertype && sub->ethertype != meta->ethertype)
+		return false;
+
+	for (size_t i = 0; i < 6; i++)
+		if (sub->dmac_mask[i]) {
+			dmac_filter = true;
+			break;
+		}
+	if (dmac_filter) {
+		for (size_t i = 0; i < 6; i++) {
+			if ((meta->dst_mac[i] & sub->dmac_mask[i]) !=
+			    (sub->dmac[i] & sub->dmac_mask[i]))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+static void zebra_packet_send_rx(struct zebra_packet_sub *sub,
+				 const struct hsl_pkt_meta *meta,
+				 const uint8_t *data, size_t len)
+{
+	struct stream *s;
+	uint16_t send_len;
+
+	if (!sub->client || sub->client->is_closed)
+		return;
+
+	send_len = len > (ZEBRA_MAX_PACKET_SIZ - 128)
+			   ? (ZEBRA_MAX_PACKET_SIZ - 128)
+			   : (uint16_t)len;
+
+	s = stream_new(ZEBRA_MAX_PACKET_SIZ);
+	zclient_create_header(s, ZEBRA_PACKET_RX, VRF_DEFAULT);
+	stream_putc(s, ZAPI_PACKET_VERSION);
+	stream_putc(s, sub->cls);
+	stream_putc(s, meta->reason);
+	stream_putc(s, meta->flags);
+	stream_putl(s, meta->port_index);
+	stream_putl(s, meta->gport);
+	stream_putw(s, meta->vlan);
+	stream_putw(s, meta->outer_vlan);
+	stream_putw(s, meta->ethertype);
+	stream_put(s, meta->src_mac, 6);
+	stream_put(s, meta->dst_mac, 6);
+	stream_putq(s, meta->timestamp_ns);
+	stream_putw(s, send_len);
+	stream_put(s, data, send_len);
+	stream_putw_at(s, 0, stream_get_endp(s));
+
+	if (IS_ZEBRA_DEBUG_PACKET)
+		zlog_debug("packet: RX %s ifindex=%u len=%zu -> client %d",
+			   packet_class_str(sub->cls), meta->port_index, len,
+			   sub->client->sock);
+	(void)zserv_send_message(sub->client, s);
+
+	if (send_len != len)
+		zlog_debug("packet: truncated %s frame from %zu to %u bytes",
+			   packet_class_str(meta->cls), len, send_len);
+}
+
+static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
+				const uint8_t *data, size_t len, void *cookie);
+
+static void zebra_packet_arp_rx(const struct hsl_pkt_meta *meta,
+				const uint8_t *data, size_t len, void *cookie)
+{
+	/* ARP has two consumers: the kernel stack and arpd.  Inject one
+	 * copy into the kernel TAP and let the normal subscription path
+	 * deliver the other copy to arpd. */
+	(void)hsl_packet_linux_inject_kernel(data, len);
+	if (IS_ZEBRA_DEBUG_PACKET)
+		zlog_debug("packet: ARP kernel copy ifindex=%u len=%zu",
+			   meta->port_index, len);
+	if (IS_ZEBRA_DEBUG_PACKET)
+		zlog_debug("packet: ARP arpd copy ifindex=%u len=%zu",
+			   meta->port_index, len);
+	zebra_packet_hsl_rx(meta, data, len, cookie);
+}
+
+static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
+				const uint8_t *data, size_t len, void *cookie)
+{
+	struct zebra_packet_sub *sub;
+
+	(void)cookie;
+
+	if (!meta || !data)
+		return;
+
+	for (sub = packet_subs; sub; sub = sub->next) {
+		if (!packet_sub_match(sub, meta))
+			continue;
+		zebra_packet_send_rx(sub, meta, data, len);
+	}
+}
+
+static struct zebra_packet_sub *
+zebra_packet_sub_find(struct zserv *client, uint8_t cls, uint32_t ifindex,
+		      uint16_t vid)
+{
+	struct zebra_packet_sub *sub;
+
+	for (sub = packet_subs; sub; sub = sub->next)
+		if (sub->client == client && sub->cls == cls &&
+		    sub->ifindex == ifindex && sub->vid == vid)
+			return sub;
+	return NULL;
+}
+
+static void zebra_packet_sub_free(struct zebra_packet_sub *sub)
+{
+	struct zebra_packet_sub **prev;
+
+	for (prev = &packet_subs; *prev; prev = &(*prev)->next) {
+		if (*prev != sub)
+			continue;
+		*prev = sub->next;
+		XFREE(MTYPE_ZEBRA_PACKET_SUB, sub);
+		return;
+	}
+}
+
+void zread_packet_subscribe(ZAPI_HANDLER_ARGS)
+{
+	struct zapi_packet_sub req;
+	struct zebra_packet_sub *sub;
+
+	(void)hdr;
+	(void)zvrf;
+
+	if (zapi_packet_sub_decode(msg, &req) < 0) {
+		zlog_warn("packet: malformed subscribe message from client %d",
+			  client->sock);
+		return;
+	}
+
+	if (req.cls == 0 || req.cls >= ZAPI_PKT_CLASS_MAX) {
+		zlog_warn("packet: invalid class %u from client %d", req.cls,
+			  client->sock);
+		return;
+	}
+
+	sub = zebra_packet_sub_find(client, req.cls, req.ifindex, req.vid);
+	if (!sub) {
+		sub = XCALLOC(MTYPE_ZEBRA_PACKET_SUB, sizeof(*sub));
+		sub->client = client;
+		sub->next = packet_subs;
+		packet_subs = sub;
+	}
+
+	sub->cls = req.cls;
+	sub->ifindex = req.ifindex;
+	sub->vid = req.vid;
+	sub->ethertype = req.ethertype;
+	memcpy(sub->dmac, req.dmac, sizeof(sub->dmac));
+	memcpy(sub->dmac_mask, req.dmac_mask, sizeof(sub->dmac_mask));
+	sub->flags = req.flags;
+
+	zlog_info("packet: client %d subscribed class=%s ifindex=%u vid=%u",
+		  client->sock, packet_class_str(req.cls), req.ifindex,
+		  req.vid);
+}
+
+void zread_packet_unsubscribe(ZAPI_HANDLER_ARGS)
+{
+	uint8_t version, cls;
+	uint32_t ifindex;
+	struct zebra_packet_sub *sub;
+
+	(void)hdr;
+	(void)zvrf;
+
+	STREAM_GETC(msg, version);
+	if (version != ZAPI_PACKET_VERSION)
+		goto stream_failure;
+	STREAM_GETC(msg, cls);
+	STREAM_GETL(msg, ifindex);
+
+	sub = zebra_packet_sub_find(client, cls, ifindex, 0);
+	if (sub)
+		zebra_packet_sub_free(sub);
+
+	return;
+
+stream_failure:
+	zlog_warn("packet: malformed unsubscribe message from client %d",
+		  client->sock);
+}
+
+void zread_packet_tx(ZAPI_HANDLER_ARGS)
+{
+	uint8_t frame[ZEBRA_MAX_PACKET_SIZ];
+	struct zapi_packet_tx tx;
+	int ret;
+
+	(void)hdr;
+	(void)zvrf;
+
+	if (zapi_packet_tx_decode(msg, &tx, frame, sizeof(frame)) < 0) {
+		zlog_warn("packet: malformed TX message from client %d",
+			  client->sock);
+		return;
+	}
+
+	frr_with_privs(&zserv_privs) {
+		ret = hsl_packet_send(tx.ifindex, tx.vid, frame, tx.len);
+	}
+	if (ret != HSL_OK)
+		zlog_warn("packet: TX ifindex=%u len=%u from client %d failed: %d",
+			  tx.ifindex, tx.len, client->sock, ret);
+}
+
+static int zebra_packet_client_close(struct zserv *client)
+{
+	struct zebra_packet_sub *sub, *next;
+
+	for (sub = packet_subs; sub; sub = next) {
+		next = sub->next;
+		if (sub->client == client)
+			zebra_packet_sub_free(sub);
+	}
+	return 0;
+}
+
+static void zebra_packet_linux_read(struct event *event)
+{
+	(void)event;
+	hsl_packet_linux_read();
+	event_add_read(zrouter.master, zebra_packet_linux_read, NULL,
+		       hsl_packet_linux_fd(), &packet_read_event);
+}
+
+static int packet_test_build(const char *kind, uint8_t *buf, size_t *len)
+{
+	memset(buf, 0, 256);
+
+	if (!strcmp(kind, "stp")) {
+		uint8_t *p = buf;
+		static const uint8_t dst[6] = {0x01, 0x80, 0xc2, 0, 0, 0};
+		static const uint8_t src[6] = {0x02, 0, 0, 0, 0, 1};
+
+		memcpy(p, dst, 6);
+		memcpy(p + 6, src, 6);
+		p[12] = 0x00;
+		p[13] = 0x26; /* LLC + BPDU length */
+		p[14] = 0x42;
+		p[15] = 0x42;
+		p[16] = 0x03;
+		/* BPDU starts at 17. */
+		p[17] = 0x00; p[18] = 0x00; /* protocol id */
+		p[19] = 0x00;		    /* version */
+		p[20] = 0x00;		    /* type: config */
+		p[21] = 0x00;		    /* flags */
+		p[22] = 0x80; p[23] = 0x00; /* root priority */
+		memcpy(p + 24, src, 6);
+		p[30] = 0; p[31] = 0; p[32] = 0; p[33] = 0; /* cost */
+		p[34] = 0x80; p[35] = 0x00;
+		memcpy(p + 36, src, 6);
+		p[42] = 0x80; p[43] = 0x01; /* port id */
+		p[44] = 0; p[45] = 0;       /* message age */
+		p[46] = 0x14; p[47] = 0x00; /* max age 20s */
+		p[48] = 0x02; p[49] = 0x00; /* hello 2s */
+		p[50] = 0x0f; p[51] = 0x00; /* forward delay 15s */
+		*len = 52;
+		return 0;
+	}
+
+	if (!strcmp(kind, "lacp")) {
+		uint8_t *p = buf;
+		static const uint8_t dst[6] = {0x01, 0x80, 0xc2, 0, 0, 2};
+		static const uint8_t src[6] = {0x02, 0, 0, 0, 0, 1};
+		static const uint8_t partner[6] = {0x02, 0, 0, 0, 0, 2};
+
+		memcpy(p, dst, 6);
+		memcpy(p + 6, src, 6);
+		p[12] = 0x88; p[13] = 0x09;
+		p[14] = 0x01; /* LACP subtype */
+		p[15] = 0x01; /* version */
+		/* Actor TLV. */
+		p[16] = 0x01; p[17] = 0x14;
+		p[18] = 0x80; p[19] = 0x00;
+		memcpy(p + 20, src, 6);
+		p[26] = 0x00; p[27] = 0x01; /* key */
+		p[28] = 0x80; p[29] = 0x00;
+		p[30] = 0x00; p[31] = 0x01; /* port id */
+		p[32] = 0x3f;		    /* state */
+		/* Partner TLV. */
+		p[35] = 0x02; p[36] = 0x14;
+		p[37] = 0x80; p[38] = 0x00;
+		memcpy(p + 39, partner, 6);
+		p[45] = 0x00; p[46] = 0x01;
+		p[47] = 0x80; p[48] = 0x00;
+		p[49] = 0x00; p[50] = 0x01;
+		p[51] = 0x3f;
+		/* Collector TLV. */
+		p[54] = 0x03; p[55] = 0x10;
+		p[56] = 0x00; p[57] = 0x00;
+		*len = 124;
+		return 0;
+	}
+
+	if (!strcmp(kind, "dot1x")) {
+		uint8_t *p = buf;
+		static const uint8_t dst[6] = {0x01, 0x80, 0xc2, 0, 0, 3};
+		static const uint8_t src[6] = {0x02, 0, 0, 0, 0, 1};
+
+		memcpy(p, dst, 6);
+		memcpy(p + 6, src, 6);
+		p[12] = 0x88; p[13] = 0x8e;
+		p[14] = 0x02; /* EAPOL version */
+		p[15] = 0x01; /* EAPOL-Start */
+		p[16] = 0x00; p[17] = 0x00;
+		*len = 18;
+		return 0;
+	}
+
+	if (!strcmp(kind, "lldp")) {
+		uint8_t *p = buf;
+		static const uint8_t dst[6] = {0x01, 0x80, 0xc2, 0, 0, 0x0e};
+		static const uint8_t src[6] = {0x02, 0, 0, 0, 0, 1};
+		size_t off = 14;
+
+		memcpy(p, dst, 6);
+		memcpy(p + 6, src, 6);
+		p[12] = 0x88; p[13] = 0xcc;
+		/* Chassis ID: type 1, len 7, subtype 4 + MAC. */
+		p[off++] = 0x02; p[off++] = 0x07;
+		p[off++] = 0x04;
+		memcpy(p + off, src, 6);
+		off += 6;
+		/* Port ID: type 2, len 4, subtype 5 + "pkt". */
+		p[off++] = 0x04; p[off++] = 0x04;
+		p[off++] = 0x05;
+		memcpy(p + off, "pkt", 3);
+		off += 3;
+		/* TTL: type 3, len 2, 120s. */
+		p[off++] = 0x06; p[off++] = 0x02;
+		p[off++] = 0x00; p[off++] = 0x78;
+		/* End of LLDPDU. */
+		p[off++] = 0x00; p[off++] = 0x00;
+		*len = off;
+		return 0;
+	}
+
+	if (!strcmp(kind, "arp")) {
+		uint8_t *p = buf;
+		static const uint8_t dst[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+		static const uint8_t src[6] = {0x02, 0, 0, 0, 0, 1};
+
+		memcpy(p, dst, 6);
+		memcpy(p + 6, src, 6);
+		p[12] = 0x08; p[13] = 0x06;
+		p[14] = 0x00; p[15] = 0x01; /* Ethernet */
+		p[16] = 0x08; p[17] = 0x00; /* IPv4 */
+		p[18] = 0x06; p[19] = 0x04;
+		p[20] = 0x00; p[21] = 0x01; /* request */
+		memcpy(p + 22, src, 6);
+		p[28] = 10; p[29] = 0; p[30] = 0; p[31] = 1;
+		memset(p + 32, 0, 6);
+		p[38] = 10; p[39] = 0; p[40] = 0; p[41] = 2;
+		*len = 42;
+		return 0;
+	}
+
+	return -1;
+}
+
+DEFUN(hsai_packet_rx, hsai_packet_rx_cmd,
+      "hsai packet rx <stp|lacp|dot1x|lldp|arp>$kind [IFNAME]",
+      "HSAI test helpers\n" "Packet operations\n" "Inject a received packet\n"
+      "Spanning Tree BPDU\n" "LACP PDU\n" "802.1X EAPOL-Start\n"
+      "LLDP frame\n" "ARP request\n" "Ingress interface\n")
+{
+	const char *kind = NULL;
+	const char *ifname = NULL;
+	struct interface *ifp;
+	uint8_t frame[256];
+	size_t len;
+
+	for (int i = 0; i < argc; i++) {
+		const char *a = argv[i]->arg;
+
+		if (!a)
+			continue;
+		if (!strcmp(a, "stp") || !strcmp(a, "lacp") ||
+		    !strcmp(a, "dot1x") || !strcmp(a, "lldp") ||
+		    !strcmp(a, "arp"))
+			kind = a;
+		else if (if_lookup_by_name(a, VRF_DEFAULT))
+			ifname = a;
+	}
+	if (!kind) {
+		vty_out(vty, "%% missing packet type\n");
+		return CMD_WARNING;
+	}
+	if (!ifname)
+		ifname = "lo";
+
+	ifp = if_lookup_by_name(ifname, VRF_DEFAULT);
+	if (!ifp) {
+		vty_out(vty, "%% interface %s not found\n", ifname);
+		return CMD_WARNING;
+	}
+
+	if (packet_test_build(kind, frame, &len) < 0) {
+		vty_out(vty, "%% unsupported packet type %s\n", kind);
+		return CMD_WARNING;
+	}
+
+	hsl_packet_rx(ifp->ifindex, frame, len, 0, 0, 0);
+	vty_out(vty, "injected %s frame on %s (%zu bytes)\n", kind,
+		ifp->name, len);
+	return CMD_SUCCESS;
+}
+
+DEFUN(show_packet_broker, show_packet_broker_cmd, "show packet broker",
+      SHOW_STR "Packet broker\n" "Packet broker status\n")
+{
+	struct zebra_packet_sub *sub;
+
+	vty_out(vty, "Packet broker: %s\n",
+		hsl_packet_linux_fd() >= 0 ? "Linux AF_PACKET" : "HSAI/SDK");
+
+	vty_out(vty, "%-8s %-8s %-10s %-12s\n", "Class", "Enabled",
+		"Action", "RX");
+	for (uint8_t cls = HSL_PKT_CLASS_BPDU; cls < HSL_PKT_CLASS_MAX;
+	     cls++) {
+		struct hsl_packet_class_cfg cfg;
+		const struct hsl_packet_stats *st = hsl_packet_stats_get();
+
+		if (hsl_packet_class_get(cls, &cfg) != HSL_OK)
+			continue;
+		vty_out(vty, "%-8s %-8s %-10s %-12llu\n",
+			hsl_packet_class_str(cls), cfg.enabled ? "yes" : "no",
+			hsl_packet_action_str(cfg.action),
+			(unsigned long long)st->rx_packets[cls]);
+	}
+
+	vty_out(vty, "\nSubscriptions:\n");
+	if (!packet_subs)
+		vty_out(vty, "  (none)\n");
+	for (sub = packet_subs; sub; sub = sub->next)
+		vty_out(vty, "  client=%d class=%s ifindex=%u vid=%u\n",
+			sub->client ? sub->client->sock : -1,
+			packet_class_str(sub->cls), sub->ifindex, sub->vid);
+
+	return CMD_SUCCESS;
+}
+
+DEFUN(show_packet_broker_stats, show_packet_broker_stats_cmd,
+      "show packet broker stats",
+      SHOW_STR "Packet broker\n" "Packet broker status\n" "Statistics\n")
+{
+	const struct hsl_packet_stats *st = hsl_packet_stats_get();
+
+	vty_out(vty, "Packet broker statistics:\n");
+	for (uint8_t cls = HSL_PKT_CLASS_BPDU; cls < HSL_PKT_CLASS_MAX;
+	     cls++)
+		vty_out(vty, "  %-8s rx=%-10llu bytes=%-12llu\n",
+			hsl_packet_class_str(cls),
+			(unsigned long long)st->rx_packets[cls],
+			(unsigned long long)st->rx_bytes[cls]);
+	vty_out(vty, "  tx=%llu bytes=%llu\n",
+		(unsigned long long)st->tx_packets,
+		(unsigned long long)st->tx_bytes);
+	vty_out(vty, "  drop: disabled=%llu no-consumer=%llu invalid=%llu send=%llu\n",
+		(unsigned long long)st->drop_disabled,
+		(unsigned long long)st->drop_no_consumer,
+		(unsigned long long)st->drop_invalid,
+		(unsigned long long)st->drop_send);
+
+	return CMD_SUCCESS;
+}
+
+void zebra_packet_init(void)
+{
+	int fd;
+
+	hsl_log_set_callback(zebra_packet_hsl_log);
+	hsl_debug_set("all");
+	hsl_packet_init();
+
+	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_BPDU,
+					   zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_LACP,
+					   zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_EAPOL,
+					   zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_LLDP,
+					   zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_PTP,
+					   zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_ARP,
+					   zebra_packet_arp_rx, NULL);
+
+	frr_with_privs(&zserv_privs) {
+		(void)hsl_packet_linux_init();
+	}
+	fd = hsl_packet_linux_fd();
+	if (fd >= 0)
+		event_add_read(zrouter.master, zebra_packet_linux_read, NULL,
+			       fd, &packet_read_event);
+
+	hook_register(zserv_client_close, zebra_packet_client_close);
+
+	install_element(VIEW_NODE, &show_packet_broker_cmd);
+	install_element(VIEW_NODE, &show_packet_broker_stats_cmd);
+	install_element(ENABLE_NODE, &hsai_packet_rx_cmd);
+
+	zlog_info("packet: broker initialized (%s)",
+		  fd >= 0 ? "Linux AF_PACKET" : "no backend");
+}
+
+void zebra_packet_fini(void)
+{
+	if (packet_read_event)
+		event_cancel(&packet_read_event);
+
+	hsl_packet_linux_fini();
+
+	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_BPDU,
+					     zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_LACP,
+					     zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_EAPOL,
+					     zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_LLDP,
+					     zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_PTP,
+					     zebra_packet_hsl_rx, NULL);
+	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_ARP,
+					     zebra_packet_arp_rx, NULL);
+
+	hsl_packet_fini();
+	hook_unregister(zserv_client_close, zebra_packet_client_close);
+}

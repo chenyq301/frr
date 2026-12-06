@@ -34,6 +34,7 @@ struct dot1x_port *dot1x_ports;
 static int dot1x_eapol_rx_fd = -1;
 static int dot1x_eapol_tx_fd = -1;
 static struct event *dot1x_eapol_event;
+bool dot1x_broker_active;
 
 struct dot1x_eapol_hdr {
 	uint8_t version;
@@ -256,6 +257,9 @@ static int dot1x_eapol_send_dst(struct dot1x_port *port,
 	memcpy(sll.sll_addr, dst->octet, ETH_ALEN);
 
 	port->eapol_tx++;
+	if (dot1xd_debug)
+		zlog_debug("dot1xd: TX EAPOL %s ifindex=%u len=%zu",
+			   port->name, port->ifindex, len);
 	return sendto(dot1x_eapol_tx_fd, data, len, 0,
 		      (struct sockaddr *)&sll, sizeof(sll));
 }
@@ -312,11 +316,39 @@ static void dot1x_eapol_read(struct event *event)
 		}
 		if (!port || !port->enabled || !dot1x_global.enabled)
 			continue;
+		if (dot1x_broker_active)
+			continue;
 		port->eapol_rx++;
 		dot1x_pae_rx(port, &src, buf + 14, (size_t)n - 14);
 	}
 	event_add_read(master, dot1x_eapol_read, NULL, dot1x_eapol_rx_fd,
 		       &dot1x_eapol_event);
+}
+
+void dot1x_eapol_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len)
+{
+	struct dot1x_port *port = NULL;
+	struct ethaddr src;
+
+	if (!frame || len < 14 + 4)
+		return;
+	if (ntohs(*(const uint16_t *)(frame + 12)) != DOT1X_ETH_P_PAE)
+		return;
+
+	for (struct dot1x_port *p = dot1x_ports; p; p = p->next)
+		if (p->ifindex == ifindex) {
+			port = p;
+			break;
+		}
+	if (!port || !port->enabled || !dot1x_global.enabled)
+		return;
+
+	memcpy(src.octet, frame + 6, 6);
+	if (dot1xd_debug)
+		zlog_debug("dot1xd: broker RX EAPOL %s ifindex=%u len=%zu",
+			   port->name, ifindex, len);
+	port->eapol_rx++;
+	dot1x_pae_rx(port, &src, frame + 14, len - 14);
 }
 
 int dot1x_eapol_init(struct event_loop *loop)

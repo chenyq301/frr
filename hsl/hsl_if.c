@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSL interface / SVI object implementation.
+ */
+
+#include "hsl_if.h"
+
+#include <errno.h>
+
+static struct hsl_if_entry if_entries[HSL_IF_MAX_ENTRIES];
+static bool if_inited;
+
+static struct hsl_if_entry *if_alloc(void)
+{
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++) {
+		if (!if_entries[i].used) {
+			memset(&if_entries[i], 0, sizeof(if_entries[i]));
+			if_entries[i].used = true;
+			return &if_entries[i];
+		}
+	}
+	return NULL;
+}
+
+static void if_free(struct hsl_if_entry *e)
+{
+	if (!e)
+		return;
+	memset(e, 0, sizeof(*e));
+}
+
+static struct hsl_if_entry *if_find_ifindex(uint32_t ifindex)
+{
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
+		if (if_entries[i].used && if_entries[i].ifindex == ifindex)
+			return &if_entries[i];
+	return NULL;
+}
+
+static struct hsl_if_entry *if_find_gport(uint32_t gport)
+{
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
+		if (if_entries[i].used && if_entries[i].gport == gport)
+			return &if_entries[i];
+	return NULL;
+}
+
+static struct hsl_if_entry *if_find_vlan(uint16_t vlan)
+{
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
+		if (if_entries[i].used && if_entries[i].type == HSL_IF_TYPE_SVI &&
+		    if_entries[i].vlan == vlan)
+			return &if_entries[i];
+	return NULL;
+}
+
+void hsl_if_init(void)
+{
+	if (if_inited)
+		return;
+	memset(if_entries, 0, sizeof(if_entries));
+	if_inited = true;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF, "IF init");
+	(void)hsl_sdk_ctc_init();
+	(void)hsl_sdk_ctc_if_init();
+}
+
+void hsl_if_fini(void)
+{
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
+		if (if_entries[i].used && if_entries[i].type == HSL_IF_TYPE_SVI)
+			(void)hsl_if_svi_delete(if_entries[i].vlan);
+	memset(if_entries, 0, sizeof(if_entries));
+	if_inited = false;
+}
+
+int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
+		   uint16_t vlan, uint16_t l3if_id, const char *name)
+{
+	struct hsl_if_entry *e;
+
+	if (!if_inited)
+		return HSL_ERR_NOTSUP;
+	if (!ifindex || !gport)
+		return HSL_ERR_INVAL;
+	if (type != HSL_IF_TYPE_PORT && type != HSL_IF_TYPE_SVI)
+		return HSL_ERR_INVAL;
+
+	e = if_find_ifindex(ifindex);
+	if (e) {
+		if (e->gport != gport || e->vlan != vlan || e->type != type)
+			return HSL_ERR_EXIST;
+		return HSL_OK;
+	}
+	e = if_find_gport(gport);
+	if (e)
+		return HSL_ERR_EXIST;
+
+	e = if_alloc();
+	if (!e)
+		return HSL_ERR_NOMEM;
+	e->type = type;
+	e->vlan = vlan;
+	e->ifindex = ifindex;
+	e->port_index = ifindex; /* lab default; board may override */
+	e->gport = gport;
+	e->l3if_id = l3if_id;
+	if (name)
+		snprintf(e->name, sizeof(e->name), "%s", name);
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
+		"IF map add type=%s ifindex=%u gport=%u vlan=%u l3if=%u name=%s",
+		hsl_if_type_str(type), ifindex, gport, vlan, l3if_id,
+		e->name[0] ? e->name : "-");
+	return HSL_OK;
+}
+
+int hsl_if_map_del(uint32_t ifindex)
+{
+	struct hsl_if_entry *e = if_find_ifindex(ifindex);
+
+	if (!e)
+		return HSL_ERR_NOENT;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
+		"IF map del ifindex=%u gport=%u vlan=%u", ifindex, e->gport,
+		e->vlan);
+	if_free(e);
+	return HSL_OK;
+}
+
+int hsl_if_gport_by_ifindex(uint32_t ifindex, uint32_t *gport)
+{
+	struct hsl_if_entry *e = if_find_ifindex(ifindex);
+
+	if (!e)
+		return HSL_ERR_NOENT;
+	if (gport)
+		*gport = e->gport;
+	return HSL_OK;
+}
+
+int hsl_if_ifindex_by_gport(uint32_t gport, uint32_t *ifindex)
+{
+	struct hsl_if_entry *e = if_find_gport(gport);
+
+	if (!e)
+		return HSL_ERR_NOENT;
+	if (ifindex)
+		*ifindex = e->ifindex;
+	return HSL_OK;
+}
+
+int hsl_if_port_index_set(uint32_t ifindex, uint32_t port_index)
+{
+	struct hsl_if_entry *e = if_find_ifindex(ifindex);
+
+	if (!e)
+		return HSL_ERR_NOENT;
+	if (!port_index)
+		return HSL_ERR_INVAL;
+	e->port_index = port_index;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
+		"IF port_index set ifindex=%u port_index=%u", ifindex,
+		port_index);
+	return HSL_OK;
+}
+
+int hsl_if_port_index_by_ifindex(uint32_t ifindex, uint32_t *port_index)
+{
+	struct hsl_if_entry *e = if_find_ifindex(ifindex);
+
+	if (!e || !e->port_index)
+		return HSL_ERR_NOENT;
+	if (port_index)
+		*port_index = e->port_index;
+	return HSL_OK;
+}
+
+int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
+		      uint32_t *gport, uint16_t *l3if_id)
+{
+	struct hsl_if_entry *e;
+	uint32_t sdk_gport = 0;
+	uint16_t sdk_l3if = 0;
+	int ret;
+
+	if (!if_inited)
+		return HSL_ERR_NOTSUP;
+	if (vlan < HSL_IF_MIN_VLAN || vlan > HSL_IF_MAX_VLAN)
+		return HSL_ERR_INVAL;
+	if (!ifindex)
+		ifindex = HSL_IF_SYNTHETIC_IFINDEX_BASE | vlan;
+
+	e = if_find_vlan(vlan);
+	if (e) {
+		if (gport)
+			*gport = e->gport;
+		if (l3if_id)
+			*l3if_id = e->l3if_id;
+		return HSL_OK;
+	}
+
+	ret = hsl_sdk_ctc_if_svi_create(vlan, ifindex, ifname, &sdk_gport,
+					&sdk_l3if);
+	if (ret != 0)
+		return HSL_ERR_SDK;
+	if (!sdk_gport)
+		return HSL_ERR_SDK;
+
+	ret = hsl_if_map_add(HSL_IF_TYPE_SVI, ifindex, sdk_gport, vlan,
+			     sdk_l3if, ifname);
+	if (ret != HSL_OK) {
+		(void)hsl_sdk_ctc_if_svi_delete(vlan);
+		return ret;
+	}
+
+	e = if_find_vlan(vlan);
+	if (!e)
+		return HSL_ERR_SDK;
+	if (gport)
+		*gport = e->gport;
+	if (l3if_id)
+		*l3if_id = e->l3if_id;
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
+		"SVI create vlan=%u ifindex=%u name=%s gport=%u l3if=%u", vlan,
+		ifindex, ifname ? ifname : "-", e->gport, e->l3if_id);
+	return HSL_OK;
+}
+
+int hsl_if_svi_delete(uint16_t vlan)
+{
+	struct hsl_if_entry *e = if_find_vlan(vlan);
+	int ret;
+
+	if (!e)
+		return HSL_ERR_NOENT;
+	ret = hsl_sdk_ctc_if_svi_delete(vlan);
+	if (ret != 0)
+		return HSL_ERR_SDK;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
+		"SVI delete vlan=%u ifindex=%u gport=%u", vlan, e->ifindex,
+		e->gport);
+	if_free(e);
+	return HSL_OK;
+}
+
+struct hsl_if_entry *hsl_if_svi_lookup(uint16_t vlan)
+{
+	return if_find_vlan(vlan);
+}
+
+int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex)
+{
+	struct hsl_if_entry *e = if_find_vlan(vlan);
+
+	if (!e)
+		return HSL_ERR_NOENT;
+	if (ifindex)
+		*ifindex = e->ifindex;
+	return HSL_OK;
+}
+
+struct hsl_if_entry *hsl_if_lookup_ifindex(uint32_t ifindex)
+{
+	return if_find_ifindex(ifindex);
+}
+
+void hsl_if_walk(void (*cb)(const struct hsl_if_entry *entry, void *arg),
+		 void *arg)
+{
+	if (!cb)
+		return;
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
+		if (if_entries[i].used)
+			cb(&if_entries[i], arg);
+}
+
+const char *hsl_if_type_str(uint8_t type)
+{
+	return type == HSL_IF_TYPE_SVI ? "SVI" : "PORT";
+}
+
+void hsl_if_dump(void)
+{
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++) {
+		struct hsl_if_entry *e = &if_entries[i];
+
+		if (!e->used)
+			continue;
+		HSL_LOG(HSL_DBG_IF,
+			"IF dump type=%s ifindex=%u port_index=%u gport=%u vlan=%u l3if=%u name=%s",
+			hsl_if_type_str(e->type), e->ifindex, e->port_index,
+			e->gport, e->vlan, e->l3if_id, e->name);
+	}
+}
