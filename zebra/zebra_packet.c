@@ -30,12 +30,6 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_PACKET_SUB, "zebra packet subscription");
 
 extern struct zebra_privs_t zserv_privs;
 
-static void zebra_packet_hsl_log(const char *msg)
-{
-	if (IS_ZEBRA_DEBUG_PACKET)
-		zlog_debug("hsl-packet: %s", msg);
-}
-
 struct zebra_packet_sub {
 	struct zebra_packet_sub *next;
 	struct zserv *client;
@@ -555,7 +549,12 @@ void zebra_packet_init(void)
 {
 	int fd;
 
-	hsl_log_set_callback(zebra_packet_hsl_log);
+	/*
+	 * The HSL log callback is owned by zebra_hal_lib_init(), which routes
+	 * every HSL message to the "HSL-LIB:" debug stream.  Do not replace it
+	 * here: doing so silently drops ACL/QoS/LAG/IF/route HSL traces unless
+	 * packet debug happens to be enabled.
+	 */
 	hsl_debug_set("all");
 	hsl_packet_init();
 
