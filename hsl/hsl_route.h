@@ -158,6 +158,7 @@ int hsl_host_add(const struct hsl_host_key *key, const uint8_t *mac,
 int hsl_host_update(const struct hsl_host_key *key, const uint8_t *mac,
 		    uint8_t flags);
 int hsl_host_del(const struct hsl_host_key *key);
+int hsl_host_flush_ifp(uint16_t vrf_id, uint16_t vlan, uint32_t ifindex);
 struct hsl_host_entry *hsl_host_find(uint16_t vrf_id, uint32_t ip);
 void hsl_host_walk(void (*cb)(const struct hsl_host_entry *e, void *arg),
 		   void *arg);

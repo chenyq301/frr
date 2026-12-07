@@ -38,6 +38,7 @@
 #include "zebra/interface.h"
 #include "zebra/redistribute.h"
 #include "zebra/rib.h"
+#include "zebra/zebra_hal_route.h"
 #include "zebra/rt.h"
 #include "zebra/zapi_msg.h"
 #include "zebra/zebra_errors.h"
@@ -711,6 +712,9 @@ void rib_install_kernel(struct route_node *rn, struct route_entry *re,
 	/* Update fib selection */
 	dest->selected_fib = re;
 
+	/* HAL route/FIB object layer runs parallel to the kernel dplane. */
+	zebra_hal_route_install(rn, re, old);
+
 	/*
 	 * Make sure we update the FPM any time we send new information to
 	 * the kernel.
@@ -762,6 +766,7 @@ void rib_uninstall_kernel(struct route_node *rn, struct route_entry *re)
 	 * Make sure we update the FPM any time we send new information to
 	 * the dataplane.
 	 */
+	zebra_hal_route_uninstall(rn, re);
 	hook_call(rib_update, rn, "uninstalling from kernel");
 
 	enum zebra_dplane_result result = dplane_route_delete(rn, re);

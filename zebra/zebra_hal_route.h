@@ -14,11 +14,22 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
+
 struct route_node;
 struct route_entry;
+struct interface;
+struct ipaddr;
+struct ethaddr;
 
 void zebra_hal_route_init(void);
 void zebra_hal_route_fini(void);
+
+/* zebra_arp / zebra_neigh -> HSL HOST adapter. */
+int zebra_hal_host_add(struct interface *ifp, const struct ipaddr *ip,
+		       const struct ethaddr *mac, bool is_static);
+int zebra_hal_host_del(struct interface *ifp, const struct ipaddr *ip);
+int zebra_hal_host_del_all(struct interface *ifp);
 
 /*
  * RIB hooks (reserved).  They can be called from rib_install_kernel() /

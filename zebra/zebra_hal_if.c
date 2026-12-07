@@ -11,6 +11,7 @@
 #include "vty.h"
 
 #include "hsl/hsl_if.h"
+#include "hsl/hsl_route.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_hal_if.h"
 #include "zebra/zebra_switch_debug.h"
@@ -38,6 +39,9 @@ int zebra_hal_if_svi_create(struct interface *ifp, uint16_t vlan)
 			  ifp->name, vlan, hsl_status_str(ret));
 		return -EIO;
 	}
+
+	/* Wake HOSTs that were waiting for this SVI/gport. */
+	(void)hsl_route_svi_ready(vlan, gport, l3if_id);
 
 	{
 		uint32_t svi_ifindex = 0;
@@ -74,6 +78,8 @@ int zebra_hal_if_svi_delete(struct interface *ifp, uint16_t vlan)
 
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI, "SVI delete if=%s vlan=%u",
 		      ifp->name, vlan);
+	/* Withdraw HOST/ROUTE before the SVI/L3IF disappears. */
+	(void)hsl_route_svi_down(vlan);
 	ret = hsl_if_svi_delete(vlan);
 	if (ret != HSL_OK && ret != HSL_ERR_NOENT) {
 		zlog_warn("HAL-IF: SVI %s vlan %u delete failed: %s",

@@ -432,6 +432,17 @@ DECLARE_KOOH(if_unreal, (struct interface *ifp), (ifp));
 DECLARE_HOOK(if_up, (struct interface *ifp), (ifp));
 DECLARE_KOOH(if_down, (struct interface *ifp), (ifp));
 
+/* Called from the northbound /frr-interface:lib/interface create validation
+ * (NB_EV_VALIDATE).  Daemons can register a validator to reject interface
+ * names that do not correspond to an existing port/SVI.
+ *
+ * Return 0 to allow, non-zero to reject (NB_ERR_VALIDATION).  The hook is
+ * summed by hook_call(), so no handler registered means 0.
+ */
+DECLARE_HOOK(if_create_validate,
+	     (const char *ifname, char *errmsg, size_t errmsg_len),
+	     (ifname, errmsg, errmsg_len));
+
 
 #define METRIC_MAX (~0)
 

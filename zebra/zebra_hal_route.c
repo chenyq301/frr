@@ -17,8 +17,17 @@
 #include "vty.h"
 
 #include "hsl/hsl_route.h"
+#include "lib/nexthop.h"
+#include "zebra/interface.h"
+#include "zebra/rib.h"
 #include "zebra/zebra_hal_route.h"
+#include "zebra/zebra_nhg.h"
+#include "zebra/zebra_switch.h"
 #include "zebra/zebra_switch_debug.h"
+
+#ifndef RT_TABLE_MAIN
+#define RT_TABLE_MAIN 254
+#endif
 
 static bool hal_route_inited;
 
@@ -469,6 +478,155 @@ DEFUN(hal_route_clear, hal_route_clear_cmd, "hal route clear",
 }
 
 /* -------------------------------------------------------------------------
+ * zebra_arp / zebra_neigh -> HSL HOST
+ * ------------------------------------------------------------------------- */
+
+static int zebra_hal_host_key_from_ifp(struct interface *ifp,
+				       struct hsl_host_key *key)
+{
+	uint16_t vlan;
+
+	if (!ifp || !key)
+		return -1;
+
+	memset(key, 0, sizeof(*key));
+	key->vrf_id = ifp->vrf ? ifp->vrf->vrf_id : VRF_DEFAULT;
+
+	if (zebra_switch_svi_parse(ifp->name, &vlan)) {
+		key->vlan = vlan;
+		key->ifindex = 0;
+		return 0;
+	}
+
+	if (IS_ZEBRA_IF_BRIDGE(ifp) || IS_ZEBRA_IF_BRIDGE_SLAVE(ifp))
+		return -1;
+
+	if (ifp->ifindex == IFINDEX_INTERNAL)
+		return -1;
+
+	key->vlan = 0;
+	key->ifindex = ifp->ifindex;
+	return 0;
+}
+
+int zebra_hal_host_add(struct interface *ifp, const struct ipaddr *ip,
+		       const struct ethaddr *mac, bool is_static)
+{
+	struct hsl_host_key key;
+	uint8_t macbuf[6];
+	int ret;
+
+	if (!ifp || !ip || !mac)
+		return -1;
+	if (ip->ipa_type != IPADDR_V4)
+		return 0;
+	if (zebra_hal_host_key_from_ifp(ifp, &key) != 0)
+		return 0;
+
+	if (!hal_route_inited)
+		zebra_hal_route_init();
+
+	key.ip = ip->ipaddr_v4.s_addr;
+	memcpy(macbuf, mac->octet, sizeof(macbuf));
+	ret = hsl_host_add(&key, macbuf,
+			   is_static ? HSL_HOST_SRC_STATIC
+				     : HSL_HOST_SRC_KERNEL,
+			   HSL_HOST_F_HOST_ROUTE |
+				   (is_static ? HSL_HOST_F_STATIC : 0));
+	if (ret != HSL_OK) {
+		zlog_warn("HAL-ROUTE: host add %pIA on %s failed: %s",
+			  ip, ifp->name, hsl_status_str(ret));
+		return -1;
+	}
+	return 0;
+}
+
+int zebra_hal_host_del(struct interface *ifp, const struct ipaddr *ip)
+{
+	struct hsl_host_key key;
+	int ret;
+
+	if (!ifp || !ip)
+		return -1;
+	if (ip->ipa_type != IPADDR_V4)
+		return 0;
+	if (zebra_hal_host_key_from_ifp(ifp, &key) != 0)
+		return 0;
+	if (!hal_route_inited)
+		return 0;
+
+	key.ip = ip->ipaddr_v4.s_addr;
+	ret = hsl_host_del(&key);
+	return (ret == HSL_OK || ret == HSL_ERR_NOENT) ? 0 : -1;
+}
+
+int zebra_hal_host_del_all(struct interface *ifp)
+{
+	struct hsl_host_key key;
+
+	if (!ifp)
+		return -1;
+	if (zebra_hal_host_key_from_ifp(ifp, &key) != 0)
+		return 0;
+	if (!hal_route_inited)
+		return 0;
+
+	return hsl_host_flush_ifp(key.vrf_id, key.vlan, key.ifindex) == HSL_OK
+		       ? 0
+		       : -1;
+}
+
+/* -------------------------------------------------------------------------
+ * zebra RIB -> HSL ROUTE
+ * ------------------------------------------------------------------------- */
+
+static bool zebra_hal_route_supported(const struct route_entry *re)
+{
+	if (!re)
+		return false;
+
+	switch (re->type) {
+	case ZEBRA_ROUTE_KERNEL:
+	case ZEBRA_ROUTE_CONNECT:
+	case ZEBRA_ROUTE_LOCAL:
+	case ZEBRA_ROUTE_STATIC:
+	case ZEBRA_ROUTE_RIP:
+	case ZEBRA_ROUTE_RIPNG:
+	case ZEBRA_ROUTE_OSPF:
+	case ZEBRA_ROUTE_OSPF6:
+	case ZEBRA_ROUTE_ISIS:
+	case ZEBRA_ROUTE_BGP:
+	case ZEBRA_ROUTE_EIGRP:
+	case ZEBRA_ROUTE_NHRP:
+	case ZEBRA_ROUTE_BGP_DIRECT:
+	case ZEBRA_ROUTE_BGP_DIRECT_EXT:
+	case ZEBRA_ROUTE_BABEL:
+	case ZEBRA_ROUTE_SHARP:
+	case ZEBRA_ROUTE_PBR:
+	case ZEBRA_ROUTE_OPENFABRIC:
+	case ZEBRA_ROUTE_VRRP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static uint8_t zebra_hal_route_type(const struct route_entry *re)
+{
+	switch (re->type) {
+	case ZEBRA_ROUTE_CONNECT:
+		return HSL_ROUTE_CONNECTED;
+	case ZEBRA_ROUTE_LOCAL:
+		return HSL_ROUTE_LOCAL;
+	case ZEBRA_ROUTE_STATIC:
+	case ZEBRA_ROUTE_KERNEL:
+		return HSL_ROUTE_STATIC;
+	default:
+		return HSL_ROUTE_DYNAMIC;
+	}
+}
+
+/* -------------------------------------------------------------------------
  * Init / RIB hooks
  * ------------------------------------------------------------------------- */
 
@@ -510,18 +668,135 @@ void zebra_hal_route_fini(void)
 void zebra_hal_route_install(struct route_node *rn, struct route_entry *re,
 			     struct route_entry *old)
 {
-	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "route install (reserved)");
-	(void)rn;
-	(void)re;
-	(void)old;
-	/* Reserved for the zebra RIB integration. */
+	struct prefix *p;
+	struct nexthop *nh;
+	struct hsl_host_entry *host;
+	uint32_t prefix, nh_ip = 0;
+	uint8_t type, flags = 0;
+	bool have_nh = false;
+	bool is_ifindex = false;
+	bool is_blackhole = false;
+	unsigned int active = 0;
+
+	if (!rn || !re)
+		return;
+
+	p = &rn->p;
+	if (p->family != AF_INET)
+		return;
+	if (re->table != RT_TABLE_MAIN)
+		return;
+
+	if (!zebra_hal_route_supported(re)) {
+		if (old && zebra_hal_route_supported(old))
+			zebra_hal_route_uninstall(rn, old);
+		return;
+	}
+
+	if (!hal_route_inited)
+		zebra_hal_route_init();
+
+	prefix = p->u.prefix4.s_addr;
+	type = zebra_hal_route_type(re);
+
+	if (re->type == ZEBRA_ROUTE_CONNECT) {
+		flags |= HSL_ROUTE_F_CONNECTED;
+		have_nh = true;
+	} else if (re->type == ZEBRA_ROUTE_LOCAL) {
+		flags |= HSL_ROUTE_F_LOCAL;
+		have_nh = true;
+	}
+
+	for (nh = re->nhe ? re->nhe->nhg.nexthop : NULL; nh; nh = nh->next) {
+		if (!CHECK_FLAG(nh->flags, NEXTHOP_FLAG_ACTIVE))
+			continue;
+		active++;
+
+		if (nh->type == NEXTHOP_TYPE_BLACKHOLE) {
+			is_blackhole = true;
+			have_nh = true;
+			break;
+		}
+		if (nh->type == NEXTHOP_TYPE_IPV4 ||
+		    nh->type == NEXTHOP_TYPE_IPV4_IFINDEX) {
+			nh_ip = nh->gate.ipv4.s_addr;
+			have_nh = true;
+			break;
+		}
+		if (nh->type == NEXTHOP_TYPE_IFINDEX) {
+			is_ifindex = true;
+			have_nh = true;
+			break;
+		}
+		/* IPv6 nexthops are ignored in this phase. */
+	}
+
+	if (active > 1)
+		zlog_warn("HAL-ROUTE: %pFX has %u active nexthops; ECMP uses first",
+			  p, active);
+
+	if (!have_nh)
+		return;
+
+	if (is_blackhole) {
+		type = HSL_ROUTE_BLACKHOLE;
+		flags |= HSL_ROUTE_F_BLACKHOLE;
+		nh_ip = 0;
+	} else if (is_ifindex) {
+		if (p->prefixlen == 32) {
+			/* ARP /32 host route: point at the HOST. */
+			nh_ip = prefix;
+		} else {
+			type = HSL_ROUTE_CONNECTED;
+			flags |= HSL_ROUTE_F_CONNECTED;
+			nh_ip = 0;
+		}
+	}
+
+	if (p->prefixlen == 32 && is_ifindex && !is_blackhole &&
+	    re->type != ZEBRA_ROUTE_LOCAL &&
+	    re->type != ZEBRA_ROUTE_CONNECT) {
+		host = hsl_host_find(re->vrf_id, prefix);
+		if (host && host->state == HSL_HOST_READY) {
+			(void)hsl_route_add(re->vrf_id, prefix, 32, prefix,
+					    HSL_ROUTE_HOST,
+					    HSL_ROUTE_F_HOST_ROUTE);
+			return;
+		}
+	}
+
+	(void)hsl_route_add(re->vrf_id, prefix, p->prefixlen, nh_ip, type,
+			    flags);
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE,
+		      "route install %pFX type=%u nh=0x%08x",
+		      p, type, nh_ip);
 }
 
 void zebra_hal_route_uninstall(struct route_node *rn,
 			       struct route_entry *re)
 {
-	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "route uninstall (reserved)");
-	(void)rn;
-	(void)re;
-	/* Reserved for the zebra RIB integration. */
+	struct prefix *p;
+	struct hsl_route_entry *route;
+
+	if (!rn || !re)
+		return;
+
+	p = &rn->p;
+	if (p->family != AF_INET)
+		return;
+	if (re->table != RT_TABLE_MAIN)
+		return;
+	if (!zebra_hal_route_supported(re))
+		return;
+	if (!hal_route_inited)
+		return;
+
+	route = hsl_route_find(re->vrf_id, p->u.prefix4.s_addr,
+			       p->prefixlen);
+	if (route && route->type == HSL_ROUTE_HOST)
+		return; /* the HOST owns its /32 route */
+
+	(void)hsl_route_del(re->vrf_id, p->u.prefix4.s_addr,
+			    p->prefixlen);
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "route uninstall %pFX", p);
 }

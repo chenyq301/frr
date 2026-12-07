@@ -404,7 +404,7 @@ int hsl_host_add(const struct hsl_host_key *key, const uint8_t *mac,
 	int ret;
 
 	if (!route_inited)
-		return HSL_ERR_NOTSUP;
+		hsl_route_init();
 	if (!key || !mac || key->ip == 0)
 		return HSL_ERR_INVAL;
 
@@ -460,13 +460,21 @@ int hsl_host_update(const struct hsl_host_key *key, const uint8_t *mac,
 	int ret;
 
 	if (!route_inited)
-		return HSL_ERR_NOTSUP;
+		hsl_route_init();
 	if (!key || !mac)
 		return HSL_ERR_INVAL;
 
 	host = host_find(key->vrf_id, key->ip);
 	if (!host)
 		return hsl_host_add(key, mac, HSL_HOST_SRC_ARPD, flags);
+
+	if (host->state == HSL_HOST_READY && host->installed &&
+	    host->key.vlan == key->vlan &&
+	    host->key.ifindex == key->ifindex &&
+	    !memcmp(host->mac, mac, 6)) {
+		host->last_update_ns = now_ns();
+		return HSL_OK;
+	}
 
 	host->key = *key;
 	if (host->state == HSL_HOST_WAIT_SVI) {
@@ -514,7 +522,7 @@ int hsl_host_del(const struct hsl_host_key *key)
 	int ret;
 
 	if (!route_inited)
-		return HSL_ERR_NOTSUP;
+		hsl_route_init();
 	if (!key)
 		return HSL_ERR_INVAL;
 
@@ -557,6 +565,39 @@ int hsl_host_del(const struct hsl_host_key *key)
 	host->used = false;
 	route_stats.hosts--;
 	route_stats.host_dels++;
+	return HSL_OK;
+}
+
+int hsl_host_flush_ifp(uint16_t vrf_id, uint16_t vlan, uint32_t ifindex)
+{
+	bool again;
+
+	HSL_ENTER(HSL_DBG_HOST, "vrf=%u vlan=%u ifindex=%u", vrf_id, vlan,
+		  ifindex);
+	if (!route_inited)
+		hsl_route_init();
+
+	do {
+		again = false;
+		for (size_t i = 0; i < HSL_ROUTE_MAX_HOSTS; i++) {
+			struct hsl_host_entry *host = &host_table[i];
+			struct hsl_host_key key;
+
+			if (!host->used || host->key.vrf_id != vrf_id)
+				continue;
+			if (vlan != 0) {
+				if (host->key.vlan != vlan)
+					continue;
+			} else if (host->key.vlan != 0 ||
+				   host->key.ifindex != ifindex) {
+				continue;
+			}
+			key = host->key;
+			(void)hsl_host_del(&key);
+			again = true;
+			break;
+		}
+	} while (again);
 	return HSL_OK;
 }
 
@@ -943,7 +984,7 @@ int hsl_fdb_update(uint16_t vlan, const uint8_t *mac, uint32_t gport,
 	uint32_t refreshed = 0;
 
 	if (!route_inited)
-		return HSL_ERR_NOTSUP;
+		hsl_route_init();
 	if (!mac || vlan < HSL_ROUTE_MIN_VLAN || vlan > HSL_ROUTE_MAX_VLAN)
 		return HSL_ERR_INVAL;
 

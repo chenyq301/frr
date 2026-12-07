@@ -25,6 +25,7 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_lacp.h"
 #include "zebra/zebra_mirror.h"
+#include "zebra/zebra_switch.h"
 #include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_hal_if.h"
@@ -4252,6 +4253,57 @@ const char *zebra_if_lag_group(const struct interface *ifp)
 	return zif->lag_group;
 }
 
+/*
+ * Generic "interface IFNAME" validation for the switch dataplane.
+ *
+ * - interface vlanX: allowed if the SVI already exists or the VLAN exists;
+ *   the NB create then runs zebra_switch_if_init() to create the SVI.
+ * - any other name: allowed only if zebra already knows the interface with a
+ *   real ifindex (kernel/HAL port, LAG, loopback, VRF device, ...).
+ *
+ * This prevents "interface does-not-exist" from creating a pseudo interface
+ * and entering INTERFACE_NODE.
+ */
+static int zebra_if_create_validate(const char *ifname, char *errmsg,
+				    size_t errmsg_len)
+{
+	struct interface *ifp;
+	uint16_t vlan;
+
+	if (!ifname || !ifname[0]) {
+		snprintf(errmsg, errmsg_len, "Invalid interface name");
+		return 1;
+	}
+
+	/*
+	 * SVI: "interface vlanX" is the supported way to create the SVI.
+	 * Keep the same VLAN-existence rule as the dedicated
+	 * "interface vlan <id>" command, so the no-space form cannot create an
+	 * SVI for a non-existent VLAN.
+	 */
+	if (zebra_switch_svi_parse(ifname, &vlan)) {
+		if (zebra_switch_interface_lookup(ifname))
+			return 0;
+		if (!zebra_switch_vlan_exists(vlan)) {
+			snprintf(errmsg, errmsg_len,
+				 "VLAN %u does not exist, use 'switch vlan add %u' first",
+				 vlan, vlan);
+			return 1;
+		}
+		return 0;
+	}
+
+	ifp = zebra_switch_interface_lookup(ifname);
+	if (ifp && ifp->ifindex != IFINDEX_INTERNAL)
+		return 0;
+
+	snprintf(errmsg, errmsg_len,
+		 "Interface %s does not exist; create the port first or use "
+		 "'interface vlan <id>' for an SVI",
+		 ifname);
+	return 1;
+}
+
 /* Allocate and initialize interface vector. */
 void zebra_if_init(void)
 {
@@ -4268,6 +4320,7 @@ void zebra_if_init(void)
 	install_element(ENABLE_NODE, &show_interface_desc_vrf_all_cmd);
 
 	zebra_switch_vlan_init();
+	hook_register(if_create_validate, zebra_if_create_validate);
 	zebra_switch_show_init();
 	zebra_mirror_init();
 	zebra_mirror_show_init();

@@ -36,6 +36,7 @@
 #include "zebra/rib.h"
 #include "zebra/zebra_arp.h"
 #include "zebra/zebra_arp_hal.h"
+#include "zebra/zebra_hal_route.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_router.h"
 
@@ -246,6 +247,10 @@ void zebra_arp_neigh_add(struct interface *ifp, struct ipaddr *ip,
 	e->ndm_state = ndm_state;
 	e->static_entry = !!(ndm_state & NUD_PERMANENT);
 	e->last_update = monotime(NULL);
+
+	/* Publish the HOST object before/with the /32 RIB host route. */
+	(void)zebra_hal_host_add(ifp, ip, mac, e->static_entry);
+
 	if (!e->host_route) {
 		zebra_arp_host_route_add(ifp, ip);
 		e->host_route = true;
@@ -260,6 +265,7 @@ void zebra_arp_neigh_del(struct interface *ifp, struct ipaddr *ip)
 		return;
 	e = zebra_arp_find(ifp, ip);
 	if (e) {
+		(void)zebra_hal_host_del(ifp, ip);
 		if (e->host_route)
 			zebra_arp_host_route_del(ifp, ip);
 		RB_REMOVE(zebra_arp_rb, &zebra_arp_head, e);
@@ -280,6 +286,7 @@ void zebra_arp_neigh_del_all(struct interface *ifp)
 	     e && e->ns_id == key.ns_id && e->ifindex == key.ifindex;
 	     e = next) {
 		next = RB_NEXT(zebra_arp_rb, e);
+		(void)zebra_hal_host_del(ifp, &e->ip);
 		if (e->host_route)
 			zebra_arp_host_route_del(ifp, &e->ip);
 		RB_REMOVE(zebra_arp_rb, &zebra_arp_head, e);
@@ -698,10 +705,26 @@ int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
 		 mac->octet[4], mac->octet[5]);
 	ret = add ? zebra_arp_hal_neigh_add(ifp->name, ipbuf, macbuf)
 		  : zebra_arp_hal_neigh_del(ifp->name, ipbuf);
-	if (ret != 0) {
-		zlog_warn("ARP: static ARP HAL failed for %s on %s", ipbuf,
-			  ifp->name);
-		return -1;
+	if (ret != 0)
+		zlog_warn("ARP: kernel static ARP HAL failed for %s on %s "
+			  "(continuing with switch HOST)",
+			  ipbuf, ifp->name);
+
+	/*
+	 * On switch SVIs there may be no kernel netdev to program.  Feed the
+	 * neighbor table directly so zebra creates the /32 HOST route and HSL
+	 * programs the ARP/nexthop.
+	 */
+	{
+		struct ipaddr ipa = {};
+
+		ipa.ipa_type = IPADDR_V4;
+		ipa.ipaddr_v4 = ip;
+		if (add)
+			zebra_neigh_add(ifp->vrf->vrf_id, ifp, &ipa, mac,
+					NUD_PERMANENT);
+		else
+			zebra_neigh_del(ifp->vrf->vrf_id, ifp, &ipa);
 	}
 
 	/* Remember the configuration for "show running-config". */

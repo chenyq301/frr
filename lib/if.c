@@ -60,6 +60,10 @@ DEFINE_KOOH(if_unreal, (struct interface *ifp), (ifp));
 DEFINE_HOOK(if_up, (struct interface *ifp), (ifp));
 DEFINE_KOOH(if_down, (struct interface *ifp), (ifp));
 
+DEFINE_HOOK(if_create_validate,
+	    (const char *ifname, char *errmsg, size_t errmsg_len),
+	    (ifname, errmsg, errmsg_len));
+
 /* Compare interface names, returning an integer greater than, equal to, or
  * less than 0, (following the strcmp convention), according to the
  * relationship between ifp1 and ifp2.  Interface names consist of an
@@ -1577,6 +1581,9 @@ static int lib_interface_create(struct nb_cb_create_args *args)
 					"Maximum VRF name length is 36 characters");
 				return NB_ERR_VALIDATION;
 			}
+			if (hook_call(if_create_validate, ifname_ns,
+				      args->errmsg, args->errmsg_len) != 0)
+				return NB_ERR_VALIDATION;
 		} else {
 			if (strlen(ifname) > 16) {
 				snprintf(
@@ -1584,6 +1591,9 @@ static int lib_interface_create(struct nb_cb_create_args *args)
 					"Maximum interface name length is 16 characters");
 				return NB_ERR_VALIDATION;
 			}
+			if (hook_call(if_create_validate, ifname,
+				      args->errmsg, args->errmsg_len) != 0)
+				return NB_ERR_VALIDATION;
 		}
 		break;
 	case NB_EV_PREPARE:
