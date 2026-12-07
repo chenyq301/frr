@@ -88,6 +88,7 @@ static uint32_t lag_alloc_id(void)
 
 void hsl_lag_init(void)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	if (lag_inited)
 		return;
 	memset(lag_groups, 0, sizeof(lag_groups));
@@ -104,6 +105,7 @@ void hsl_lag_init(void)
 
 void hsl_lag_fini(void)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	for (uint32_t i = 1; i <= HSL_LAG_MAX_GROUPS; i++)
 		if (hsl_lag_group_lookup(i))
 			(void)hsl_lag_group_delete(i);
@@ -118,6 +120,7 @@ void hsl_lag_fini(void)
 int hsl_lag_port_map_add(const char *ifname, uint32_t ifindex,
 			 uint32_t port_index, uint32_t gport)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_port_map *free_slot = NULL;
 
 	if (!ifname || !ifname[0] || !ifindex)
@@ -214,6 +217,7 @@ static int lag_sync_selected(struct hsl_lag_group *g)
 int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 			 uint32_t mtu, uint32_t *lag_id)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g;
 	struct hsl_ctc_lag_group sdk;
 	uint32_t id;
@@ -303,6 +307,7 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 
 int hsl_lag_group_delete(uint32_t lag_id)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 
 	if (!g)
@@ -319,6 +324,7 @@ int hsl_lag_group_delete(uint32_t lag_id)
 
 int hsl_lag_set_hash(uint32_t lag_id, uint8_t hash)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 
 	if (!g)
@@ -331,6 +337,7 @@ int hsl_lag_set_hash(uint32_t lag_id, uint8_t hash)
 
 int hsl_lag_set_mtu(uint32_t lag_id, uint32_t mtu)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 
 	if (!g || !mtu)
@@ -343,6 +350,7 @@ int hsl_lag_set_mtu(uint32_t lag_id, uint32_t mtu)
 
 int hsl_lag_set_mac(uint32_t lag_id, const uint8_t mac[6])
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 	int ret;
 
@@ -359,6 +367,7 @@ int hsl_lag_set_mac(uint32_t lag_id, const uint8_t mac[6])
 int hsl_lag_member_add(uint32_t lag_id, const char *name, uint32_t ifindex,
 		       bool selected)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 	struct hsl_lag_member *m;
 	uint32_t port_index;
@@ -424,6 +433,7 @@ int hsl_lag_member_add(uint32_t lag_id, const char *name, uint32_t ifindex,
 
 int hsl_lag_member_del(uint32_t lag_id, const char *name)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 	struct hsl_lag_member *m = lag_member_find(g, name);
 
@@ -448,6 +458,7 @@ int hsl_lag_member_del(uint32_t lag_id, const char *name)
 int hsl_lag_member_set_selected(uint32_t lag_id, const char *name,
 				bool selected)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 	struct hsl_lag_member *m = lag_member_find(g, name);
 
@@ -473,6 +484,7 @@ int hsl_lag_member_set_selected(uint32_t lag_id, const char *name,
 int hsl_lag_set_selected(uint32_t lag_id, const char *const *names,
 			 size_t count)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 
 	if (!g)
@@ -496,6 +508,7 @@ int hsl_lag_set_selected(uint32_t lag_id, const char *const *names,
 
 int hsl_lag_group_up(uint32_t lag_id)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 
 	if (!g)
@@ -511,6 +524,7 @@ int hsl_lag_group_up(uint32_t lag_id)
 
 int hsl_lag_group_down(uint32_t lag_id)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 
 	if (!g)
@@ -528,6 +542,7 @@ int hsl_lag_group_down(uint32_t lag_id)
 
 int hsl_lag_reconcile(uint32_t lag_id)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g = hsl_lag_group_lookup(lag_id);
 	uint8_t ports[HSL_LAG_MAX_MEMBERS];
 	uint16_t count = HSL_LAG_MAX_MEMBERS;
@@ -544,6 +559,7 @@ int hsl_lag_reconcile(uint32_t lag_id)
 
 void hsl_lag_dump(void)
 {
+	HSL_ENTER(HSL_DBG_LAG, "");
 	for (uint32_t i = 0; i < HSL_LAG_MAX_GROUPS; i++) {
 		struct hsl_lag_group *g = &lag_groups[i];
 

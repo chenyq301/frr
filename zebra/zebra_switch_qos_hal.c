@@ -18,6 +18,7 @@
 #include "log.h"
 
 #include "zebra/debug.h"
+#include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_hal_util.h"
 #include "zebra/zebra_switch_qos_hal.h"
 
@@ -30,9 +31,7 @@ static int qos_hal_run(const char *fmt, ...)
 	vsnprintf(cmd, sizeof(cmd), fmt, ap);
 	va_end(ap);
 
-	zlog_info("POLICY-HAL: QOS %s", cmd);
-	if (IS_ZEBRA_DEBUG_SWITCHPORT)
-		zlog_debug("POLICY-HAL: QOS exec: %s", cmd);
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "QOS %s", cmd);
 
 	return zebra_switch_hal_exec(cmd);
 }
@@ -149,7 +148,7 @@ int zebra_qos_hal_chain0_jump(const char *ifname, uint16_t chain)
 void zebra_qos_hal_log_domain(uint8_t domain, uint8_t cos, uint8_t tc,
 			      uint8_t color)
 {
-	zlog_info("POLICY-HAL: qos domain %u cos %u -> tc %u color %u",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "qos domain %u cos %u -> tc %u color %u",
 		  domain, cos, tc, color);
 }
 
@@ -158,8 +157,7 @@ void zebra_qos_hal_log_drop(const char *name, uint32_t green_max,
 			    uint32_t yellow_prob, uint32_t red_max,
 			    uint32_t red_prob)
 {
-	zlog_info(
-		"POLICY-HAL: ASIC drop-profile %s green %u/%u yellow %u/%u red %u/%u",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "ASIC drop-profile %s green %u/%u yellow %u/%u red %u/%u",
 		name, green_max, green_prob, yellow_max, yellow_prob, red_max,
 		red_prob);
 }
@@ -168,8 +166,7 @@ void zebra_qos_hal_log_queue(uint8_t queue, const char *sched, uint8_t mode,
 			     uint32_t weight, uint32_t pir, const char *drop,
 			     bool red)
 {
-	zlog_info(
-		"POLICY-HAL: ASIC queue %u sched=%s mode=%s weight=%u pir=%u drop=%s red=%s",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "ASIC queue %u sched=%s mode=%s weight=%u pir=%u drop=%s red=%s",
 		queue, sched, mode == 0 ? "sp" : "dwrr", weight, pir, drop,
 		red ? "yes" : "no");
 }
@@ -178,7 +175,6 @@ void zebra_qos_hal_log_port_policer(const char *direction,
 				   const char *profile, uint32_t cir,
 				   uint32_t cbs)
 {
-	zlog_info(
-		"POLICY-HAL: ASIC port policer %s profile=%s cir=%u cbs=%u",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "ASIC port policer %s profile=%s cir=%u cbs=%u",
 		direction, profile, cir, cbs);
 }

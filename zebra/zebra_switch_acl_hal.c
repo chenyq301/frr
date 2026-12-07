@@ -19,6 +19,7 @@
 #include "log.h"
 
 #include "zebra/debug.h"
+#include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_acl_hal.h"
 #include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_switch_hal_util.h"
@@ -32,9 +33,7 @@ static int acl_hal_run(const char *fmt, ...)
 	vsnprintf(cmd, sizeof(cmd), fmt, ap);
 	va_end(ap);
 
-	zlog_info("POLICY-HAL: ACL %s", cmd);
-	if (IS_ZEBRA_DEBUG_SWITCHPORT)
-		zlog_debug("POLICY-HAL: ACL exec: %s", cmd);
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "ACL %s", cmd);
 
 	return zebra_switch_hal_exec(cmd);
 }
@@ -121,7 +120,7 @@ int zebra_acl_hal_group_create(const struct zebra_acl_hal_group *group)
 	if (!group)
 		return -EINVAL;
 
-	zlog_info("POLICY-HAL: GROUP create id=%u class=%u dir=%s prio=%u type=%s key=%s tcam=%s policy=%s acl=%s",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "GROUP create id=%u class=%u dir=%s prio=%u type=%s key=%s tcam=%s policy=%s acl=%s",
 		  group->group_id, group->port_class_id,
 		  zebra_acl_dir_str(group->direction), group->priority,
 		  acl_hal_group_type_str(group->group_type),
@@ -138,20 +137,20 @@ int zebra_acl_hal_group_install(const struct zebra_acl_hal_group *group)
 	if (!group)
 		return -EINVAL;
 
-	zlog_info("POLICY-HAL: GROUP install id=%u entries=%u",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "GROUP install id=%u entries=%u",
 		  group->group_id, group->entry_count);
 	return 0;
 }
 
 int zebra_acl_hal_group_uninstall(uint32_t group_id)
 {
-	zlog_info("POLICY-HAL: GROUP uninstall id=%u", group_id);
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "GROUP uninstall id=%u", group_id);
 	return 0;
 }
 
 int zebra_acl_hal_group_destroy(uint32_t group_id)
 {
-	zlog_info("POLICY-HAL: GROUP destroy id=%u", group_id);
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "GROUP destroy id=%u", group_id);
 	return 0;
 }
 
@@ -160,7 +159,7 @@ int zebra_acl_hal_entry_add(const struct zebra_acl_dp_entry *entry)
 	if (!entry)
 		return -EINVAL;
 
-	zlog_info("POLICY-HAL: ENTRY add id=0x%08x group=%u seq=%u hw_prio=0x%08x action=%s",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "ENTRY add id=0x%08x group=%u seq=%u hw_prio=0x%08x action=%s",
 		  entry->entry_id, entry->entry_id >> ZEBRA_POLICY_ACL_ENTRY_SHIFT,
 		  entry->seq, entry->hw_priority,
 		  entry->action == ZEBRA_POLICY_ACTION_PERMIT ? "permit"
@@ -170,7 +169,7 @@ int zebra_acl_hal_entry_add(const struct zebra_acl_dp_entry *entry)
 
 int zebra_acl_hal_entry_del(uint32_t entry_id)
 {
-	zlog_info("POLICY-HAL: ENTRY del id=0x%08x group=%u", entry_id,
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "ENTRY del id=0x%08x group=%u", entry_id,
 		  entry_id >> ZEBRA_POLICY_ACL_ENTRY_SHIFT);
 	return 0;
 }
@@ -187,7 +186,7 @@ int zebra_acl_hal_bind(const char *ifname, uint8_t direction,
 	if (!group)
 		return zebra_acl_hal_unbind(ifname, direction, 0, 0);
 
-	zlog_info("POLICY-HAL: BIND if=%s dir=%s group=%u class=%u prio=%u tcam=%s refcnt=%u",
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "BIND if=%s dir=%s group=%u class=%u prio=%u tcam=%s refcnt=%u",
 		  ifname, zebra_acl_dir_str(direction), group->group_id,
 		  group->port_class_id, group->priority,
 		  zebra_acl_tcam_type_str(group->tcam_lkup_type), refcnt);
@@ -223,7 +222,7 @@ int zebra_acl_hal_unbind(const char *ifname, uint8_t direction,
 	if (!ifname)
 		return -EINVAL;
 
-	zlog_info("POLICY-HAL: UNBIND if=%s dir=%s group=%u refcnt=%u", ifname,
+	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_ACL, "UNBIND if=%s dir=%s group=%u refcnt=%u", ifname,
 		  zebra_acl_dir_str(direction), group_id, refcnt);
 
 	(void)acl_hal_chain_clear(ifname, ingress, 20);

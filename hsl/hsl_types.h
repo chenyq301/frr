@@ -32,6 +32,14 @@ enum hsl_status {
 	HSL_ERR_PARTIAL = -8,
 };
 
+/*
+ * HSL internal debug categories.  These are controlled by
+ * "debug hsl <module>" / "no debug hsl <module>" in zebra.
+ *
+ * A module flag is intentionally combined with HSL_DBG_API/STATE/TRACE in
+ * existing call sites; the parser accepts "api", "state", "trace" etc. as
+ * independent switches.
+ */
 enum hsl_debug_flag {
 	HSL_DBG_API = 1u << 0,
 	HSL_DBG_SDK = 1u << 1,
@@ -50,16 +58,66 @@ enum hsl_debug_flag {
 	HSL_DBG_ALL = 0xffffffffu,
 };
 
+/*
+ * HSAI boundary debug categories.  These are controlled by
+ * "debug hsai <module>" / "no debug hsai <module>".
+ *
+ * HSAI debug is ON by default during development: the boundary trace is the
+ * primary way to verify which hsai_* API is called with which parameters.
+ */
+enum hsl_hsai_debug_flag {
+	HSL_HSAI_DBG_ACL = 1u << 0,
+	HSL_HSAI_DBG_IF = 1u << 1,
+	HSL_HSAI_DBG_LAG = 1u << 2,
+	HSL_HSAI_DBG_MIRROR = 1u << 3,
+	HSL_HSAI_DBG_PKT = 1u << 4,
+	HSL_HSAI_DBG_QOS = 1u << 5,
+	HSL_HSAI_DBG_ROUTE = 1u << 6,
+	HSL_HSAI_DBG_HOST = 1u << 7,
+	HSL_HSAI_DBG_FDB = 1u << 8,
+	HSL_HSAI_DBG_COMMON = 1u << 9,
+	HSL_HSAI_DBG_ALL = 0xffffffffu,
+};
+
 extern unsigned int hsl_debug_mask;
+extern unsigned int hsl_hsai_debug_mask;
 
 typedef void (*hsl_log_cb)(const char *msg);
 
 void hsl_debug_set(const char *spec);
+bool hsl_debug_enable(const char *name, bool enable);
+unsigned int hsl_debug_get_mask(void);
+void hsl_debug_mask_str(char *buf, size_t len);
+
+void hsl_hsai_debug_set(const char *spec);
+bool hsl_hsai_debug_enable(const char *name, bool enable);
+unsigned int hsl_hsai_debug_get_mask(void);
+void hsl_hsai_debug_mask_str(char *buf, size_t len);
+
 void hsl_log_set_callback(hsl_log_cb cb);
 void hsl_log(unsigned int flag, const char *fmt, ...);
+void hsl_hsai_log(unsigned int flag, const char *fmt, ...);
+void hsl_log_raw(const char *fmt, ...);
+unsigned int hsl_hsai_flag_from_hsl(unsigned int hsl_flag);
 const char *hsl_status_str(enum hsl_status st);
 
 #define HSL_LOG(flag, fmt, ...) hsl_log((flag), fmt, ##__VA_ARGS__)
+
+/*
+ * HSL_ENTER is the standard function-entry trace.  The pointer/parameter
+ * format string is supplied by the caller; the function name is added
+ * automatically:
+ *
+ *   HSL_ENTER(HSL_DBG_ACL, "table=%s key_type=%u", name, key_type);
+ */
+#define HSL_ENTER(flag, fmt, ...)                                             \
+	hsl_log((flag), "ENTER %s: " fmt, __func__, ##__VA_ARGS__)
+
+/*
+ * HSL_HSAI_LOG replaces HSL_LOG inside hsl_sdk_ctc.c.  It is filtered by the
+ * independent HSAI mask, not by the HSL internal mask.
+ */
+#define HSL_HSAI_LOG(flag, fmt, ...) hsl_hsai_log((flag), fmt, ##__VA_ARGS__)
 
 #define HSL_ERR(fmt, ...)                                                     \
 	fprintf(stderr, "HSL-ERROR: " fmt "\n", ##__VA_ARGS__)

@@ -16,6 +16,7 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch.h"
+#include "zebra/zebra_switch_debug.h"
 
 static int mirror_hsl_errno(int ret)
 {
@@ -55,6 +56,7 @@ static uint8_t mirror_hsl_dir(enum zebra_mirror_dir dir)
 
 void zebra_mirror_hsl_init(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MIRROR, "mirror HSL init");
 	hsl_mirror_init();
 }
 
@@ -82,6 +84,8 @@ int zebra_mirror_hsl_session_sync(struct zebra_mirror_session *s)
 	if (!s)
 		return -EINVAL;
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MIRROR,
+		      "mirror sync id=%u dest=%s", s->id, s->dest.ifname);
 	if (s->id == 0 || s->id > hsl_mirror_max_sessions()) {
 		snprintf(s->last_error, sizeof(s->last_error),
 			 "session %u exceeds HSL backend limit %d", s->id,
@@ -181,13 +185,15 @@ int zebra_mirror_hsl_session_sync(struct zebra_mirror_session *s)
 
 	s->state = ZEBRA_MIRROR_STATE_UP;
 	s->last_error[0] = '\0';
-	zlog_info("MIRROR: HSL session %u up dest=%s sources=%u", s->id,
-		  s->dest.ifname, hs.source_count);
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MIRROR,
+		      "HSL session %u up dest=%s sources=%u", s->id,
+		      s->dest.ifname, hs.source_count);
 	return 0;
 }
 
 int zebra_mirror_hsl_session_clear(uint8_t id)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MIRROR, "mirror clear id=%u", id);
 	int ret = hsl_mirror_session_clear(id);
 
 	return mirror_hsl_errno(ret);
@@ -196,6 +202,9 @@ int zebra_mirror_hsl_session_clear(uint8_t id)
 int zebra_mirror_hsl_stats(const char *ifname, bool ingress, uint16_t pref,
 			   uint64_t *packets, uint64_t *bytes)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MIRROR,
+		      "mirror stats if=%s ingress=%s pref=%u", ifname,
+		      ingress ? "yes" : "no", pref);
 	(void)ifname;
 	(void)ingress;
 	(void)pref;

@@ -18,6 +18,7 @@
 
 #include "hsl/hsl_route.h"
 #include "zebra/zebra_hal_route.h"
+#include "zebra/zebra_switch_debug.h"
 
 static bool hal_route_inited;
 
@@ -221,6 +222,7 @@ DEFUN(hal_host_add, hal_host_add_cmd,
       "SVI VLAN\n"
       "VLAN id\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_HOST, "hal host add");
 	struct hsl_host_key key = {};
 	uint8_t mac[6];
 	uint32_t ip;
@@ -253,6 +255,7 @@ DEFUN(hal_host_update, hal_host_update_cmd,
       "Host IP address\n"
       "MAC address\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_HOST, "hal host update");
 	struct hsl_host_key key = {};
 	struct hsl_host_entry *host;
 	uint8_t mac[6];
@@ -285,6 +288,7 @@ DEFUN(hal_host_del, hal_host_del_cmd, "hal host del A.B.C.D",
       "Delete host\n"
       "Host IP address\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_HOST, "hal host del");
 	struct hsl_host_key key = {};
 	uint32_t ip;
 
@@ -311,6 +315,7 @@ DEFUN(hal_fdb_update, hal_fdb_update_cmd,
       "MAC address\n"
       "Physical gport\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_FDB, "hal fdb update");
 	uint8_t mac[6];
 	uint32_t gport;
 	uint16_t vlan = (uint16_t)strtoul(argv[3]->arg, NULL, 10);
@@ -334,6 +339,7 @@ DEFUN(hal_fdb_del, hal_fdb_del_cmd, "hal fdb del (1-4094) WORD",
       "VLAN id\n"
       "MAC address\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_FDB, "hal fdb del");
 	uint8_t mac[6];
 	uint16_t vlan = (uint16_t)strtoul(argv[3]->arg, NULL, 10);
 
@@ -358,6 +364,7 @@ DEFUN(hal_route_add, hal_route_add_cmd,
       "Next-hop\n"
       "Next-hop IP\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "hal route add");
 	uint32_t prefix, nh;
 	uint8_t len;
 
@@ -381,6 +388,7 @@ DEFUN(hal_route_del, hal_route_del_cmd, "hal route del A.B.C.D/M",
       "Delete route\n"
       "Destination prefix\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "hal route del");
 	uint32_t prefix;
 	uint8_t len;
 
@@ -407,6 +415,7 @@ DEFUN(hal_route_bulk_add, hal_route_bulk_add_cmd,
       "Next-hop\n"
       "Next-hop IP\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "hal route bulk add");
 	uint32_t count, prefix, nh;
 	uint8_t len;
 	int ret;
@@ -436,6 +445,7 @@ DEFUN(hal_route_bulk_update, hal_route_bulk_update_cmd,
       "Next-hop\n"
       "Next-hop IP\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "hal route bulk update");
 	uint32_t nh;
 
 	if (parse_ipv4(argv[5]->arg, &nh)) {
@@ -452,6 +462,7 @@ DEFUN(hal_route_clear, hal_route_clear_cmd, "hal route clear",
       "Route/FIB object\n"
       "Clear all host/route/fdb objects\n")
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "hal route clear");
 	hsl_route_clear();
 	vty_out(vty, "route clear ok\n");
 	return CMD_SUCCESS;
@@ -466,6 +477,7 @@ void zebra_hal_route_init(void)
 	if (hal_route_inited)
 		return;
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "HAL route init");
 	hsl_route_init();
 	hal_route_inited = true;
 
@@ -484,7 +496,7 @@ void zebra_hal_route_init(void)
 	install_element(ENABLE_NODE, &hal_route_bulk_update_cmd);
 	install_element(ENABLE_NODE, &hal_route_clear_cmd);
 
-	zlog_info("HAL-ROUTE: initialized");
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "HAL route initialized");
 }
 
 void zebra_hal_route_fini(void)
@@ -498,6 +510,7 @@ void zebra_hal_route_fini(void)
 void zebra_hal_route_install(struct route_node *rn, struct route_entry *re,
 			     struct route_entry *old)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "route install (reserved)");
 	(void)rn;
 	(void)re;
 	(void)old;
@@ -507,6 +520,7 @@ void zebra_hal_route_install(struct route_node *rn, struct route_entry *re,
 void zebra_hal_route_uninstall(struct route_node *rn,
 			       struct route_entry *re)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ROUTE, "route uninstall (reserved)");
 	(void)rn;
 	(void)re;
 	/* Reserved for the zebra RIB integration. */

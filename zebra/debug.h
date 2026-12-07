@@ -70,6 +70,42 @@ extern "C" {
 
 #define ZEBRA_DEBUG_MIRROR 0x01
 
+/*
+ * Zebra HAL caller debug.  Each module that calls the HAL layer gets one
+ * independent bit so that "debug zebra hal <module>" can be used without
+ * enabling unrelated HAL traffic.
+ */
+enum zebra_hal_debug_module {
+	ZEBRA_HAL_DBG_SWITCH = 1u << 0,
+	ZEBRA_HAL_DBG_PORT = 1u << 1,
+	ZEBRA_HAL_DBG_VLAN = 1u << 2,
+	ZEBRA_HAL_DBG_SVI = 1u << 3,
+	ZEBRA_HAL_DBG_FDB = 1u << 4,
+	ZEBRA_HAL_DBG_MCAST = 1u << 5,
+	ZEBRA_HAL_DBG_LAG = 1u << 6,
+	ZEBRA_HAL_DBG_LACP = 1u << 7,
+	ZEBRA_HAL_DBG_STP = 1u << 8,
+	ZEBRA_HAL_DBG_DOT1X = 1u << 9,
+	ZEBRA_HAL_DBG_ACL = 1u << 10,
+	ZEBRA_HAL_DBG_QOS = 1u << 11,
+	ZEBRA_HAL_DBG_MIRROR = 1u << 12,
+	ZEBRA_HAL_DBG_ROUTE = 1u << 13,
+	ZEBRA_HAL_DBG_HOST = 1u << 14,
+	ZEBRA_HAL_DBG_PACKET = 1u << 15,
+	ZEBRA_HAL_DBG_POLICY = 1u << 16,
+	ZEBRA_HAL_DBG_IF = 1u << 17,
+	ZEBRA_HAL_DBG_ALL = 0xffffffffu,
+};
+
+extern unsigned long zebra_debug_hal;
+
+#define IS_ZEBRA_DEBUG_HAL(module) (zebra_debug_hal & (module))
+
+/* Module-name parser used by "debug zebra hal <module>". */
+unsigned int zebra_hal_debug_flag(const char *name);
+const char *zebra_hal_debug_module_name(unsigned int flag);
+void zebra_hal_debug_mask_str(char *buf, size_t len);
+
 /* Debug related macro. */
 #define IS_ZEBRA_DEBUG_EVENT  (zebra_debug_event & ZEBRA_DEBUG_EVENT)
 

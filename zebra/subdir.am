@@ -212,6 +212,7 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_srv6.h \
 	zebra/zebra_srv6_vty.h \
 	zebra/zebra_switch.h \
+	zebra/zebra_switch_debug.h \
 	zebra/zebra_mcast.h \
 	zebra/zebra_mirror.h \
 	zebra/zebra_switch_policy.h \

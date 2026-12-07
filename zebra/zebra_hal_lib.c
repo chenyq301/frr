@@ -12,6 +12,7 @@
 #include "hsl/hsl_mirror.h"
 #include "hsl/hsl_qos.h"
 #include "zebra/zebra_hal_lib.h"
+#include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_acl_hal.h"
 #include "zebra/zebra_switch_policy.h"
 
@@ -127,9 +128,15 @@ static void fill_match(struct hsl_acl_match *hm,
 void zebra_hal_lib_init(void)
 {
 	const char *dbg = getenv("FRR_HSL_DEBUG");
+	const char *hsai_dbg = getenv("FRR_HSAI_DEBUG");
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SWITCH, "zebra_hal_lib_init");
 	hsl_log_set_callback(hsl_lib_log);
-	hsl_debug_set(dbg ? dbg : "all");
+	/* HSL internal debug is off unless explicitly enabled. */
+	hsl_debug_set(dbg ? dbg : "none");
+	/* HSAI boundary debug defaults to all-on during development. */
+	if (hsai_dbg)
+		hsl_hsai_debug_set(hsai_dbg);
 	hsl_acl_init();
 	hsl_qos_init();
 	hsl_lag_init();
@@ -138,6 +145,7 @@ void zebra_hal_lib_init(void)
 
 void zebra_hal_lib_fini(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SWITCH, "zebra_hal_lib_fini");
 	hsl_acl_fini();
 	hsl_qos_fini();
 	hsl_lag_fini();
@@ -158,6 +166,9 @@ void zebra_hal_acl_group_create(const struct zebra_acl_hal_group *g)
 
 	if (!g || !g->group_id)
 		return;
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ACL,
+		      "acl group create id=%u key=%u dir=%u prio=%u",
+		      g->group_id, g->key_type, g->direction, g->priority);
 	if (hsl_acl_table_lookup_group(g->group_id))
 		return;
 	snprintf(table_name, sizeof(table_name), "%s/%s",
@@ -172,12 +183,14 @@ void zebra_hal_acl_group_create(const struct zebra_acl_hal_group *g)
 
 void zebra_hal_acl_group_install(uint32_t group_id)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ACL, "acl group install id=%u", group_id);
 	if (hsl_acl_table_lookup_group(group_id))
 		(void)hsl_acl_table_install(group_id);
 }
 
 void zebra_hal_acl_group_destroy(uint32_t group_id)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ACL, "acl group destroy id=%u", group_id);
 	if (hsl_acl_table_lookup_group(group_id))
 		(void)hsl_acl_table_destroy(group_id);
 }
@@ -191,6 +204,8 @@ void zebra_hal_acl_entry_sync(const struct zebra_acl_group_dp *g,
 
 	if (!g || !acl || !pm || !hsl_acl_table_lookup_group(g->group_id))
 		return;
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ACL, "acl entry sync group=%u policy=%s",
+		      g->group_id, pm->name);
 	rules = calloc(ZEBRA_POLICY_MAX_ACE, sizeof(*rules));
 	if (!rules)
 		return;
@@ -237,6 +252,8 @@ void zebra_hal_acl_bind(const char *ifname, uint8_t direction,
 
 	if (!ifname || !g)
 		return;
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ACL, "acl bind if=%s dir=%u group=%u",
+		      ifname, direction, g->group_id);
 	ifindex = if_nametoindex(ifname);
 	(void)hsl_acl_bind(ifname, ifindex, hsl_acl_dir_from_zebra(direction),
 			   g->group_id);
@@ -245,12 +262,15 @@ void zebra_hal_acl_bind(const char *ifname, uint8_t direction,
 void zebra_hal_acl_unbind(const char *ifname, uint8_t direction,
 			  uint32_t group_id)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_ACL, "acl unbind if=%s dir=%u group=%u",
+		      ifname, direction, group_id);
 	(void)group_id;
 	(void)hsl_acl_unbind(ifname, hsl_acl_dir_from_zebra(direction));
 }
 
 static void zebra_hal_qos_sync_profiles(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_QOS, "qos sync profiles");
 	for (size_t i = 0; i < ZEBRA_POLICY_MAX_PROFILE; i++) {
 		struct zebra_policy_policer *p = &zebra_policy_policers[i];
 		struct zebra_policy_scheduler *s = &zebra_policy_schedulers[i];
@@ -306,6 +326,7 @@ static void zebra_hal_qos_sync_profiles(void)
 
 static void zebra_hal_qos_sync_port(struct zebra_policy_if *cfg)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_QOS, "qos sync port if=%s", cfg->ifname);
 	uint32_t gport = if_nametoindex(cfg->ifname);
 	struct zebra_policy_shape *sh;
 	struct hsl_qos_policer *pol;
@@ -352,6 +373,7 @@ static void zebra_hal_qos_sync_port(struct zebra_policy_if *cfg)
 
 void zebra_hal_lib_sync(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_POLICY, "policy sync -> HSL/HAL");
 	zebra_hal_qos_sync_profiles();
 	for (size_t i = 0; i < ZEBRA_POLICY_MAX_IF; i++)
 		if (zebra_policy_ifs[i].used && zebra_policy_ifs[i].ifname[0])

@@ -114,11 +114,11 @@ static int sdk_done(const char *api, int ret)
 	int injected = hsl_sdk_ctc_fail_hit(api);
 
 	if (injected) {
-		HSL_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
+		HSL_HSAI_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
 			"SDK-API %s ret=%d (injected failure)", api, injected);
 		return injected;
 	}
-	HSL_LOG(HSL_DBG_SDK, "SDK-API %s ret=%d (simulated success)", api, ret);
+	HSL_HSAI_LOG(HSL_DBG_SDK, "SDK-API %s ret=%d (simulated success)", api, ret);
 	return ret;
 }
 
@@ -152,11 +152,11 @@ static int hsai_done(const char *api, int ret)
 	int injected = hsl_sdk_ctc_fail_hit(api);
 
 	if (injected) {
-		HSL_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
+		HSL_HSAI_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
 			"HSAI-API %s ret=%d (injected failure)", api, injected);
 		return injected;
 	}
-	HSL_LOG(HSL_DBG_SDK, "HSAI-API %s ret=%d (simulated success)", api,
+	HSL_HSAI_LOG(HSL_DBG_SDK, "HSAI-API %s ret=%d (simulated success)", api,
 		ret);
 	return ret;
 }
@@ -179,7 +179,7 @@ static uint32_t hsai_gport(uint32_t port_index)
 	uint32_t gport = hsai_if_port_index_to_gport(port_index);
 
 	if (gport == HSAI_IF_INVALID_GPORT_ID) {
-		HSL_LOG(HSL_DBG_ERROR,
+		HSL_HSAI_LOG(HSL_DBG_ERROR,
 			"HSAI port map missing: ifindex=%u (check port-mapping.json)",
 			port_index);
 		return 0;
@@ -202,7 +202,7 @@ int hsl_sdk_ctc_if_init(void)
 	 * idempotent for the HSL reference build.
 	 */
 	(void)hsl_sdk_ctc_init();
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
 		"HSAI IF init: hsai_if_module_init()");
 	return hsai_done("hsai_if_module_init", 0);
 }
@@ -224,14 +224,14 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 	 * The host reference build keeps a deterministic fake gport so the
 	 * forward/reverse mapping can be tested without hardware.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
 		"HSAI-API hsai_svi_create vlan=%u ifindex=%u name=%s", vlan,
 		ifindex, ifname ? ifname : "-");
 
 #ifdef HSL_USE_REAL_HSAI
 	ret = hsai_svi_create(vlan, ifindex, l3if_id, gport);
 	if (ret < 0) {
-		HSL_LOG(HSL_DBG_ERROR,
+		HSL_HSAI_LOG(HSL_DBG_ERROR,
 			"HSAI hsai_svi_create vlan=%u failed: %d", vlan, ret);
 		return HSL_ERR_SDK;
 	}
@@ -243,7 +243,7 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 	*l3if_id = (uint16_t)(0x100 + vlan);
 	*gport = (uint32_t)(0x1000 + vlan);
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
 		"HSAI-API hsai_svi_create returned vlan=%u gport=%u l3if=%u",
 		vlan, *gport, *l3if_id);
 	return HSL_OK;
@@ -253,12 +253,12 @@ int hsl_sdk_ctc_if_svi_delete(uint16_t vlan)
 {
 	int ret;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
 		"HSAI-API hsai_svi_delete vlan=%u", vlan);
 #ifdef HSL_USE_REAL_HSAI
 	ret = hsai_svi_delete(vlan);
 	if (ret < 0 && ret != HSAI_E_NOT_EXIST) {
-		HSL_LOG(HSL_DBG_ERROR,
+		HSL_HSAI_LOG(HSL_DBG_ERROR,
 			"HSAI hsai_svi_delete vlan=%u failed: %d", vlan, ret);
 		return HSL_ERR_SDK;
 	}
@@ -362,7 +362,7 @@ int hsl_sdk_ctc_init(void)
 	 *   hsai_module_init();
 	 *   // or: xnt_tl_init_config_t cfg = {0}; xnt_tl_sdk_init(&cfg);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK,
 		"HSAI init: hsai_module_init() (zebra HSL LIB mode; adapter process initializes itself)");
 	return hsai_done("hsai_module_init", 0);
 }
@@ -380,7 +380,7 @@ int hsl_sdk_ctc_acl_init(void)
 	 * Board build (commented):
 	 *   hsai_acl_module_init(p_hsai_master);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"ACL HSAI init (hsai_module_init already initialized ACL)");
 	return hsai_done("hsai_acl_module_init", 0);
 }
@@ -406,7 +406,7 @@ int hsl_sdk_ctc_acl_create_group(const struct hsl_ctc_acl_group *g)
 	 *   hg.class_id = (uint8_t)g->class_id;
 	 *   ret = hsai_acl_group_add(&hg);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL group add: group=%u key_type=%u dir=%u class=%u prio=%u",
 		g->group_id, g->key_type, g->direction, g->class_id,
 		g->priority);
@@ -424,7 +424,7 @@ int hsl_sdk_ctc_acl_install_group(const struct hsl_ctc_acl_group *g)
 	 * Board build (commented):
 	 *   ret = hsai_acl_group_install(g->group_id);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL group install (idempotent): group=%u class=%u",
 		g->group_id, g->class_id);
 	return hsai_done("hsai_acl_group_install", 0);
@@ -445,12 +445,12 @@ int hsl_sdk_ctc_acl_add_entry(const struct hsl_ctc_acl_entry *e)
 	 */
 	st = hsl_hsai_acl_alloc(e->entry_id, e->group_id, e->key_type);
 	if (!st) {
-		HSL_LOG(HSL_DBG_ERROR,
+		HSL_HSAI_LOG(HSL_DBG_ERROR,
 			"HSAI ACL entry table full: entry=0x%08x group=%u",
 			e->entry_id, e->group_id);
 		return HSL_ERR_NOMEM;
 	}
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"ACL entry buffer: group=%u entry=0x%08x key_type=%u mode=%u",
 		e->group_id, e->entry_id, e->key_type, e->mode);
 	return 0;
@@ -477,7 +477,7 @@ int hsl_sdk_ctc_acl_add_key_field(uint32_t entry_id,
 	 *   IP_DSCP            -> *_KEY_FLAG_DSCP
 	 * VLAN/EtherType are HSAI extensions (see hsl_hsai_ext_*).
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"ACL key buffer: entry=0x%08x field=%u data=0x%x mask=0x%x",
 		entry_id, k->type, k->data, k->mask);
 	return 0;
@@ -502,7 +502,7 @@ int hsl_sdk_ctc_acl_add_action_field(uint32_t entry_id,
 	 *   STATS            -> HSAI extension
 	 *   PRIORITY/COLOR   -> hsai_acl_entry_action_field_color_priority_add
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"ACL action buffer: entry=0x%08x action=%u data0=0x%x data1=0x%x",
 		entry_id, a->type, a->data0, a->data1);
 	return 0;
@@ -521,7 +521,7 @@ int hsl_sdk_ctc_acl_set_entry_priority(uint32_t entry_id, uint32_t priority)
 	 * numeric value = higher precedence).  HSAI uses "0 = max priority".
 	 * Therefore hsai_priority = 0x7FFFFFFF - hw_priority = seq.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"ACL priority buffer: entry=0x%08x hw_prio=0x%08x hsai_prio=0x%08x",
 		entry_id, priority, 0x7fffffffU - priority);
 	return 0;
@@ -542,7 +542,7 @@ static int hsl_hsai_acl_emit_actions(struct hsl_hsai_acl_entry_state *st)
 			 *     entry_id, policer_id)
 			 * Meaning: attach an ACL micro-flow policer action.
 			 */
-			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 				"HSAI ACL policer action: entry=0x%08x policer=%u",
 				st->entry_id, a->data0);
 			ret = hsai_done("hsai_acl_entry_action_field_flow_policer_add",
@@ -554,7 +554,7 @@ static int hsl_hsai_acl_emit_actions(struct hsl_hsai_acl_entry_state *st)
 			 * hsl_hsai_ext_acl_entry_stats_add() is expected to map
 			 * to ctc_acl_add_action_field(CTC_ACL_FIELD_ACTION_STATS).
 			 */
-			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 				"HSAI EXT ACL stats action: entry=0x%08x stats=%u",
 				st->entry_id, a->data0);
 			ret = hsai_done("hsai_ext_acl_entry_stats_add", 0);
@@ -566,7 +566,7 @@ static int hsl_hsai_acl_emit_actions(struct hsl_hsai_acl_entry_state *st)
 			 * hsai_acl_entry_action_field_color_priority_add(
 			 *     entry_id, color, priority)
 			 */
-			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 				"HSAI ACL color/priority action: entry=0x%08x data0=0x%x data1=0x%x",
 				st->entry_id, a->data0, a->data1);
 			ret = hsai_done("hsai_acl_entry_action_field_color_priority_add",
@@ -577,7 +577,7 @@ static int hsl_hsai_acl_emit_actions(struct hsl_hsai_acl_entry_state *st)
 			 * Native HSAI redirect is port based (fwdGport).  A
 			 * next-hop redirect needs the HSAI extension.
 			 */
-			HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 				"HSAI EXT ACL redirect-nh: entry=0x%08x nh=%u",
 				st->entry_id, a->data0);
 			ret = hsai_done("hsai_ext_acl_entry_redirect_nh", 0);
@@ -623,13 +623,13 @@ int hsl_sdk_ctc_acl_install_entry(uint32_t entry_id)
 	 *   ret = hsai_acl_entry_add(st->group_id, &he);
 	 */
 	if (hsl_hsai_acl_needs_ext(st)) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 			"HSAI EXT ACL entry add fields: group=%u entry=0x%08x fields=%u actions=%u",
 			st->group_id, st->entry_id, st->field_count,
 			st->action_count);
 		ret = hsai_done("hsai_ext_acl_entry_add_fields", 0);
 	} else {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 			"HSAI ACL entry add: group=%u entry=0x%08x key_type=%u fields=%u hsai_prio=0x%08x",
 			st->group_id, st->entry_id, st->key_type,
 			st->field_count, 0x7fffffffU - st->priority);
@@ -658,7 +658,7 @@ int hsl_sdk_ctc_acl_uninstall_entry(uint32_t entry_id)
 	 * Meaning: remove the entry from the TCAM but keep the software node,
 	 * so it can be re-installed later.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL entry uninstall: 0x%08x", entry_id);
 	st->installed = false;
 	return hsai_done("hsai_acl_entry_uninstall", 0);
@@ -677,7 +677,7 @@ int hsl_sdk_ctc_acl_remove_entry(uint32_t entry_id)
 	 * Meaning: uninstall the entry (if needed) and destroy the software
 	 * node.  HSAI frees the entry ID for reuse.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL entry del: 0x%08x", entry_id);
 	ret = hsai_done("hsai_acl_entry_del", 0);
 	hsl_hsai_acl_free(st);
@@ -690,7 +690,7 @@ int hsl_sdk_ctc_acl_uninstall_group(uint32_t group_id)
 	 * HSAI API: hsai_acl_group_uninstall(group_id)
 	 * Meaning: uninstall the group from hardware but keep its entries.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL group uninstall: %u", group_id);
 	return hsai_done("hsai_acl_group_uninstall", 0);
 }
@@ -710,7 +710,7 @@ int hsl_sdk_ctc_acl_remove_all_entry(uint32_t group_id)
 
 		if (!st->used || st->group_id != group_id)
 			continue;
-		HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 			"HSAI ACL entry del (group flush): group=%u entry=0x%08x",
 			group_id, st->entry_id);
 		ret = hsai_done("hsai_acl_entry_del", 0);
@@ -729,7 +729,7 @@ int hsl_sdk_ctc_acl_destroy_group(uint32_t group_id)
 	 * destroy the group node.
 	 */
 	hsl_hsai_acl_free_group(group_id);
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL group del: %u", group_id);
 	return hsai_done("hsai_acl_group_del", 0);
 }
@@ -743,7 +743,7 @@ int hsl_sdk_ctc_acl_get_group_info(uint32_t group_id)
 	 * Board build (commented):
 	 *   hsai_acl_group_node_t *gn = hsai_acl_group_node_search(group_id);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL group search: %u", group_id);
 	return hsai_done("hsai_acl_group_node_search", 0);
 }
@@ -758,7 +758,7 @@ int hsl_sdk_ctc_acl_get_multi_entry(uint32_t group_id)
 	 *   hsai_acl_group_node_t *gn = hsai_acl_group_node_search(group_id);
 	 *   CTC_LIST_LOOP(gn->acl_entry_node_list, entry_n, node) { ... }
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI ACL group entry walk: group=%u", group_id);
 	return hsai_done("hsai_acl_entry_node_search", 0);
 }
@@ -797,7 +797,7 @@ int hsl_sdk_ctc_port_set_acl_property(const struct hsl_ctc_acl_property *p)
 		api = p->acl_en ? "hsai_acl_port_ipv4_enable"
 				: "hsai_acl_port_ipv4_disable";
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI port ACL %s: port_index=%u gport=%u dir=%u class=%u key_type=%u",
 		p->acl_en ? "enable" : "disable", p->gport, gport,
 		p->direction, p->class_id, p->key_type);
@@ -832,7 +832,7 @@ int hsl_hsai_ext_acl_entry_add_fields(uint32_t group_id, uint32_t entry_id,
 	 *   for each action: ctc_acl_add_action_field(entry_id, &action);
 	 *   ctc_acl_install_entry(entry_id);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI EXT ACL add fields: group=%u entry=0x%08x prio=%u fields=%u actions=%u",
 		group_id, entry_id, priority, field_count, action_count);
 	return hsai_done("hsai_ext_acl_entry_add_fields", 0);
@@ -848,7 +848,7 @@ int hsl_hsai_ext_acl_entry_redirect_nh(uint32_t entry_id, uint32_t nh_id)
 	 * Reference: ctc_acl_add_action_field(entry_id,
 	 *     {.type = CTC_ACL_FIELD_ACTION_REDIRECT, .data0 = nh_id});
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI EXT ACL redirect-nh: entry=0x%08x nh=%u", entry_id,
 		nh_id);
 	return hsai_done("hsai_ext_acl_entry_redirect_nh", 0);
@@ -864,7 +864,7 @@ int hsl_hsai_ext_acl_entry_stats_add(uint32_t entry_id, uint32_t stats_id)
 	 * Reference: ctc_acl_add_action_field(entry_id,
 	 *     {.type = CTC_ACL_FIELD_ACTION_STATS, .data0 = stats_id});
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI EXT ACL stats add: entry=0x%08x stats=%u", entry_id,
 		stats_id);
 	return hsai_done("hsai_ext_acl_entry_stats_add", 0);
@@ -873,7 +873,7 @@ int hsl_hsai_ext_acl_entry_stats_add(uint32_t entry_id, uint32_t stats_id)
 int hsl_hsai_ext_acl_entry_stats_del(uint32_t entry_id)
 {
 	/* HSAI extension: detach the ACL STATS action. */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_ACL,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_ACL,
 		"HSAI EXT ACL stats del: entry=0x%08x", entry_id);
 	return hsai_done("hsai_ext_acl_entry_stats_del", 0);
 }
@@ -948,7 +948,7 @@ static int hsl_hsai_qos_ensure_profile(struct hsl_hsai_qos_port_state *ps)
 	 * port bound to the profile.
 	 */
 	if (!ps->profile_created) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS queue profile add: port_index=%u gport=%u profile=%s",
 			ps->port_index, ps->gport, ps->profile_name);
 		ret = hsai_done("hsai_qos_queue_profile_add", 0);
@@ -964,7 +964,7 @@ static int hsl_hsai_qos_ensure_profile(struct hsl_hsai_qos_port_state *ps)
 	 * changes use hsai_qos_queue_profile_set() to update only that queue.
 	 */
 	if (!ps->profile_applied) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port queue profile apply: port_index=%u gport=%u profile=%s",
 			ps->port_index, ps->gport, ps->profile_name);
 		ret = hsai_done("hsai_qos_port_queue_profile_apply", 0);
@@ -995,7 +995,7 @@ static int hsl_hsai_qos_sync_queue(struct hsl_hsai_qos_port_state *ps,
 	 * profile is already applied to this port, HSAI updates the bound port
 	 * queue, including WRED profile name.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI QoS %s: port_index=%u gport=%u queue=%u pri=%u weight=%u shape=%d wred=%s",
 		api, ps->port_index, ps->gport, queue_id, q->pri, q->weight,
 		q->shape_enable, q->wred_profile[0] ? q->wred_profile : "-");
@@ -1013,7 +1013,7 @@ int hsl_sdk_ctc_qos_init(void)
 	 */
 	memset(hsl_hsai_qos_ports, 0, sizeof(hsl_hsai_qos_ports));
 	memset(hsl_hsai_wred_added, 0, sizeof(hsl_hsai_wred_added));
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"QoS HSAI init (hsai_module_init already initialized QoS)");
 	return hsai_done("hsai_qos_module_init", 0);
 }
@@ -1026,7 +1026,7 @@ int hsl_sdk_ctc_qos_set_global_config(uint32_t cfg_type, uint32_t value)
 	 * The extension maps to:
 	 *   ctc_qos_set_global_config({cfg_type, {.value = value}});
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS global config: type=%u value=%u", cfg_type,
 		value);
 	return hsai_done("hsai_ext_qos_global_config_set", 0);
@@ -1041,7 +1041,7 @@ int hsl_sdk_ctc_qos_set_policer(const struct hsl_ctc_qos_policer *p)
 		 * an ACL entry through the micro-flow-policer action.  HSAI
 		 * hardcodes ingress + RFC2698 for flow policers.
 		 */
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS flow policer add: id=%u cir=%u cbs=%u pir=%u pbs=%u",
 			p->policer_id, p->cir, p->cbs, p->pir, p->pbs);
 		return hsai_done("hsai_qos_flow_policer_add", 0);
@@ -1062,7 +1062,7 @@ int hsl_sdk_ctc_qos_set_policer(const struct hsl_ctc_qos_policer *p)
 	 *   pol.policer.pir = pir; pol.policer.pbs = pbs;
 	 *   ctc_qos_set_policer(&pol);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS port policer: port_index=%u gport=%u dir=%u mode=%u cir=%u cbs=%u pir=%u pbs=%u",
 		p->gport, hsai_gport(p->gport), p->direction, p->mode, p->cir,
 		p->cbs, p->pir, p->pbs);
@@ -1076,7 +1076,7 @@ int hsl_sdk_ctc_qos_set_shape(const struct hsl_ctc_qos_shape *s)
 		 * HSAI API: hsai_qos_port_shape_set(hsai_qos_port_shape_t *s)
 		 * Meaning: port-level shaper (egress TBF).
 		 */
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port shape set: port_index=%u gport=%u enable=%u pir=%u pbs=%u",
 			s->gport, hsai_gport(s->gport), s->enable, s->pir,
 			s->pbs);
@@ -1091,14 +1091,14 @@ int hsl_sdk_ctc_qos_set_shape(const struct hsl_ctc_qos_shape *s)
 		 * whole queue profile; the extension allows an incremental
 		 * shape update without re-sending all 8 queues.
 		 */
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI EXT QoS queue shape: port_index=%u gport=%u queue=%u enable=%u pir=%u pbs=%u",
 			s->gport, hsai_gport(s->gport), s->queue_id, s->enable,
 			s->pir, s->pbs);
 		return hsai_done("hsai_ext_qos_queue_shape_set", 0);
 	}
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI QoS shape group unsupported: gport=%u", s->gport);
 	return HSL_ERR_NOTSUP;
 }
@@ -1117,7 +1117,7 @@ int hsl_sdk_ctc_qos_set_domain_map(const struct hsl_ctc_qos_domain_map *m)
 	hsai_type = (m->type == HSL_CTC_QOS_DOMAIN_MAP_IGS_COS_TO_PRI_COLOR)
 			    ? 0
 			    : 2;
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI QoS domain map set: domain=%u type=%u hsai_type=%u cos=%u prio=%u color=%u",
 		m->domain_id, m->type, hsai_type, m->cos, m->priority,
 		m->color);
@@ -1220,7 +1220,7 @@ int hsl_sdk_ctc_qos_set_drop(const struct hsl_ctc_qos_drop *d)
 		 * re-adding with the same name in the HSAI extension path.
 		 */
 		if (!hsl_hsai_wred_seen(d->name)) {
-			HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 				"HSAI QoS WRED profile add: name=%s max(red/yellow/green)=%u/%u/%u min=%u/%u/%u prob=%u/%u/%u",
 				d->name, max_th[2], max_th[1], max_th[0],
 				min_th[2], min_th[1], min_th[0], prob[2],
@@ -1278,7 +1278,7 @@ int hsl_sdk_ctc_qos_destroy_sched_group(uint32_t gport)
 	 * Meaning: destroy the per-port queue profile.
 	 */
 	if (ps->profile_applied) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port queue profile unapply: port_index=%u gport=%u profile=%s",
 			ps->port_index, ps->gport, ps->profile_name);
 		ret = hsai_done("hsai_qos_port_queue_profile_unapply", 0);
@@ -1286,7 +1286,7 @@ int hsl_sdk_ctc_qos_destroy_sched_group(uint32_t gport)
 			return ret;
 	}
 	if (ps->profile_created) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS queue profile del: profile=%s",
 			ps->profile_name);
 		ret = hsai_done("hsai_qos_queue_profile_del", 0);
@@ -1316,25 +1316,25 @@ int hsl_sdk_ctc_port_set_property(uint32_t gport, uint16_t prop, uint32_t value)
 		 * for a trust-only update.
 		 */
 		if (ps->domain_valid) {
-			HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 				"HSAI QoS port trust+domain: port_index=%u gport=%u trust=%u domain=%u",
 				ps->port_index, ps->gport, ps->trust,
 				ps->domain);
 			return hsai_done("hsai_qos_port_queuen_map_add", 0);
 		}
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI EXT QoS port trust: port_index=%u gport=%u trust=%u",
 			ps->port_index, ps->gport, ps->trust);
 		return hsai_done("hsai_ext_qos_port_trust_set", 0);
 	case HSL_CTC_PORT_PROP_REPLACE_STAG_COS:
 		ps->replace_stag_cos = value != 0;
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port replace-stag-cos state: port_index=%u gport=%u enable=%u",
 			ps->port_index, ps->gport, value);
 		return 0;
 	case HSL_CTC_PORT_PROP_REPLACE_CTAG_COS:
 		ps->replace_ctag_cos = value != 0;
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port replace-ctag-cos state: port_index=%u gport=%u enable=%u",
 			ps->port_index, ps->gport, value);
 		return 0;
@@ -1353,13 +1353,13 @@ int hsl_sdk_ctc_port_set_property(uint32_t gport, uint16_t prop, uint32_t value)
 		 *   ctc_port_set_property(gport,
 		 *       CTC_PORT_PROP_DEFAULT_PCP, cos);
 		 */
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI EXT QoS port default-cos: port_index=%u gport=%u cos=%u stag=%u ctag=%u",
 			ps->port_index, ps->gport, ps->default_cos,
 			ps->replace_stag_cos, ps->replace_ctag_cos);
 		return hsai_done("hsai_ext_qos_port_default_cos_set", 0);
 	default:
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port property unsupported: prop=%u value=%u",
 			prop, value);
 		return HSL_ERR_NOTSUP;
@@ -1374,7 +1374,7 @@ int hsl_sdk_ctc_port_set_direction_property(uint32_t gport, uint16_t prop,
 	if (!ps)
 		return HSL_ERR_NOMEM;
 	if (prop != HSL_CTC_PORT_DIR_PROP_QOS_DOMAIN) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS direction property unsupported: prop=%u dir=%u value=%u",
 			prop, direction, value);
 		return HSL_ERR_NOTSUP;
@@ -1393,7 +1393,7 @@ int hsl_sdk_ctc_port_set_direction_property(uint32_t gport, uint16_t prop,
 	 * Board build (commented):
 	 *   hsai_qos_port_queuen_map_add(gport, value, ps->trust, 0);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI QoS port domain bind: port_index=%u gport=%u dir=%u domain=%u trust=%u",
 		ps->port_index, ps->gport, direction, ps->domain, ps->trust);
 	return hsai_done("hsai_qos_port_queuen_map_add", 0);
@@ -1413,7 +1413,7 @@ int hsl_sdk_ctc_qos_query_queue_stats(uint32_t gport, uint16_t queue_id,
 	 *   s.queue.gport = gport; s.queue.queue_id = queue_id;
 	 *   ctc_qos_query_queue_stats(&s);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS queue stats: port_index=%u gport=%u queue=%u",
 		gport, hsai_gport(gport), queue_id);
 	if (st) {
@@ -1433,7 +1433,7 @@ int hsl_sdk_ctc_qos_query_policer_stats(uint32_t policer_id,
 	 *
 	 * Reference: ctc_qos_query_policer_stats({.policer_id = id});
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS policer stats: policer=%u", policer_id);
 	if (st) {
 		st->packets = 2000;
@@ -1449,7 +1449,7 @@ int hsl_sdk_ctc_qos_get_policer(uint32_t policer_id)
 	 * HSAI API: hsai_qos_flow_policer_search(policer_id)
 	 * Meaning: read back a flow policer for dump/reconcile.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI QoS flow policer search: id=%u", policer_id);
 	return hsai_done("hsai_qos_flow_policer_search", 0);
 }
@@ -1465,12 +1465,12 @@ int hsl_sdk_ctc_qos_get_shape(uint8_t type, uint32_t gport, uint16_t queue_id)
 	 * getter).
 	 */
 	if (type == HSL_CTC_QOS_SHAPE_PORT) {
-		HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 			"HSAI QoS port shape search: port_index=%u gport=%u",
 			gport, hsai_gport(gport));
 		return hsai_done("hsai_qos_port_shape_search", 0);
 	}
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS queue shape get: port_index=%u gport=%u queue=%u",
 		gport, hsai_gport(gport), queue_id);
 	return hsai_done("hsai_ext_qos_get_shape", 0);
@@ -1482,7 +1482,7 @@ int hsl_sdk_ctc_qos_get_queue_map(uint32_t gport)
 	 * HSAI API: hsai_qos_port_queue_search(gport)
 	 * Meaning: read back the applied queue profile for dump/reconcile.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI QoS port queue search: port_index=%u gport=%u", gport,
 		hsai_gport(gport));
 	return hsai_done("hsai_qos_port_queue_search", 0);
@@ -1490,7 +1490,7 @@ int hsl_sdk_ctc_qos_get_queue_map(uint32_t gport)
 
 int hsl_sdk_ctc_qos_get_sched(uint32_t gport, uint16_t queue_id)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get sched: port_index=%u gport=%u queue=%u",
 		gport, hsai_gport(gport), queue_id);
 	return hsai_done("hsai_ext_qos_get_sched", 0);
@@ -1498,7 +1498,7 @@ int hsl_sdk_ctc_qos_get_sched(uint32_t gport, uint16_t queue_id)
 
 int hsl_sdk_ctc_qos_get_drop(uint32_t gport, uint16_t queue_id)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get drop: port_index=%u gport=%u queue=%u",
 		gport, hsai_gport(gport), queue_id);
 	return hsai_done("hsai_ext_qos_get_drop", 0);
@@ -1506,7 +1506,7 @@ int hsl_sdk_ctc_qos_get_drop(uint32_t gport, uint16_t queue_id)
 
 int hsl_sdk_ctc_qos_get_domain_map(uint8_t domain_id)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get domain map: domain=%u", domain_id);
 	return hsai_done("hsai_ext_qos_get_domain_map", 0);
 }
@@ -1520,7 +1520,7 @@ int hsl_hsai_ext_qos_port_policer_set(uint32_t gport, uint8_t direction,
 				      uint32_t cir, uint32_t cbs,
 				      uint32_t pir, uint32_t pbs)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS port policer set: gport=%u dir=%u enable=%u mode=%u cir=%u cbs=%u pir=%u pbs=%u",
 		gport, direction, enable, mode, cir, cbs, pir, pbs);
 	return hsai_done("hsai_ext_qos_port_policer_set", 0);
@@ -1528,7 +1528,7 @@ int hsl_hsai_ext_qos_port_policer_set(uint32_t gport, uint8_t direction,
 
 int hsl_hsai_ext_qos_port_trust_set(uint32_t gport, uint8_t trust)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS port trust set: gport=%u trust=%u", gport,
 		trust);
 	return hsai_done("hsai_ext_qos_port_trust_set", 0);
@@ -1536,7 +1536,7 @@ int hsl_hsai_ext_qos_port_trust_set(uint32_t gport, uint8_t trust)
 
 int hsl_hsai_ext_qos_port_default_cos_set(uint32_t gport, uint8_t cos)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS port default cos set: gport=%u cos=%u", gport,
 		cos);
 	return hsai_done("hsai_ext_qos_port_default_cos_set", 0);
@@ -1545,7 +1545,7 @@ int hsl_hsai_ext_qos_port_default_cos_set(uint32_t gport, uint8_t cos)
 int hsl_hsai_ext_qos_queue_shape_set(uint32_t gport, uint8_t queue,
 				     uint32_t pir, uint32_t pbs)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS queue shape set: gport=%u queue=%u pir=%u pbs=%u",
 		gport, queue, pir, pbs);
 	return hsai_done("hsai_ext_qos_queue_shape_set", 0);
@@ -1554,7 +1554,7 @@ int hsl_hsai_ext_qos_queue_shape_set(uint32_t gport, uint8_t queue,
 int hsl_hsai_ext_qos_queue_stats_get(uint32_t gport, uint8_t queue,
 				     struct hsl_ctc_qos_stats *st)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS queue stats get: gport=%u queue=%u", gport,
 		queue);
 	if (st) {
@@ -1568,7 +1568,7 @@ int hsl_hsai_ext_qos_queue_stats_get(uint32_t gport, uint8_t queue,
 int hsl_hsai_ext_qos_policer_stats_get(uint16_t policer_id,
 				       struct hsl_ctc_qos_stats *st)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS policer stats get: policer=%u", policer_id);
 	if (st) {
 		st->packets = 2000;
@@ -1580,7 +1580,7 @@ int hsl_hsai_ext_qos_policer_stats_get(uint16_t policer_id,
 
 int hsl_hsai_ext_qos_global_config_set(uint32_t cfg_type, uint32_t value)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS global config set: type=%u value=%u", cfg_type,
 		value);
 	return hsai_done("hsai_ext_qos_global_config_set", 0);
@@ -1588,14 +1588,14 @@ int hsl_hsai_ext_qos_global_config_set(uint32_t cfg_type, uint32_t value)
 
 int hsl_hsai_ext_qos_get_policer(uint16_t policer_id)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get policer: id=%u", policer_id);
 	return hsai_done("hsai_ext_qos_get_policer", 0);
 }
 
 int hsl_hsai_ext_qos_get_shape(uint8_t type, uint32_t gport, uint8_t queue)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get shape: type=%u gport=%u queue=%u", type,
 		gport, queue);
 	return hsai_done("hsai_ext_qos_get_shape", 0);
@@ -1603,28 +1603,28 @@ int hsl_hsai_ext_qos_get_shape(uint8_t type, uint32_t gport, uint8_t queue)
 
 int hsl_hsai_ext_qos_get_queue_map(uint32_t gport)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get queue map: gport=%u", gport);
 	return hsai_done("hsai_ext_qos_get_queue_map", 0);
 }
 
 int hsl_hsai_ext_qos_get_sched(uint32_t gport, uint8_t queue)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get sched: gport=%u queue=%u", gport, queue);
 	return hsai_done("hsai_ext_qos_get_sched", 0);
 }
 
 int hsl_hsai_ext_qos_get_drop(uint32_t gport, uint8_t queue)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get drop: gport=%u queue=%u", gport, queue);
 	return hsai_done("hsai_ext_qos_get_drop", 0);
 }
 
 int hsl_hsai_ext_qos_get_domain_map(uint8_t domain)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_QOS,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_QOS,
 		"HSAI EXT QoS get domain map: domain=%u", domain);
 	return hsai_done("hsai_ext_qos_get_domain_map", 0);
 }
@@ -1653,7 +1653,7 @@ int hsl_sdk_ctc_lag_init(void)
 	 * The FRR HSL only owns LAG objects; it must not call ctc_linkagg_init()
 	 * directly.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK, "LAG SDK init via HSAI");
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK, "LAG SDK init via HSAI");
 	return sdk_done("xnt_tl_linkagg_init", 0);
 }
 
@@ -1705,7 +1705,7 @@ int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
 #else
 	*port_index = g->tid; /* simplified reference mapping; board HSAI may use 0xF0+tid */
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG group create: tid=%u mode=%u members=%u port_index=%u",
 		g->tid, g->mode, g->member_num, *port_index);
 	return sdk_done("xnt_tl_linkagg_group_create", 0);
@@ -1736,7 +1736,7 @@ int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
 	}
 #endif
 	memset(hsl_sdk_lag_member[tid], 0, sizeof(hsl_sdk_lag_member[tid]));
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG group destroy: tid=%u", tid);
 	return sdk_done("xnt_tl_linkagg_group_destroy", 0);
 }
@@ -1772,7 +1772,7 @@ int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g)
 		g->port_index = ha.port_index;
 	}
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG group get: tid=%u", tid);
 	return sdk_done("xnt_tl_linkagg_group_get", 0);
 }
@@ -1798,7 +1798,7 @@ int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index)
 		return HSL_ERR_SDK;
 #endif
 	hsl_sdk_lag_member[tid][port_index] = true;
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG member add: tid=%u port_index=%u", tid, port_index);
 	return sdk_done("xnt_tl_linkagg_group_add_port", 0);
 }
@@ -1824,7 +1824,7 @@ int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
 		return HSL_ERR_SDK;
 #endif
 	hsl_sdk_lag_member[tid][port_index] = false;
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG member remove: tid=%u port_index=%u", tid, port_index);
 	return sdk_done("xnt_tl_linkagg_group_remove_port", 0);
 }
@@ -1852,7 +1852,7 @@ int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
 	memset(hsl_sdk_lag_member[tid], 0, sizeof(hsl_sdk_lag_member[tid]));
 	for (uint16_t i = 0; i < count; i++)
 		hsl_sdk_lag_member[tid][ports[i]] = true;
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG member replace: tid=%u count=%u", tid, count);
 	return sdk_done("xnt_tl_linkagg_group_replace_ports", 0);
 }
@@ -1889,7 +1889,7 @@ int hsl_sdk_ctc_lag_get_ports(uint8_t tid, uint8_t *ports, uint16_t *count)
 			ports[found++] = (uint8_t)p;
 	*count = found;
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG member get: tid=%u count=%u", tid, found);
 	return sdk_done("xnt_tl_linkagg_group_get_ports", 0);
 }
@@ -1911,7 +1911,7 @@ int hsl_sdk_ctc_lag_set_mtu(uint8_t tid, uint32_t mtu)
 	if (xnt_tl_linkagg_group_mtu_set(tid, mtu))
 		return HSL_ERR_SDK;
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG MTU set: tid=%u mtu=%u", tid, mtu);
 	return sdk_done("xnt_tl_linkagg_group_mtu_set", 0);
 }
@@ -1943,7 +1943,7 @@ int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash)
 		    (xnt_tl_agg_load_balance_t)hash))
 		return HSL_ERR_SDK;
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG global hash set: hash=%u", hash);
 	return sdk_done("xnt_tl_linkagg_group_global_load_balance_set", 0);
 }
@@ -1964,7 +1964,7 @@ int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash)
 	 *   ctc_linkagg_set_property(tid, CTC_LINKAGG_PROP_LB_HASH_OFFSET,
 	 *                            hash);
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG group hash set: tid=%u hash=%u", tid, hash);
 	return sdk_done("xnt_tl_linkagg_group_load_balance_set", 0);
 }
@@ -1985,7 +1985,7 @@ int hsl_sdk_ctc_lag_set_mac(uint8_t tid, const uint8_t mac[6])
 	 *
 	 * Return NOTSUP instead of pretending success.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG | HSL_DBG_ERROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG | HSL_DBG_ERROR,
 		"LAG MAC set unsupported by linkagg SDK");
 	return HSL_ERR_NOTSUP;
 }
@@ -2007,7 +2007,7 @@ int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members)
 	 * maximum without this query.
 	 */
 	*max_members = 16;
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG max members: %u", *max_members);
 	return sdk_done("xnt_tl_linkagg_get_max_members", 0);
 }
@@ -2085,7 +2085,7 @@ int hsl_sdk_ctc_pkt_init(void)
 		return HSL_OK;
 	pkt_inited = true;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet SDK init via HSAI");
 
 #ifdef HSL_USE_REAL_HSAI
@@ -2111,7 +2111,7 @@ int hsl_sdk_ctc_pkt_init(void)
 			cfg.l2hdr_proto = customs[i].ethertype;
 			cfg.cpu_reason = customs[i].reason;
 			(void)xnt_tl_cpu_traffic_l2hdr_proto_cpu_reason_add(&cfg);
-			HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 				"HSAI-API l2hdr_proto_add ethertype=0x%04x class=%u",
 				customs[i].ethertype, customs[i].cls);
 		}
@@ -2121,7 +2121,7 @@ int hsl_sdk_ctc_pkt_init(void)
 	(void)hsai_done("xnt_tl_packet_rx_callback_registry", 0);
 #endif
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet SDK init done");
 	return HSL_OK;
 }
@@ -2130,7 +2130,7 @@ int hsl_sdk_ctc_pkt_rx_register(hsl_sdk_pkt_rx_cb cb, void *cookie)
 {
 	pkt_rx_cb = cb;
 	pkt_rx_cookie = cookie;
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet RX callback register cb=%p cookie=%p", (void *)cb,
 		cookie);
 	return HSL_OK;
@@ -2139,7 +2139,7 @@ int hsl_sdk_ctc_pkt_rx_register(hsl_sdk_pkt_rx_cb cb, void *cookie)
 int hsl_sdk_ctc_pkt_port_add(uint32_t port_index, uint32_t gport,
 			     const char *name)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet port add port_index=%u gport=%u name=%s", port_index,
 		gport, name ? name : "-");
 	return hsai_done("xnt_tl_cpu_traffic_port_add", 0);
@@ -2147,7 +2147,7 @@ int hsl_sdk_ctc_pkt_port_add(uint32_t port_index, uint32_t gport,
 
 int hsl_sdk_ctc_pkt_port_del(uint32_t port_index)
 {
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet port del port_index=%u", port_index);
 	return hsai_done("xnt_tl_cpu_traffic_port_del", 0);
 }
@@ -2156,7 +2156,7 @@ int hsl_sdk_ctc_pkt_class_set(uint8_t cls, bool enable, uint8_t action)
 {
 	uint32_t ethertype = pkt_class_ethertype(cls);
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet class set cls=%u enable=%d action=%u ethertype=0x%04x reason=%u",
 		cls, enable, action, ethertype, pkt_class_reason(cls));
 
@@ -2197,7 +2197,7 @@ int hsl_sdk_ctc_pkt_port_action_set(uint32_t port_index, uint8_t cls,
 {
 	uint32_t ethertype = pkt_class_ethertype(cls);
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet port action port_index=%u cls=%u action=%u ethertype=0x%04x",
 		port_index, cls, action, ethertype);
 
@@ -2248,7 +2248,7 @@ int hsl_sdk_ctc_pkt_tx(uint32_t port_index, uint16_t vlan, uint32_t flags,
 	if (!data || !len)
 		return HSL_ERR_INVAL;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet TX port_index=%u vlan=%u flags=0x%x len=%zu",
 		port_index, vlan, flags, len);
 
@@ -2314,7 +2314,7 @@ int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 	*arp_id = 0x100 + hsl_sdk_host_seq;
 	*nexthop_id = hsl_sdk_nexthop_seq++;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
 		"HSAI-API hsai_ipuc_arp_ipv4_add vrf=%u ip=0x%08x "
 		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u "
 		"subif=%u arp=%u nh=%u",
@@ -2335,7 +2335,7 @@ int hsl_sdk_ctc_host_update(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
 		"HSAI-API hsai_ipuc_arp_ipv4_update vrf=%u ip=0x%08x "
 		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u",
 		vrf_id, ip, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
@@ -2350,7 +2350,7 @@ int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip)
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
 		"HSAI-API hsai_ipuc_arp_ipv4_del vrf=%u ip=0x%08x", vrf_id,
 		ip);
 	return HSL_OK;
@@ -2364,7 +2364,7 @@ int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
 		"HSAI-API hsai_ipuc_fib_ipv4_default_add vrf=%u "
 		"prefix=0x%08x/%u nh=0x%08x flags=0x%x",
 		vrf_id, prefix, len, nh_ip, flags);
@@ -2379,7 +2379,7 @@ int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
 		"HSAI-API hsai_ipuc_fib_ipv4_default_set vrf=%u "
 		"prefix=0x%08x/%u nh=0x%08x flags=0x%x",
 		vrf_id, prefix, len, nh_ip, flags);
@@ -2393,7 +2393,7 @@ int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
 		"HSAI-API hsai_ipuc_fib_ipv4_del vrf=%u prefix=0x%08x/%u",
 		vrf_id, prefix, len);
 	return HSL_OK;
@@ -2408,7 +2408,7 @@ int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
 		"HSAI-API hsai_ipuc_fib_host_add vrf=%u ip=0x%08x/%u "
 		"gport=%u mac=%02x:%02x:%02x:%02x:%02x:%02x flags=0x%x",
 		vrf_id, ip, len, gport, mac ? mac[0] : 0, mac ? mac[1] : 0,
@@ -2426,7 +2426,7 @@ int hsl_sdk_ctc_host_route_update(uint16_t vrf_id, uint32_t ip, uint8_t len,
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
 		"HSAI-API hsai_ipuc_fib_host_update vrf=%u ip=0x%08x/%u "
 		"gport=%u mac=%02x:%02x:%02x:%02x:%02x:%02x flags=0x%x",
 		vrf_id, ip, len, gport, mac ? mac[0] : 0, mac ? mac[1] : 0,
@@ -2442,7 +2442,7 @@ int hsl_sdk_ctc_host_route_del(uint16_t vrf_id, uint32_t ip, uint8_t len)
 	if (ret)
 		return HSL_ERR_SDK;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
 		"HSAI-API hsai_ipuc_fib_host_del vrf=%u ip=0x%08x/%u",
 		vrf_id, ip, len);
 	return HSL_OK;
@@ -2478,7 +2478,7 @@ int hsl_sdk_ctc_mirror_init(void)
 	 * platform/NOS bring-up owns ctc_mirror_init(); FRR HSL must not call
 	 * it directly.
 	 */
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
 		"Mirror SDK init via HSAI (no explicit init API)");
 	return HSL_OK;
 }
@@ -2531,7 +2531,7 @@ int hsl_sdk_ctc_mirror_session_add(const struct hsl_ctc_mirror_session *s)
 	memset(sdk_mirror[s->session_id].source_dir, 0,
 	       sizeof(sdk_mirror[s->session_id].source_dir));
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
 		"Mirror session add: session_id=%u dest_port_index=%u type=%u",
 		s->session_id, s->dest_port_index, s->type);
 	return HSL_OK;
@@ -2570,7 +2570,7 @@ int hsl_sdk_ctc_mirror_session_del(uint8_t session_id,
 			return ret;
 	}
 	memset(&sdk_mirror[session_id], 0, sizeof(sdk_mirror[session_id]));
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
 		"Mirror session del: session_id=%u dest_port_index=%u",
 		session_id, dest_port_index);
 	return HSL_OK;
@@ -2618,7 +2618,7 @@ int hsl_sdk_ctc_mirror_source_add(uint8_t session_id, uint32_t port_index,
 	sdk_mirror[session_id].source_present[port_index] = true;
 	sdk_mirror[session_id].source_dir[port_index] = dir;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
 		"Mirror source add: session_id=%u port_index=%u dir=%u",
 		session_id, port_index, dir);
 	return HSL_OK;
@@ -2669,7 +2669,7 @@ int hsl_sdk_ctc_mirror_source_del(uint8_t session_id, uint32_t port_index,
 	sdk_mirror[session_id].source_present[port_index] = false;
 	sdk_mirror[session_id].source_dir[port_index] = 0;
 
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
 		"Mirror source del: session_id=%u port_index=%u dir=%u",
 		session_id, port_index, dir);
 	return HSL_OK;
@@ -2688,7 +2688,7 @@ int hsl_sdk_ctc_mirror_info_getall(uint8_t lchip)
 	if (xnt_tl_mirror_info_getall(lchip))
 		return HSL_ERR_SDK;
 #endif
-	HSL_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_MIRROR,
 		"Mirror info getall: lchip=%u (text output only)", lchip);
 	return sdk_done("xnt_tl_mirror_info_getall", 0);
 }

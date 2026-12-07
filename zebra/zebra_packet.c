@@ -23,6 +23,7 @@
 #include "zebra/zapi_msg.h"
 #include "zebra/zebra_arp.h"
 #include "zebra/zebra_packet.h"
+#include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zserv.h"
 
@@ -160,6 +161,9 @@ static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
 	if (!meta || !data)
 		return;
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_PACKET,
+		      "packet rx cls=%u ifindex=%u vlan=%u len=%zu",
+		      meta->cls, meta->port_index, meta->vlan, len);
 	for (sub = packet_subs; sub; sub = sub->next) {
 		if (!packet_sub_match(sub, meta))
 			continue;
@@ -275,6 +279,9 @@ void zread_packet_tx(ZAPI_HANDLER_ARGS)
 		return;
 	}
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_PACKET,
+		      "packet tx ifindex=%u vlan=%u len=%u", tx.ifindex,
+		      tx.vid, tx.len);
 	frr_with_privs(&zserv_privs) {
 		ret = hsl_packet_send(tx.ifindex, tx.vid, frame, tx.len);
 	}
@@ -550,12 +557,11 @@ void zebra_packet_init(void)
 	int fd;
 
 	/*
-	 * The HSL log callback is owned by zebra_hal_lib_init(), which routes
-	 * every HSL message to the "HSL-LIB:" debug stream.  Do not replace it
-	 * here: doing so silently drops ACL/QoS/LAG/IF/route HSL traces unless
-	 * packet debug happens to be enabled.
+	 * The HSL log callback and debug mask are owned by
+	 * zebra_hal_lib_init().  Packet code must not reset the global HSL
+	 * debug mask here, otherwise "debug hsl <module>" settings are lost.
 	 */
-	hsl_debug_set("all");
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_PACKET, "packet broker init");
 	hsl_packet_init();
 
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_BPDU,

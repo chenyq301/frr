@@ -30,6 +30,7 @@ const char *hsl_mirror_dir_str(uint8_t dir)
 
 void hsl_mirror_init(void)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	int max;
 
 	if (mirror_inited)
@@ -59,6 +60,7 @@ void hsl_mirror_init(void)
 
 void hsl_mirror_fini(void)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	if (!mirror_inited)
 		return;
 
@@ -73,6 +75,7 @@ void hsl_mirror_fini(void)
 
 int hsl_mirror_max_sessions(void)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	if (!mirror_inited)
 		hsl_mirror_init();
 	return mirror_max_sessions;
@@ -81,6 +84,7 @@ int hsl_mirror_max_sessions(void)
 bool hsl_mirror_supports_stats(void)
 {
 	/* HSAI 2.0.21 has no structured mirror counters. */
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	return false;
 }
 
@@ -180,6 +184,7 @@ static int mirror_check_conflicts(const struct hsl_mirror_session *cur)
 
 int hsl_mirror_session_sync(const struct hsl_mirror_session *s)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	struct hsl_mirror_session cur;
 	struct hsl_ctc_mirror_session ha;
 	int ret;
@@ -315,6 +320,7 @@ int hsl_mirror_session_sync(const struct hsl_mirror_session *s)
 
 int hsl_mirror_session_clear(uint8_t id)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	struct hsl_mirror_session *s;
 	uint8_t ha_id;
 	int ret = HSL_OK;
@@ -359,6 +365,7 @@ int hsl_mirror_stats(const struct hsl_mirror_source *src, uint64_t *packets_rx,
 		     uint64_t *bytes_rx, uint64_t *packets_tx,
 		     uint64_t *bytes_tx)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	if (packets_rx)
 		*packets_rx = 0;
 	if (bytes_rx)
@@ -384,6 +391,7 @@ struct hsl_mirror_session *hsl_mirror_lookup(uint8_t id)
 
 void hsl_mirror_dump(void)
 {
+	HSL_ENTER(HSL_DBG_MIRROR, "");
 	if (!mirror_inited) {
 		HSL_LOG(HSL_DBG_MIRROR, "Mirror dump: not initialized");
 		return;

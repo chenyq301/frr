@@ -23,6 +23,7 @@ static bool pkt_inited;
 
 void hsl_packet_set_tx_fn(hsl_pkt_tx_fn fn)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	pkt_tx_fn = fn;
 }
 
@@ -128,6 +129,7 @@ static void pkt_port_apply_all(struct hsl_packet_port *port)
 
 void hsl_packet_init(void)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	if (pkt_inited)
 		return;
 
@@ -170,6 +172,7 @@ void hsl_packet_init(void)
 
 void hsl_packet_fini(void)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	memset(pkt_ports, 0, sizeof(pkt_ports));
 	memset(pkt_consumers, 0, sizeof(pkt_consumers));
 	memset(&pkt_stats, 0, sizeof(pkt_stats));
@@ -179,6 +182,7 @@ void hsl_packet_fini(void)
 
 int hsl_packet_port_add(uint32_t port_index, uint32_t gport, const char *name)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	struct hsl_packet_port *port;
 
 	if (!port_index)
@@ -211,6 +215,7 @@ int hsl_packet_port_add(uint32_t port_index, uint32_t gport, const char *name)
 
 int hsl_packet_port_del(uint32_t port_index)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	struct hsl_packet_port *port = hsl_packet_port_lookup(port_index);
 
 	if (!port)
@@ -226,6 +231,7 @@ int hsl_packet_port_del(uint32_t port_index)
 
 int hsl_packet_class_set(uint8_t cls, bool enable, uint8_t action)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
 		return HSL_ERR_INVAL;
 	if (action > HSL_PKT_ACTION_DISCARD)
@@ -262,6 +268,7 @@ int hsl_packet_class_set(uint8_t cls, bool enable, uint8_t action)
 
 int hsl_packet_class_get(uint8_t cls, struct hsl_packet_class_cfg *cfg)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX || !cfg)
 		return HSL_ERR_INVAL;
 	*cfg = pkt_classes[cls];
@@ -271,6 +278,7 @@ int hsl_packet_class_get(uint8_t cls, struct hsl_packet_class_cfg *cfg)
 int hsl_packet_port_action_set(uint32_t port_index, uint8_t cls,
 			       uint8_t action)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	struct hsl_packet_port *port = hsl_packet_port_lookup(port_index);
 
 	if (!port)
@@ -292,6 +300,7 @@ int hsl_packet_port_action_set(uint32_t port_index, uint8_t cls,
 int hsl_packet_port_action_get(uint32_t port_index, uint8_t cls,
 			       uint8_t *action)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	struct hsl_packet_port *port = hsl_packet_port_lookup(port_index);
 
 	if (!port || !action)
@@ -304,6 +313,7 @@ int hsl_packet_port_action_get(uint32_t port_index, uint8_t cls,
 
 int hsl_packet_consumer_register(uint8_t cls, hsl_pkt_rx_cb cb, void *cookie)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	if (!cb)
 		return HSL_ERR_INVAL;
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
@@ -333,6 +343,7 @@ int hsl_packet_consumer_register(uint8_t cls, hsl_pkt_rx_cb cb, void *cookie)
 int hsl_packet_consumer_unregister(uint8_t cls, hsl_pkt_rx_cb cb,
 				   void *cookie)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	for (size_t i = 0; i < HSL_PACKET_MAX_CONSUMERS; i++) {
 		if (!pkt_consumers[i].used || pkt_consumers[i].cls != cls)
 			continue;
@@ -450,6 +461,7 @@ static uint8_t pkt_classify(const uint8_t *data, size_t len, uint16_t vlan,
 void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 		   uint16_t vlan, uint16_t outer_vlan, uint8_t reason)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	struct hsl_packet_port *port;
 	struct hsl_packet_port fallback;
 	struct hsl_pkt_meta meta;
@@ -535,6 +547,7 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 int hsl_packet_send(uint32_t port_index, uint16_t vlan, const void *data,
 		    size_t len)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	int ret;
 
 	if (!data || !len)
@@ -559,6 +572,7 @@ int hsl_packet_send(uint32_t port_index, uint16_t vlan, const void *data,
 int hsl_packet_send_class(uint8_t cls, uint32_t port_index, uint16_t vlan,
 			  const void *data, size_t len)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
 		return HSL_ERR_INVAL;
 	return hsl_packet_send(port_index, vlan, data, len);
@@ -571,11 +585,13 @@ const struct hsl_packet_stats *hsl_packet_stats_get(void)
 
 void hsl_packet_stats_clear(void)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	memset(&pkt_stats, 0, sizeof(pkt_stats));
 }
 
 void hsl_packet_dump(void)
 {
+	HSL_ENTER(HSL_DBG_PKT, "");
 	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT, "packet classes:");
 	for (uint8_t cls = HSL_PKT_CLASS_BPDU; cls < HSL_PKT_CLASS_MAX;
 	     cls++)

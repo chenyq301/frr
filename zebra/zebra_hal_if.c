@@ -13,6 +13,7 @@
 #include "hsl/hsl_if.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_hal_if.h"
+#include "zebra/zebra_switch_debug.h"
 
 static bool zebra_hal_if_inited;
 
@@ -25,6 +26,8 @@ int zebra_hal_if_svi_create(struct interface *ifp, uint16_t vlan)
 	if (!ifp)
 		return -EINVAL;
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI, "SVI create if=%s vlan=%u",
+		      ifp->name, vlan);
 	if (!zebra_hal_if_inited)
 		zebra_hal_if_init();
 
@@ -40,9 +43,10 @@ int zebra_hal_if_svi_create(struct interface *ifp, uint16_t vlan)
 		uint32_t svi_ifindex = 0;
 
 		(void)hsl_if_svi_ifindex(vlan, &svi_ifindex);
-		zlog_info("HAL-IF: SVI %s ifindex=%u (zebra %u) vlan=%u gport=%u l3if=%u",
-			  ifp->name, svi_ifindex, ifp->ifindex, vlan, gport,
-			  l3if_id);
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI,
+			      "SVI %s ifindex=%u (zebra %u) vlan=%u gport=%u l3if=%u",
+			      ifp->name, svi_ifindex, ifp->ifindex, vlan,
+			      gport, l3if_id);
 	}
 	return 0;
 }
@@ -68,6 +72,8 @@ int zebra_hal_if_svi_delete(struct interface *ifp, uint16_t vlan)
 	if (!ifp)
 		return -EINVAL;
 
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI, "SVI delete if=%s vlan=%u",
+		      ifp->name, vlan);
 	ret = hsl_if_svi_delete(vlan);
 	if (ret != HSL_OK && ret != HSL_ERR_NOENT) {
 		zlog_warn("HAL-IF: SVI %s vlan %u delete failed: %s",
@@ -75,8 +81,9 @@ int zebra_hal_if_svi_delete(struct interface *ifp, uint16_t vlan)
 		return -EIO;
 	}
 
-	zlog_info("HAL-IF: SVI %s ifindex=%u vlan=%u deleted", ifp->name,
-		  ifp->ifindex, vlan);
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI,
+		      "SVI %s ifindex=%u vlan=%u deleted", ifp->name,
+		      ifp->ifindex, vlan);
 	return 0;
 }
 
@@ -87,8 +94,9 @@ void zebra_hal_if_svi_members_update(uint16_t vlan, const char *members)
 	if (!e)
 		return;
 
-	zlog_debug("HAL-IF: SVI vlan %u gport %u members %s", vlan, e->gport,
-		   members && members[0] ? members : "-");
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI,
+		      "SVI vlan %u gport %u members %s", vlan, e->gport,
+		      members && members[0] ? members : "-");
 }
 
 int zebra_hal_if_gport_by_ifindex(ifindex_t ifindex, uint32_t *gport)
@@ -162,7 +170,7 @@ void zebra_hal_if_init(void)
 	hsl_if_init();
 	zebra_hal_if_inited = true;
 	install_element(VIEW_NODE, &show_hal_if_cmd);
-	zlog_info("HAL-IF: initialized");
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_IF, "HAL-IF initialized");
 }
 
 void zebra_hal_if_fini(void)

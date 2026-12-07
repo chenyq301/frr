@@ -8,6 +8,7 @@
 #include "command.h"
 #include "debug.h"
 #include "mgmt_be_client.h"
+#include "hsl/hsl_types.h"
 
 #include "zebra/debug_clippy.c"
 
@@ -33,6 +34,102 @@ unsigned long zebra_debug_srv6;
 unsigned long zebra_debug_switchport;
 unsigned long zebra_debug_fdb;
 unsigned long zebra_debug_mirror;
+unsigned long zebra_debug_hal;
+
+
+struct zebra_hal_debug_name {
+	const char *name;
+	unsigned int flag;
+};
+
+static const struct zebra_hal_debug_name zebra_hal_debug_names[] = {
+	{"switch", ZEBRA_HAL_DBG_SWITCH},
+	{"port", ZEBRA_HAL_DBG_PORT},
+	{"switchport", ZEBRA_HAL_DBG_PORT},
+	{"vlan", ZEBRA_HAL_DBG_VLAN},
+	{"svi", ZEBRA_HAL_DBG_SVI},
+	{"fdb", ZEBRA_HAL_DBG_FDB},
+	{"mcast", ZEBRA_HAL_DBG_MCAST},
+	{"lag", ZEBRA_HAL_DBG_LAG},
+	{"lacp", ZEBRA_HAL_DBG_LACP},
+	{"stp", ZEBRA_HAL_DBG_STP},
+	{"dot1x", ZEBRA_HAL_DBG_DOT1X},
+	{"acl", ZEBRA_HAL_DBG_ACL},
+	{"qos", ZEBRA_HAL_DBG_QOS},
+	{"mirror", ZEBRA_HAL_DBG_MIRROR},
+	{"span", ZEBRA_HAL_DBG_MIRROR},
+	{"route", ZEBRA_HAL_DBG_ROUTE},
+	{"host", ZEBRA_HAL_DBG_HOST},
+	{"packet", ZEBRA_HAL_DBG_PACKET},
+	{"pkt", ZEBRA_HAL_DBG_PACKET},
+	{"policy", ZEBRA_HAL_DBG_POLICY},
+	{"if", ZEBRA_HAL_DBG_IF},
+	{"all", ZEBRA_HAL_DBG_ALL},
+	{NULL, 0},
+};
+
+const char *zebra_hal_debug_module_name(unsigned int flag)
+{
+	for (const struct zebra_hal_debug_name *e = zebra_hal_debug_names;
+	     e->name; e++) {
+		if (e->flag == flag)
+			return e->name;
+	}
+	return "unknown";
+}
+
+unsigned int zebra_hal_debug_flag(const char *name)
+{
+	if (!name || !name[0])
+		return 0;
+	for (const struct zebra_hal_debug_name *e = zebra_hal_debug_names;
+	     e->name; e++)
+		if (!strcmp(e->name, name))
+			return e->flag;
+	return 0;
+}
+
+void zebra_hal_debug_mask_str(char *buf, size_t len)
+{
+	size_t off = 0;
+	unsigned int seen = 0;
+	bool first = true;
+	bool all = true;
+
+	if (!buf || !len)
+		return;
+	if (!zebra_debug_hal) {
+		snprintf(buf, len, "none");
+		return;
+	}
+	for (const struct zebra_hal_debug_name *e = zebra_hal_debug_names;
+	     e->name; e++) {
+		if (e->flag == ZEBRA_HAL_DBG_ALL)
+			continue;
+		if (!(zebra_debug_hal & e->flag))
+			all = false;
+	}
+	if (all) {
+		snprintf(buf, len, "all");
+		return;
+	}
+	buf[0] = '\0';
+	for (const struct zebra_hal_debug_name *e = zebra_hal_debug_names;
+	     e->name; e++) {
+		if (e->flag == ZEBRA_HAL_DBG_ALL)
+			continue;
+		if (!(zebra_debug_hal & e->flag) || (seen & e->flag))
+			continue;
+		seen |= e->flag;
+		off += snprintf(buf + off, len - off, "%s%s",
+				first ? "" : ",", e->name);
+		first = false;
+		if (off >= len)
+			break;
+	}
+	if (!buf[0])
+		snprintf(buf, len, "none");
+}
 
 DEFINE_HOOK(zebra_debug_show_debugging, (struct vty *vty), (vty));
 
@@ -136,6 +233,25 @@ DEFUN_NOSH (show_debugging_zebra,
 
 	if (IS_ZEBRA_DEBUG_SWITCHPORT)
 		vty_out(vty, "  Zebra switchport debugging is on\n");
+
+	if (zebra_debug_hal) {
+		char halbuf[256];
+
+		zebra_hal_debug_mask_str(halbuf, sizeof(halbuf));
+		vty_out(vty, "  Zebra HAL debugging is on (%s)\n", halbuf);
+	}
+	if (hsl_debug_mask) {
+		char hslbuf[256];
+
+		hsl_debug_mask_str(hslbuf, sizeof(hslbuf));
+		vty_out(vty, "  HSL debugging is on (%s)\n", hslbuf);
+	}
+	if (hsl_hsai_debug_mask) {
+		char hsaibuf[256];
+
+		hsl_hsai_debug_mask_str(hsaibuf, sizeof(hsaibuf));
+		vty_out(vty, "  HSAI debugging is on (%s)\n", hsaibuf);
+	}
 
 	if (IS_ZEBRA_DEBUG_FDB)
 		vty_out(vty, "  Zebra FDB debugging is on\n");
@@ -504,6 +620,65 @@ DEFPY(debug_zebra_switchport,
 		SET_FLAG(zebra_debug_switchport, ZEBRA_DEBUG_SWITCHPORT);
 		vty_out(vty, "Zebra switchport debugging is on\n");
 	}
+	return CMD_SUCCESS;
+}
+
+DEFPY(debug_zebra_hal,
+      debug_zebra_hal_cmd,
+      "[no$no] debug zebra hal WORD$module",
+      NO_STR
+      DEBUG_STR
+      "Zebra configuration\n"
+      "HAL layer\n"
+      "Module name (port|vlan|svi|fdb|mcast|lag|lacp|stp|dot1x|acl|qos|mirror|route|host|packet|policy|if|switch|all)\n")
+{
+	unsigned int flag = zebra_hal_debug_flag(module);
+
+	if (!flag) {
+		vty_out(vty, "%% Unknown HAL module '%s'\n", module);
+		return CMD_WARNING;
+	}
+	if (no) {
+		UNSET_FLAG(zebra_debug_hal, flag);
+		vty_out(vty, "Zebra HAL debugging is off for %s\n", module);
+	} else {
+		SET_FLAG(zebra_debug_hal, flag);
+		vty_out(vty, "Zebra HAL debugging is on for %s\n", module);
+	}
+	return CMD_SUCCESS;
+}
+
+DEFPY(debug_hsl,
+      debug_hsl_cmd,
+      "[no$no] debug hsl WORD$module",
+      NO_STR
+      DEBUG_STR
+      "HSL layer\n"
+      "Module name (acl|if|svi|lag|mirror|packet|qos|route|host|fdb|sdk|api|state|error|trace|all)\n")
+{
+	if (!hsl_debug_enable(module, !no)) {
+		vty_out(vty, "%% Unknown HSL module '%s'\n", module);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "HSL debugging is %s for %s\n", no ? "off" : "on",
+		module);
+	return CMD_SUCCESS;
+}
+
+DEFPY(debug_hsai,
+      debug_hsai_cmd,
+      "[no$no] debug hsai WORD$module",
+      NO_STR
+      DEBUG_STR
+      "HSAI boundary\n"
+      "Module name (acl|if|svi|lag|mirror|packet|qos|route|host|fdb|common|all)\n")
+{
+	if (!hsl_hsai_debug_enable(module, !no)) {
+		vty_out(vty, "%% Unknown HSAI module '%s'\n", module);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "HSAI debugging is %s for %s\n", no ? "off" : "on",
+		module);
 	return CMD_SUCCESS;
 }
 
@@ -956,6 +1131,7 @@ void zebra_debug_init(void)
 	zebra_debug_switchport = 0;
 	zebra_debug_fdb = 0;
 	zebra_debug_mirror = 0;
+	zebra_debug_hal = 0;
 
 	install_node(&debug_node);
 
@@ -976,6 +1152,9 @@ void zebra_debug_init(void)
 	install_element(ENABLE_NODE, &debug_zebra_dplane_cmd);
 	install_element(ENABLE_NODE, &debug_zebra_srv6_cmd);
 	install_element(ENABLE_NODE, &debug_zebra_switchport_cmd);
+	install_element(ENABLE_NODE, &debug_zebra_hal_cmd);
+	install_element(ENABLE_NODE, &debug_hsl_cmd);
+	install_element(ENABLE_NODE, &debug_hsai_cmd);
 	install_element(ENABLE_NODE, &debug_zebra_mirror_cmd);
 	install_element(ENABLE_NODE, &debug_zebra_fdb_cmd);
 	install_element(ENABLE_NODE, &debug_zebra_mlag_cmd);
@@ -1032,6 +1211,9 @@ void zebra_debug_init(void)
 	install_element(CONFIG_NODE, &no_debug_zebra_pbr_cmd);
 	install_element(CONFIG_NODE, &debug_zebra_srv6_cmd);
 	install_element(CONFIG_NODE, &debug_zebra_switchport_cmd);
+	install_element(CONFIG_NODE, &debug_zebra_hal_cmd);
+	install_element(CONFIG_NODE, &debug_hsl_cmd);
+	install_element(CONFIG_NODE, &debug_hsai_cmd);
 	install_element(CONFIG_NODE, &debug_zebra_mirror_cmd);
 	install_element(CONFIG_NODE, &debug_zebra_fdb_cmd);
 	install_element(CONFIG_NODE, &debug_zebra_mlag_cmd);

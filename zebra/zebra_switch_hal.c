@@ -31,6 +31,7 @@
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_ns.h"
 #include "zebra/zebra_switch.h"
+#include "zebra/zebra_switch_debug.h"
 
 #ifndef BOND_MODE_XOR
 #define BOND_MODE_XOR 2
@@ -214,7 +215,7 @@ static int switch_hal_run(const char *fmt, ...)
 	vsnprintf(cmd, sizeof(cmd), fmt, ap);
 	va_end(ap);
 	if (IS_ZEBRA_DEBUG_SWITCHPORT)
-		zlog_debug("SWITCH-HAL: fallback '%s'", cmd);
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SWITCH, "fallback '%s'", cmd);
 	frr_with_privs(&zserv_privs) {
 		ret = system(cmd);
 	}
@@ -275,7 +276,7 @@ static bool switch_hal_bridge_ready(void)
 	ifindex = if_nametoindex(SWITCH_HSL_BRIDGE);
 	if (ifindex)
 		(void)switch_hal_link_set_state(ifindex, true);
-	zlog_info("SWITCH-HAL: bridge %s ifindex=%u", SWITCH_HSL_BRIDGE,
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI, "bridge %s ifindex=%u", SWITCH_HSL_BRIDGE,
 		  ifindex);
 	if (ifindex) {
 		zebra_fdb_bridge_ready();
@@ -437,7 +438,7 @@ int zebra_switch_hal_fdb_ageing_time(uint32_t seconds)
 	nl_attr_nest_end(&req.n, infodata);
 	nl_attr_nest_end(&req.n, linkinfo);
 
-	zlog_debug("SWITCH-HAL: FDB ageing-time %u seconds (%u cs)",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_FDB, "FDB ageing-time %u seconds (%u cs)",
 		   seconds, centiseconds);
 	ret = switch_hal_nl_talk(&req.n);
 	if (ret < 0)
@@ -495,7 +496,7 @@ int zebra_switch_hal_fdb_flush(uint32_t ifindex, uint16_t vlan,
 	char portname[IFNAMSIZ] = {0};
 	int ret;
 
-	zlog_debug("SWITCH-HAL: FDB flush ifindex=%u vlan=%u dynamic=%s",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_FDB, "FDB flush ifindex=%u vlan=%u dynamic=%s",
 		   ifindex, vlan, dynamic_only ? "yes" : "no");
 
 	ret = switch_hal_fdb_flush_netlink(ifindex, vlan, dynamic_only);
@@ -537,6 +538,8 @@ int zebra_switch_hal_fdb_flush(uint32_t ifindex, uint16_t vlan,
 int zebra_switch_hal_fdb_delete(uint32_t ifindex, uint16_t vlan,
 				const struct ethaddr *mac)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_FDB,
+		      "FDB delete ifindex=%u vlan=%u", ifindex, vlan);
 	struct {
 		struct nlmsghdr n;
 		struct ndmsg ndm;
@@ -668,7 +671,7 @@ int zebra_switch_hal_port_apply(const struct interface *ifp,
 		return -1;
 
 	zebra_switchport_vlans_string(cfg, vlans, sizeof(vlans));
-	zlog_debug("SWITCH-HAL: op=%s if=%s ifindex=%u vrf=%s vlan=%u enabled=%s mode=%s access-vlan=%u native-vlan=%u allow=%s",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_PORT, "op=%s if=%s ifindex=%u vrf=%s vlan=%u enabled=%s mode=%s access-vlan=%u native-vlan=%u allow=%s",
 		   switch_hal_port_op_name(op), ifp->name, ifp->ifindex,
 		   ifp->vrf ? ifp->vrf->name : "unknown", vlan_id,
 		   cfg->enabled ? "yes" : "no",
@@ -687,7 +690,7 @@ int zebra_switch_hal_port_apply(const struct interface *ifp,
 void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
 				 uint16_t vlan_id)
 {
-	zlog_debug("SWITCH-HAL: op=%s vlan=%u", switch_hal_vlan_op_name(op),
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_VLAN, "op=%s vlan=%u", switch_hal_vlan_op_name(op),
 		   vlan_id);
 
 	if (!switch_hal_bridge_ready())
@@ -714,7 +717,7 @@ void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,
 				const struct interface *ifp, uint16_t vlan_id,
 				const char *members)
 {
-	zlog_debug("SWITCH-HAL: op=%s vlan=%u if=%s members=%s",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI, "op=%s vlan=%u if=%s members=%s",
 		   switch_hal_svi_op_name(op), vlan_id,
 		   ifp ? ifp->name : "-",
 		   members && members[0] ? members : "-");
@@ -732,6 +735,10 @@ int zebra_switch_hal_mcast_set_global(bool enabled, bool querier,
 				      uint8_t igmp_version,
 				      uint16_t max_member)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MCAST,
+		      "mcast global enabled=%s querier=%s igmp=%u max=%u",
+		      enabled ? "yes" : "no", querier ? "yes" : "no",
+		      igmp_version, max_member);
 	struct {
 		struct nlmsghdr n;
 		struct ifinfomsg ifm;
@@ -799,6 +806,9 @@ int zebra_switch_hal_mcast_set_global(bool enabled, bool querier,
 
 int zebra_switch_hal_mcast_set_mrouter(uint32_t port_ifindex, bool enable)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MCAST,
+		      "mcast mrouter ifindex=%u enable=%s", port_ifindex,
+		      enable ? "yes" : "no");
 	struct {
 		struct nlmsghdr n;
 		struct ifinfomsg ifm;
@@ -930,6 +940,10 @@ int zebra_switch_hal_mcast_mdb_add(uint32_t br_ifindex, uint32_t port_ifindex,
 				   uint16_t vid, struct in_addr group,
 				   const struct in_addr *source, bool permanent)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MCAST,
+		      "mdb add br=%u port=%u vid=%u group=%pI4 permanent=%s",
+		      br_ifindex, port_ifindex, vid, &group,
+		      permanent ? "yes" : "no");
 	int ret = mcast_mdb_update(RTM_NEWMDB, br_ifindex, port_ifindex, vid,
 				   group, source, permanent);
 
@@ -942,6 +956,9 @@ int zebra_switch_hal_mcast_mdb_del(uint32_t br_ifindex, uint32_t port_ifindex,
 				   uint16_t vid, struct in_addr group,
 				   const struct in_addr *source)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_MCAST,
+		      "mdb del br=%u port=%u vid=%u group=%pI4", br_ifindex,
+		      port_ifindex, vid, &group);
 	int ret = mcast_mdb_update(RTM_DELMDB, br_ifindex, port_ifindex, vid,
 				   group, source, false);
 
@@ -1001,7 +1018,7 @@ int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
 
 	switch_hal_mac_str(local_sysid, local, sizeof(local));
 	switch_hal_mac_str(remote_sysid, remote, sizeof(remote));
-	zlog_debug("SWITCH-HAL: LAG op=%s group=%s member=%s ifindex=%u enabled=%s mode=%u actor=0x%02x partner=0x%02x local=%s remote=%s",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAG, "LAG op=%s group=%s member=%s ifindex=%u enabled=%s mode=%u actor=0x%02x partner=0x%02x local=%s remote=%s",
 		   switch_hal_lacp_op_name(op), group ? group : "-",
 		   member ? member : "-", ifindex, enabled ? "yes" : "no", mode,
 		   actor_state, partner_state, local[0] ? local : "-",
@@ -1020,7 +1037,7 @@ int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
 					 HSL_LAG_HASH_SRC_DST_IP, 0,
 					 &lag_id) != HSL_OK)
 			return HSL_ERR_SDK;
-		zlog_info("SWITCH-HAL: LAG %s created lag_id=%u mode=%s",
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAG, "LAG %s created lag_id=%u mode=%s",
 			  group, lag_id, mode == 0 ? "static" : "lacp");
 		return HSL_OK;
 
@@ -1030,7 +1047,7 @@ int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
 			return HSL_OK;
 		if (hsl_lag_group_delete(lag->lag_id) != HSL_OK)
 			return HSL_ERR_SDK;
-		zlog_info("SWITCH-HAL: LAG %s deleted", group);
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAG, "LAG %s deleted", group);
 		return HSL_OK;
 
 	case ZEBRA_SWITCH_HAL_LACP_GROUP_UP:
@@ -1086,6 +1103,11 @@ int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,
 				const uint8_t local_sysid[6],
 				const uint8_t remote_sysid[6])
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LACP,
+		      "LACP op=%u group=%s member=%s ifindex=%u enabled=%s",
+		      (unsigned int)op, group ? group : "-",
+		      member ? member : "-", ifindex,
+		      enabled ? "yes" : "no");
 	return zebra_switch_hal_lag_apply(op, 0, group, member, ifindex,
 					  enabled, actor_state, partner_state,
 					  local_sysid, remote_sysid);
@@ -1136,18 +1158,18 @@ int zebra_switch_hal_stp_apply(enum zebra_switch_hal_stp_op op,
 	}
 
 	if (!st) {
-		zlog_debug("SWITCH-HAL: STP op=%s state=NULL", opname);
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_STP, "STP op=%s state=NULL", opname);
 		return 0;
 	}
 
-	zlog_debug("SWITCH-HAL: STP op=%s bridge=%s port=%s ifindex=%u vlan=%u mstid=%u role=%u state=%s edge=%s p2p=%s tc=%s",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_STP, "STP op=%s bridge=%s port=%s ifindex=%u vlan=%u mstid=%u role=%u state=%s edge=%s p2p=%s tc=%s",
 		   opname, st->bridge, st->port, st->ifindex, st->vlan,
 		   st->mstid, st->role, switch_hal_stp_state_name(st->state),
 		   st->edge ? "yes" : "no", st->p2p ? "yes" : "no",
 		   st->topology_change ? "yes" : "no");
 
 	if (op == ZEBRA_SWITCH_HAL_STP_PORT_VLAN_STATE) {
-		zlog_info("SWITCH-HAL: STP %s vlan %u -> mst%u %s",
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_STP, "STP %s vlan %u -> mst%u %s",
 			  st->port, st->vlan, st->mstid,
 			  switch_hal_stp_state_name(st->state));
 		if (switch_hal_bridge_ready() && if_nametoindex(st->port)) {
@@ -1230,7 +1252,7 @@ int zebra_switch_hal_dot1x_apply(enum zebra_switch_hal_dot1x_op op,
 		break;
 	}
 
-	zlog_debug("SWITCH-HAL: DOT1X op=%s port=%s ifindex=%u mode=%u auth=%s vlan=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_DOT1X, "DOT1X op=%s port=%s ifindex=%u mode=%u auth=%s vlan=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
 		   opname, st->port, st->ifindex, st->mode,
 		   st->authorized ? "yes" : "no", st->vlan,
 		   st->mac.octet[0], st->mac.octet[1], st->mac.octet[2],

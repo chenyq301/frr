@@ -19,6 +19,7 @@
 #include "hook.h"
 #include "if.h"
 #include "log.h"
+#include "zebra/zebra_switch_debug.h"
 #include "northbound.h"
 #include "vrf.h"
 #include "yang.h"
@@ -1167,6 +1168,7 @@ static void policy_mark_all_qos_dirty(void)
 
 void zebra_policy_apply_dirty(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_POLICY, "policy apply dirty");
 	bool any = false;
 
 	for (size_t i = 0; i < ZEBRA_POLICY_MAX_IF; i++) {
@@ -1218,6 +1220,7 @@ void zebra_policy_apply_dirty(void)
 
 void zebra_policy_reconcile(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_POLICY, "policy reconcile");
 	for (size_t i = 0; i < ZEBRA_POLICY_MAX_BINDING; i++)
 		if (zebra_acl_bindings[i].used)
 			zebra_acl_bindings[i].seen = false;
@@ -1256,6 +1259,7 @@ void zebra_policy_reconcile(void)
 
 void zebra_policy_sync_all(void)
 {
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_POLICY, "policy sync all");
 	zebra_policy_reconcile();
 }
 

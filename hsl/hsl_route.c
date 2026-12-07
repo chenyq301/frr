@@ -120,6 +120,7 @@ static void host_log(const struct hsl_host_entry *h, const char *what)
 
 void hsl_route_init(void)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	if (route_inited)
 		return;
 	memset(host_table, 0, sizeof(host_table));
@@ -133,6 +134,7 @@ void hsl_route_init(void)
 
 void hsl_route_fini(void)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	if (!route_inited)
 		return;
 	hsl_route_clear();
@@ -143,6 +145,7 @@ void hsl_route_fini(void)
 
 int hsl_route_clear(void)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	uint32_t hosts = 0, routes = 0, fdb = 0;
 
 	for (size_t i = 0; i < HSL_ROUTE_MAX_HOSTS; i++)
@@ -171,6 +174,7 @@ int hsl_route_clear(void)
 
 int hsl_route_host_sync(struct hsl_host_entry *host)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	struct hsl_route_entry *route;
 	bool is_new;
 	int ret;
@@ -234,6 +238,7 @@ int hsl_route_host_sync(struct hsl_host_entry *host)
 
 int hsl_route_host_remove(struct hsl_host_entry *host)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	struct hsl_route_entry *route;
 
 	if (!host)
@@ -258,6 +263,7 @@ int hsl_route_host_remove(struct hsl_host_entry *host)
 
 void hsl_route_host_ready(struct hsl_host_entry *host)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	uint32_t woken = 0;
 
 	if (!host)
@@ -302,6 +308,7 @@ void hsl_route_host_ready(struct hsl_host_entry *host)
 
 void hsl_route_host_update(struct hsl_host_entry *host)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	if (!host)
 		return;
 
@@ -335,6 +342,7 @@ void hsl_route_host_update(struct hsl_host_entry *host)
 
 void hsl_route_host_down(struct hsl_host_entry *host)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	if (!host)
 		return;
 
@@ -391,6 +399,7 @@ static int host_resolve_gport(struct hsl_host_entry *host)
 int hsl_host_add(const struct hsl_host_key *key, const uint8_t *mac,
 		 uint8_t source, uint8_t flags)
 {
+	HSL_ENTER(HSL_DBG_HOST, "");
 	struct hsl_host_entry *host;
 	int ret;
 
@@ -446,6 +455,7 @@ int hsl_host_add(const struct hsl_host_key *key, const uint8_t *mac,
 int hsl_host_update(const struct hsl_host_key *key, const uint8_t *mac,
 		    uint8_t flags)
 {
+	HSL_ENTER(HSL_DBG_HOST, "");
 	struct hsl_host_entry *host;
 	int ret;
 
@@ -499,6 +509,7 @@ int hsl_host_update(const struct hsl_host_key *key, const uint8_t *mac,
 
 int hsl_host_del(const struct hsl_host_key *key)
 {
+	HSL_ENTER(HSL_DBG_HOST, "");
 	struct hsl_host_entry *host;
 	int ret;
 
@@ -551,12 +562,14 @@ int hsl_host_del(const struct hsl_host_key *key)
 
 struct hsl_host_entry *hsl_host_find(uint16_t vrf_id, uint32_t ip)
 {
+	HSL_ENTER(HSL_DBG_HOST, "vrf=%u ip=%u", vrf_id, ip);
 	return host_find(vrf_id, ip);
 }
 
 void hsl_host_walk(void (*cb)(const struct hsl_host_entry *e, void *arg),
 		   void *arg)
 {
+	HSL_ENTER(HSL_DBG_HOST, "");
 	if (!cb)
 		return;
 	for (size_t i = 0; i < HSL_ROUTE_MAX_HOSTS; i++)
@@ -566,6 +579,7 @@ void hsl_host_walk(void (*cb)(const struct hsl_host_entry *e, void *arg),
 
 int hsl_route_svi_ready(uint16_t vlan, uint32_t gport, uint16_t l3if)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	for (size_t i = 0; i < HSL_ROUTE_MAX_HOSTS; i++) {
 		struct hsl_host_entry *host = &host_table[i];
 		int ret;
@@ -598,6 +612,7 @@ int hsl_route_svi_ready(uint16_t vlan, uint32_t gport, uint16_t l3if)
 
 int hsl_route_svi_down(uint16_t vlan)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	for (size_t i = 0; i < HSL_ROUTE_MAX_HOSTS; i++) {
 		struct hsl_host_entry *host = &host_table[i];
 
@@ -614,6 +629,7 @@ int hsl_route_svi_down(uint16_t vlan)
 int hsl_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		  uint32_t nh_ip, uint8_t type, uint8_t flags)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	struct hsl_route_entry *route;
 	struct hsl_host_entry *host = NULL;
 	int ret;
@@ -717,6 +733,7 @@ int hsl_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 int hsl_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		     uint32_t nh_ip, uint8_t type, uint8_t flags)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	struct hsl_route_entry *route;
 	struct hsl_host_entry *host = NULL;
 	int ret;
@@ -811,6 +828,7 @@ int hsl_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 
 int hsl_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	struct hsl_route_entry *route;
 
 	if (!route_inited)
@@ -846,6 +864,7 @@ struct hsl_route_entry *hsl_route_find(uint16_t vrf_id, uint32_t prefix,
 void hsl_route_walk(void (*cb)(const struct hsl_route_entry *e, void *arg),
 		    void *arg)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	if (!cb)
 		return;
 	for (size_t i = 0; i < HSL_ROUTE_MAX_ROUTES; i++)
@@ -856,6 +875,7 @@ void hsl_route_walk(void (*cb)(const struct hsl_route_entry *e, void *arg),
 int hsl_route_bulk_add(uint16_t vrf_id, uint32_t base_prefix, uint8_t len,
 		       uint32_t count, uint32_t nh_ip)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	uint32_t step;
 	uint32_t base;
 	int ret = HSL_OK;
@@ -879,6 +899,7 @@ int hsl_route_bulk_add(uint16_t vrf_id, uint32_t base_prefix, uint8_t len,
 
 int hsl_route_bulk_update(uint16_t vrf_id, uint32_t nh_ip)
 {
+	HSL_ENTER(HSL_DBG_ROUTE, "");
 	struct hsl_host_entry *host = host_find(vrf_id, nh_ip);
 	uint32_t updated = 0;
 
@@ -917,6 +938,7 @@ int hsl_route_bulk_update(uint16_t vrf_id, uint32_t nh_ip)
 int hsl_fdb_update(uint16_t vlan, const uint8_t *mac, uint32_t gport,
 		   bool refresh_hosts)
 {
+	HSL_ENTER(HSL_DBG_FDB, "");
 	struct hsl_fdb_entry *fdb;
 	uint32_t refreshed = 0;
 
@@ -963,6 +985,7 @@ int hsl_fdb_update(uint16_t vlan, const uint8_t *mac, uint32_t gport,
 
 int hsl_fdb_del(uint16_t vlan, const uint8_t *mac)
 {
+	HSL_ENTER(HSL_DBG_FDB, "");
 	struct hsl_fdb_entry *fdb = fdb_find(vlan, mac);
 
 	if (!fdb)
@@ -980,12 +1003,14 @@ int hsl_fdb_del(uint16_t vlan, const uint8_t *mac)
 
 struct hsl_fdb_entry *hsl_fdb_find(uint16_t vlan, const uint8_t *mac)
 {
+	HSL_ENTER(HSL_DBG_FDB, "vlan=%u", vlan);
 	return fdb_find(vlan, mac);
 }
 
 void hsl_fdb_walk(void (*cb)(const struct hsl_fdb_entry *e, void *arg),
 		  void *arg)
 {
+	HSL_ENTER(HSL_DBG_FDB, "");
 	if (!cb)
 		return;
 	for (size_t i = 0; i < HSL_ROUTE_MAX_FDB; i++)

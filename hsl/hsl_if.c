@@ -56,6 +56,7 @@ static struct hsl_if_entry *if_find_vlan(uint16_t vlan)
 
 void hsl_if_init(void)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	if (if_inited)
 		return;
 	memset(if_entries, 0, sizeof(if_entries));
@@ -67,6 +68,7 @@ void hsl_if_init(void)
 
 void hsl_if_fini(void)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
 		if (if_entries[i].used && if_entries[i].type == HSL_IF_TYPE_SVI)
 			(void)hsl_if_svi_delete(if_entries[i].vlan);
@@ -77,6 +79,7 @@ void hsl_if_fini(void)
 int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 		   uint16_t vlan, uint16_t l3if_id, const char *name)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e;
 
 	if (!if_inited)
@@ -117,6 +120,7 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 
 int hsl_if_map_del(uint32_t ifindex)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_ifindex(ifindex);
 
 	if (!e)
@@ -130,6 +134,7 @@ int hsl_if_map_del(uint32_t ifindex)
 
 int hsl_if_gport_by_ifindex(uint32_t ifindex, uint32_t *gport)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_ifindex(ifindex);
 
 	if (!e)
@@ -141,6 +146,7 @@ int hsl_if_gport_by_ifindex(uint32_t ifindex, uint32_t *gport)
 
 int hsl_if_ifindex_by_gport(uint32_t gport, uint32_t *ifindex)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_gport(gport);
 
 	if (!e)
@@ -152,6 +158,7 @@ int hsl_if_ifindex_by_gport(uint32_t gport, uint32_t *ifindex)
 
 int hsl_if_port_index_set(uint32_t ifindex, uint32_t port_index)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_ifindex(ifindex);
 
 	if (!e)
@@ -167,6 +174,7 @@ int hsl_if_port_index_set(uint32_t ifindex, uint32_t port_index)
 
 int hsl_if_port_index_by_ifindex(uint32_t ifindex, uint32_t *port_index)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_ifindex(ifindex);
 
 	if (!e || !e->port_index)
@@ -179,6 +187,7 @@ int hsl_if_port_index_by_ifindex(uint32_t ifindex, uint32_t *port_index)
 int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 		      uint32_t *gport, uint16_t *l3if_id)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e;
 	uint32_t sdk_gport = 0;
 	uint16_t sdk_l3if = 0;
@@ -230,6 +239,7 @@ int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 
 int hsl_if_svi_delete(uint16_t vlan)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_vlan(vlan);
 	int ret;
 
@@ -252,6 +262,7 @@ struct hsl_if_entry *hsl_if_svi_lookup(uint16_t vlan)
 
 int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e = if_find_vlan(vlan);
 
 	if (!e)
@@ -269,6 +280,7 @@ struct hsl_if_entry *hsl_if_lookup_ifindex(uint32_t ifindex)
 void hsl_if_walk(void (*cb)(const struct hsl_if_entry *entry, void *arg),
 		 void *arg)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	if (!cb)
 		return;
 	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++)
@@ -283,6 +295,7 @@ const char *hsl_if_type_str(uint8_t type)
 
 void hsl_if_dump(void)
 {
+	HSL_ENTER(HSL_DBG_IF, "");
 	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++) {
 		struct hsl_if_entry *e = &if_entries[i];
 

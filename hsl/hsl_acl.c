@@ -71,6 +71,7 @@ static uint16_t alloc_class_id(void)
 
 void hsl_acl_init(void)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	memset(acl_tables, 0, sizeof(acl_tables));
 	memset(acl_bindings, 0, sizeof(acl_bindings));
 	memset(acl_entry_ids, 0, sizeof(acl_entry_ids));
@@ -84,6 +85,7 @@ void hsl_acl_init(void)
 
 void hsl_acl_fini(void)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	for (size_t i = 0; i < HSL_ACL_MAX_TABLES; i++)
 		if (acl_tables[i].used)
 			(void)hsl_acl_table_destroy(acl_tables[i].table_id);
@@ -194,6 +196,7 @@ int hsl_acl_table_create(const char *name, uint8_t key_type, uint8_t direction,
 			 uint8_t priority, uint16_t class_id,
 			 uint32_t *table_id)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = NULL;
 	struct hsl_ctc_acl_group g;
 
@@ -259,6 +262,7 @@ int hsl_acl_table_create_ex(const char *name, uint32_t table_id,
 			    uint8_t key_type, uint8_t direction,
 			    uint8_t priority)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = NULL;
 	struct hsl_ctc_acl_group g;
 
@@ -314,6 +318,7 @@ int hsl_acl_table_create_ex(const char *name, uint32_t table_id,
 
 int hsl_acl_table_install(uint32_t table_id)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = hsl_acl_table_lookup(table_id);
 	struct hsl_ctc_acl_group g;
 
@@ -465,6 +470,7 @@ int hsl_acl_rule_add(uint32_t table_id, uint16_t seq,
 		     const struct hsl_acl_action *action,
 		     uint32_t *entry_id)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = hsl_acl_table_lookup(table_id);
 	struct hsl_acl_rule *r = NULL;
 	struct hsl_ctc_acl_entry e;
@@ -536,6 +542,7 @@ err:
 int hsl_acl_rule_sync(uint32_t table_id, const struct hsl_acl_rule *rules,
 		      uint16_t count)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = hsl_acl_table_lookup(table_id);
 
 	if (!t)
@@ -559,6 +566,7 @@ int hsl_acl_rule_sync(uint32_t table_id, const struct hsl_acl_rule *rules,
 
 int hsl_acl_rule_del(uint32_t table_id, uint32_t entry_id)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = hsl_acl_table_lookup(table_id);
 
 	if (!t)
@@ -585,6 +593,7 @@ int hsl_acl_rule_del(uint32_t table_id, uint32_t entry_id)
 int hsl_acl_bind(const char *ifname, uint32_t gport, uint8_t direction,
 		 uint32_t table_id)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = hsl_acl_table_lookup(table_id);
 	struct hsl_acl_binding *b;
 	struct hsl_ctc_acl_property p;
@@ -644,6 +653,7 @@ int hsl_acl_bind(const char *ifname, uint32_t gport, uint8_t direction,
 
 int hsl_acl_unbind(const char *ifname, uint8_t direction)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_binding *b = hsl_acl_binding_lookup(ifname, direction);
 	struct hsl_acl_table *t;
 	struct hsl_ctc_acl_property p;
@@ -669,6 +679,7 @@ int hsl_acl_unbind(const char *ifname, uint8_t direction)
 
 int hsl_acl_table_destroy(uint32_t table_id)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	struct hsl_acl_table *t = hsl_acl_table_lookup(table_id);
 
 	if (!t)
@@ -690,6 +701,7 @@ int hsl_acl_table_destroy(uint32_t table_id)
 
 void hsl_acl_dump(void)
 {
+	HSL_ENTER(HSL_DBG_ACL, "");
 	for (size_t i = 0; i < HSL_ACL_MAX_TABLES; i++) {
 		struct hsl_acl_table *t = &acl_tables[i];
 

@@ -21,6 +21,7 @@ static uint32_t qos_bytes_to_cells(uint32_t bytes)
 
 void hsl_qos_init(void)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	memset(policers, 0, sizeof(policers));
 	memset(shapes, 0, sizeof(shapes));
 	memset(domains, 0, sizeof(domains));
@@ -41,6 +42,7 @@ void hsl_qos_init(void)
 
 void hsl_qos_fini(void)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	for (size_t i = 0; i < HSL_QOS_MAX_PORTS; i++) {
 		struct hsl_qos_port *p = &ports[i];
 
@@ -126,6 +128,7 @@ int hsl_qos_policer_create(const char *name, uint8_t type, uint8_t direction,
 			   uint32_t pir, uint32_t pbs,
 			   uint32_t *policer_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_policer *p = NULL;
 	struct hsl_ctc_qos_policer sdk;
 
@@ -179,6 +182,7 @@ int hsl_qos_policer_create(const char *name, uint8_t type, uint8_t direction,
 
 int hsl_qos_policer_delete(uint32_t policer_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_policer *p = hsl_qos_policer_lookup_id(policer_id);
 
 	if (!p)
@@ -194,6 +198,7 @@ int hsl_qos_policer_delete(uint32_t policer_id)
 int hsl_qos_shape_set(const char *name, uint8_t type, uint32_t gport,
 		      uint16_t queue_id, uint32_t pir, uint32_t pbs)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_shape *s = NULL;
 	struct hsl_ctc_qos_shape sdk;
 
@@ -233,6 +238,7 @@ int hsl_qos_shape_set(const char *name, uint8_t type, uint32_t gport,
 
 int hsl_qos_shape_del(uint8_t type, uint32_t gport, uint16_t queue_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	for (size_t i = 0; i < HSL_QOS_MAX_SHAPES; i++) {
 		struct hsl_qos_shape *s = &shapes[i];
 
@@ -259,6 +265,7 @@ int hsl_qos_shape_del(uint8_t type, uint32_t gport, uint16_t queue_id)
 int hsl_qos_domain_set(uint8_t domain_id, const struct hsl_qos_domain_map *map,
 		       uint8_t count)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_domain *d;
 	struct hsl_ctc_qos_domain_map sdk;
 	bool force;
@@ -302,6 +309,7 @@ int hsl_qos_domain_set(uint8_t domain_id, const struct hsl_qos_domain_map *map,
 
 int hsl_qos_domain_del(uint8_t domain_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	if (domain_id >= HSL_QOS_MAX_DOMAINS)
 		return HSL_ERR_INVAL;
 	memset(&domains[domain_id], 0, sizeof(domains[domain_id]));
@@ -312,6 +320,7 @@ int hsl_qos_domain_del(uint8_t domain_id)
 
 int hsl_qos_domain_bind(uint32_t gport, uint8_t direction, uint8_t domain_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	if (domain_id >= HSL_QOS_MAX_DOMAINS || !domains[domain_id].used)
 		return HSL_ERR_NOENT;
 	if (hsl_sdk_ctc_port_set_direction_property(
@@ -327,6 +336,7 @@ int hsl_qos_domain_bind(uint32_t gport, uint8_t direction, uint8_t domain_id)
 int hsl_qos_sched_set(const char *name, uint8_t mode, uint16_t weight,
 		      uint32_t pir)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_sched *s = NULL;
 
 	if (!name || !name[0])
@@ -354,6 +364,7 @@ int hsl_qos_sched_set(const char *name, uint8_t mode, uint16_t weight,
 
 int hsl_qos_sched_del(const char *name)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_sched *s = hsl_qos_sched_lookup(name);
 
 	if (!s)
@@ -367,6 +378,7 @@ int hsl_qos_drop_set(const char *name, uint8_t mode,
 		     const uint32_t min_th[3], const uint32_t max_th[3],
 		     const uint16_t prob[3])
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_drop *d = NULL;
 
 	if (!name || !name[0])
@@ -399,6 +411,7 @@ int hsl_qos_drop_set(const char *name, uint8_t mode,
 
 int hsl_qos_drop_del(const char *name)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_drop *d = hsl_qos_drop_lookup(name);
 
 	if (!d)
@@ -410,6 +423,7 @@ int hsl_qos_drop_del(const char *name)
 
 int hsl_qos_port_set_trust(const char *ifname, uint32_t gport, uint8_t trust)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 
 	if (!p)
@@ -428,6 +442,7 @@ int hsl_qos_port_set_trust(const char *ifname, uint32_t gport, uint8_t trust)
 
 int hsl_qos_port_set_cos(const char *ifname, uint32_t gport, uint8_t cos)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 
 	if (!p)
@@ -454,6 +469,7 @@ int hsl_qos_port_set_cos(const char *ifname, uint32_t gport, uint8_t cos)
 int hsl_qos_port_set_policer(const char *ifname, uint32_t gport,
 			     uint8_t direction, uint32_t policer_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 	struct hsl_qos_policer *pol = hsl_qos_policer_lookup_id(policer_id);
 	struct hsl_ctc_qos_policer sdk;
@@ -490,6 +506,7 @@ int hsl_qos_port_set_policer(const char *ifname, uint32_t gport,
 
 int hsl_qos_port_set_shape(const char *ifname, uint32_t gport, uint32_t pir)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 
 	if (!p)
@@ -508,6 +525,7 @@ int hsl_qos_port_set_shape(const char *ifname, uint32_t gport, uint32_t pir)
 int hsl_qos_port_set_domain(const char *ifname, uint32_t gport,
 			    uint8_t direction, uint8_t domain_id)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 
 	if (!p)
@@ -523,6 +541,7 @@ int hsl_qos_port_set_domain(const char *ifname, uint32_t gport,
 int hsl_qos_port_set_queue_sched(const char *ifname, uint32_t gport,
 				 uint8_t queue_id, const char *sched_name)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 	struct hsl_qos_sched *s = hsl_qos_sched_lookup(sched_name);
 	struct hsl_ctc_qos_sched sdk;
@@ -558,6 +577,7 @@ int hsl_qos_port_set_queue_sched(const char *ifname, uint32_t gport,
 int hsl_qos_port_set_queue_drop(const char *ifname, uint32_t gport,
 				uint8_t queue_id, const char *drop_name)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 	struct hsl_qos_drop *d = hsl_qos_drop_lookup(drop_name);
 	struct hsl_ctc_qos_drop sdk;
@@ -594,6 +614,7 @@ int hsl_qos_port_set_queue_drop(const char *ifname, uint32_t gport,
 int hsl_qos_port_set_queue_red(const char *ifname, uint32_t gport,
 			       uint8_t queue_id, bool enable)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 
 	if (!p || queue_id >= HSL_QOS_QUEUES)
@@ -611,6 +632,7 @@ int hsl_qos_port_set_queue_map(const char *ifname, uint32_t gport,
 			       uint8_t priority, uint8_t queue_id,
 			       uint8_t color, uint8_t drop_prec)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	struct hsl_qos_port *p = hsl_qos_port_get(ifname, gport);
 	struct hsl_ctc_qos_queue_map map;
 
@@ -646,6 +668,7 @@ int hsl_qos_port_set_queue_map(const char *ifname, uint32_t gport,
 int hsl_qos_port_stats(const char *ifname, uint32_t gport, uint8_t queue_id,
 		       struct hsl_ctc_qos_stats *st)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	if (!hsl_qos_port_lookup(ifname) || queue_id >= HSL_QOS_QUEUES)
 		return HSL_ERR_NOENT;
 	return hsl_sdk_ctc_qos_query_queue_stats(gport, queue_id, st);
@@ -653,6 +676,7 @@ int hsl_qos_port_stats(const char *ifname, uint32_t gport, uint8_t queue_id,
 
 int hsl_qos_policer_stats(uint32_t policer_id, struct hsl_ctc_qos_stats *st)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	if (!hsl_qos_policer_lookup_id(policer_id))
 		return HSL_ERR_NOENT;
 	return hsl_sdk_ctc_qos_query_policer_stats(policer_id, st);
@@ -660,6 +684,7 @@ int hsl_qos_policer_stats(uint32_t policer_id, struct hsl_ctc_qos_stats *st)
 
 void hsl_qos_dump(void)
 {
+	HSL_ENTER(HSL_DBG_QOS, "");
 	for (size_t i = 0; i < HSL_QOS_MAX_POLICERS; i++)
 		if (policers[i].used) {
 			HSL_LOG(HSL_DBG_STATE,
