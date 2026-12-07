@@ -27,6 +27,7 @@ static int pkt_fd = -1;
 static int kernel_fd = -1;
 static int kernel_ifindex = -1;
 static char kernel_ifname[IFNAMSIZ] = "pkt-kernel";
+static uint32_t kernel_tx_ifindex;
 
 static int pkt_kernel_tap_open(void)
 {
@@ -103,6 +104,53 @@ int hsl_packet_linux_fd(void)
 	return pkt_fd;
 }
 
+int hsl_packet_linux_kernel_fd(void)
+{
+	return kernel_fd;
+}
+
+void hsl_packet_linux_set_kernel_tx_ifindex(uint32_t ifindex)
+{
+	kernel_tx_ifindex = ifindex;
+}
+
+/*
+ * Kernel -> AF_PACKET TX path.
+ *
+ * When the Linux bond sends a LACPDU on the kernel TAP, the frame is read
+ * here and sent out through the HSL AF_PACKET socket on the configured member
+ * port.  The caller (zebra packet broker) registers an event for
+ * hsl_packet_linux_kernel_fd() and calls this function when it is readable.
+ */
+void hsl_packet_linux_kernel_read(void)
+{
+	uint8_t buf[HSL_PACKET_MAX_FRAME];
+
+	if (kernel_fd < 0 || !kernel_tx_ifindex)
+		return;
+
+	for (;;) {
+		ssize_t n = read(kernel_fd, buf, sizeof(buf));
+
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			if (errno == EINTR)
+				continue;
+			HSL_LOG(HSL_DBG_ERROR | HSL_DBG_PKT,
+				"packet linux: kernel read failed: %s",
+				strerror(errno));
+			break;
+		}
+		if (!n)
+			break;
+		if (n < 14)
+			continue;
+		(void)hsl_packet_linux_send(kernel_tx_ifindex, 0, buf,
+					    (size_t)n);
+	}
+}
+
 int hsl_packet_linux_init(void)
 {
 	struct sockaddr_ll sll;
@@ -145,6 +193,7 @@ int hsl_packet_linux_init(void)
 	}
 
 	hsl_packet_set_tx_fn(hsl_packet_linux_send);
+	hsl_packet_set_kernel_send_fn(hsl_packet_linux_inject_kernel);
 	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
 		"packet linux: AF_PACKET fd=%d ready", pkt_fd);
 	return HSL_OK;
@@ -161,6 +210,8 @@ void hsl_packet_linux_fini(void)
 		kernel_fd = -1;
 	}
 	hsl_packet_set_tx_fn(NULL);
+	hsl_packet_set_kernel_send_fn(NULL);
+	kernel_tx_ifindex = 0;
 }
 
 void hsl_packet_linux_read(void)

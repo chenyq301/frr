@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSL port mapping loader.
+ *
+ * The switch SDK describes physical ports in xnt_app/hsai/port-mapping.json:
+ *
+ *   {
+ *     "ports": [
+ *       { "logic_port": "0x0001", "ifindex": 1, "type": "PHY" },
+ *       ...
+ *     ]
+ *   }
+ *
+ * "logic_port" is the forwarding-plane gport.  HSL uses the Linux ifindex as
+ * the control-plane handle and the logic_port as the gport returned to the
+ * HSL IF/LAG modules and ultimately to zebra.
+ */
+
+#ifndef HSL_PORT_MAP_H
+#define HSL_PORT_MAP_H
+
+#include "hsl_types.h"
+
+/* Environment override used by tests and board integration. */
+#define HSL_PORT_MAP_ENV "HSL_PORT_MAPPING_FILE"
+
+/*
+ * Global switch mode loaded from port-mapping.json:
+ *
+ *   "switch_mode": "linux"  -> Linux bond/keep original Linux RX/TX path
+ *   "switch_mode": "asic"   -> real switch chip: HSL packet bridges LACP
+ *                              frames between the chip and the kernel
+ *
+ * The default is "linux" so existing lab/regression behavior is unchanged.
+ */
+enum hsl_switch_mode {
+	HSL_SWITCH_MODE_LINUX = 0,
+	HSL_SWITCH_MODE_ASIC = 1,
+};
+
+enum hsl_switch_mode hsl_port_map_switch_mode(void);
+const char *hsl_port_map_switch_mode_str(void);
+
+int hsl_port_map_load(const char *path);
+int hsl_port_map_load_default(void);
+const char *hsl_port_map_default_path(void);
+const char *hsl_port_map_loaded_path(void);
+unsigned int hsl_port_map_count(void);
+
+#endif /* HSL_PORT_MAP_H */

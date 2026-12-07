@@ -161,7 +161,7 @@ uint32_t hsl_lag_gport_by_ifindex(uint32_t ifindex)
 	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++)
 		if (lag_ports[i].used && lag_ports[i].ifindex == ifindex)
 			return lag_ports[i].gport;
-	return 0;
+	return HSL_LAG_INVALID_GPORT;
 }
 
 /* -------------------------------------------------------------------------
@@ -221,6 +221,7 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 	struct hsl_lag_group *g;
 	struct hsl_ctc_lag_group sdk;
 	uint32_t id;
+	uint32_t gport = 0;
 	uint8_t port_index = 0;
 
 	if (!lag_inited)
@@ -257,11 +258,11 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 	 * STATIC and only the selected member set is programmed into it. */
 	sdk.mode = HSL_CTC_LAG_MODE_STATIC;
 	sdk.member_num = g->max_members;
-	if (hsl_sdk_ctc_lag_group_create(&sdk, &port_index) != 0) {
+	if (hsl_sdk_ctc_lag_group_create(&sdk, &port_index, &gport) != 0) {
 		memset(g, 0, sizeof(*g));
 		return HSL_ERR_SDK;
 	}
-	if (!port_index) {
+	if (!port_index || !gport) {
 		(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
 		memset(g, 0, sizeof(*g));
 		return HSL_ERR_SDK;
@@ -279,6 +280,7 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 		}
 	}
 	g->port_index = port_index;
+	g->gport = gport;
 	g->created = true;
 
 	if (hsl_sdk_ctc_lag_set_global_hash(hash) != 0) {
@@ -299,9 +301,10 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 	if (lag_id)
 		*lag_id = g->lag_id;
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
-		"LAG create: name=%s lag_id=%u tid=%u port_index=%u mode=%s hash=%s mtu=%u",
-		g->name, g->lag_id, g->tid, g->port_index,
-		hsl_lag_mode_str(g->mode), hsl_lag_hash_str(g->hash), g->mtu);
+		"LAG create: name=%s lag_id=%u tid=%u port_index=%u gport=0x%x logic_port=0x%x mode=%s hash=%s mtu=%u",
+		g->name, g->lag_id, g->tid, g->port_index, g->gport,
+		g->gport, hsl_lag_mode_str(g->mode),
+		hsl_lag_hash_str(g->hash), g->mtu);
 	return HSL_OK;
 }
 
@@ -413,6 +416,8 @@ int hsl_lag_member_add(uint32_t lag_id, const char *name, uint32_t ifindex,
 		m->ifindex = ifindex;
 		m->port_index = port_index;
 		m->gport = hsl_lag_gport_by_ifindex(ifindex);
+		if (m->gport == HSL_LAG_INVALID_GPORT)
+			m->gport = 0;
 		m->selected = selected;
 		m->carrier_up = true;
 
@@ -566,8 +571,8 @@ void hsl_lag_dump(void)
 		if (!g->used)
 			continue;
 		HSL_LOG(HSL_DBG_STATE,
-			"LAG %s lag_id=%u tid=%u port_index=%u mode=%s hash=%s mtu=%u up=%d members=%u",
-			g->name, g->lag_id, g->tid, g->port_index,
+			"LAG %s lag_id=%u tid=%u port_index=%u gport=0x%x mode=%s hash=%s mtu=%u up=%d members=%u",
+			g->name, g->lag_id, g->tid, g->port_index, g->gport,
 			hsl_lag_mode_str(g->mode), hsl_lag_hash_str(g->hash),
 			g->mtu, g->up, g->member_count);
 		for (uint16_t m = 0; m < HSL_LAG_MAX_MEMBERS; m++) {

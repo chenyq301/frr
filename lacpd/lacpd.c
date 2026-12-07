@@ -1108,13 +1108,24 @@ void lacpd_sync_all(void)
 
 void lacpd_zebra_connected(struct zclient *zc)
 {
+	zlog_info("lacpd: connected to zebra");
+
+	/*
+	 * ZAPI packet-broker LACP subscription is temporarily disabled.
+	 *
+	 * Linux mode: lacpd keeps using its original per-member AF_PACKET
+	 *             sockets and userspace TAP data plane.
+	 * ASIC mode : HSL packet bridges LACP between the chip and the
+	 *             kernel bond; lacpd is not in the LACP packet path.
+	 */
+#if 0
 	struct zapi_packet_sub sub = {
 		.version = ZAPI_PACKET_VERSION,
 		.cls = ZAPI_PKT_CLASS_LACP,
 	};
 
-	zlog_info("lacpd: connected to zebra");
 	(void)zapi_packet_subscribe_send(zc, &sub);
+#endif
 	lacpd_sync_all();
 }
 
@@ -1222,6 +1233,7 @@ int main(int argc, char **argv)
 		;
 
 	master = frr_init();
+	vrf_init(NULL, NULL, NULL, NULL);
 
 	hook_register_prio(if_real, 0, lacpd_ifp_real);
 	hook_register_prio(if_up, 0, lacpd_ifp_up);

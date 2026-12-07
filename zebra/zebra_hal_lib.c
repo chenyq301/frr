@@ -8,8 +8,11 @@
 #include "log.h"
 
 #include "hsl/hsl_acl.h"
+#include "hsl/hsl_if.h"
 #include "hsl/hsl_lag.h"
 #include "hsl/hsl_mirror.h"
+#include "hsl/hsl_packet.h"
+#include "hsl/hsl_port_map.h"
 #include "hsl/hsl_qos.h"
 #include "zebra/zebra_hal_lib.h"
 #include "zebra/zebra_switch_debug.h"
@@ -140,7 +143,17 @@ void zebra_hal_lib_init(void)
 	hsl_acl_init();
 	hsl_qos_init();
 	hsl_lag_init();
+	hsl_if_init();
 	hsl_mirror_init();
+	/* Physical port set is fixed at startup: load the SDK logic_port <-> ifindex
+	 * mapping from xnt_app/hsai/port-mapping.json.  After this point only AGG
+	 * and SVI interfaces may be created/deleted dynamically.
+	 */
+	(void)hsl_port_map_load_default();
+	hsl_packet_set_switch_mode(hsl_port_map_switch_mode() ==
+						   HSL_SWITCH_MODE_ASIC
+					   ? HSL_PACKET_MODE_ASIC
+					   : HSL_PACKET_MODE_LINUX);
 }
 
 void zebra_hal_lib_fini(void)

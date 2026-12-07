@@ -613,6 +613,10 @@ enum hsl_ctc_lag_mode {
 	HSL_CTC_LAG_MODE_RESILIENT,
 };
 
+/* Mirror of HSAI_TRANS_TID_TO_AGGPORT(tid): LAG group gport (logic_port). */
+#define HSL_CTC_LAG_TID_TO_GPORT(tid) \
+	((uint32_t)(0x1f00u | ((uint32_t)(tid) & 0xffu)))
+
 /* Mirror of xnt_tl_agg_load_balance_t. */
 enum hsl_ctc_lag_hash {
 	HSL_CTC_LAG_HASH_DST_MAC = 0,
@@ -644,7 +648,7 @@ struct hsl_ctc_lag_member {
 
 int hsl_sdk_ctc_lag_init(void);
 int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
-				 uint8_t *port_index);
+				 uint8_t *port_index, uint32_t *gport);
 int hsl_sdk_ctc_lag_group_destroy(uint8_t tid);
 int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g);
 int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index);

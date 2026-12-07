@@ -17,6 +17,7 @@
 #include "zebra/zebra_switch.h"
 #include "zebra/zserv.h"
 #include "zebra/zapi_msg.h"
+#include "hsl/hsl_packet_linux.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LACP_GROUP, "zebra LACP group");
 DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LACP_MEMBER, "zebra LACP member");
@@ -342,6 +343,7 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	struct zebra_lacp_group *group;
 	struct zebra_lacp_member *member, *next;
 	bool any_enabled = false;
+	uint32_t kernel_tx_ifindex = 0;
 	uint16_t i;
 
 	if (!msg)
@@ -438,9 +440,15 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 				member->actor_state, member->partner_state,
 				member->local_sysid, member->remote_sysid);
 		}
-		if (member->enabled)
+		if (member->enabled) {
 			any_enabled = true;
+			if (!kernel_tx_ifindex && member->ifindex)
+				kernel_tx_ifindex = member->ifindex;
+		}
 	}
+
+	/* Kernel TAP TX uses the first selected member in this group. */
+	hsl_packet_linux_set_kernel_tx_ifindex(kernel_tx_ifindex);
 
 	if (any_enabled && !group->up) {
 		if (zebra_switch_hal_lag_apply(

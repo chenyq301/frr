@@ -25,6 +25,7 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_lacp.h"
 #include "zebra/zebra_mirror.h"
+#include "hsl/hsl_lag.h"
 #include "zebra/zebra_switch.h"
 #include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_fdb.h"
@@ -4293,6 +4294,10 @@ static int zebra_if_create_validate(const char *ifname, char *errmsg,
 		return 0;
 	}
 
+	/* AGG/Port-channel: created dynamically by the LAG module. */
+	if (hsl_lag_group_find(ifname))
+		return 0;
+
 	ifp = zebra_switch_interface_lookup(ifname);
 	if (ifp && ifp->ifindex != IFINDEX_INTERNAL)
 		return 0;
@@ -4300,6 +4305,32 @@ static int zebra_if_create_validate(const char *ifname, char *errmsg,
 	snprintf(errmsg, errmsg_len,
 		 "Interface %s does not exist; create the port first or use "
 		 "'interface vlan <id>' for an SVI",
+		 ifname);
+	return 1;
+}
+
+/*
+ * After system initialization the physical port set is fixed.  Only AGG
+ * (Port-channel) and SVI interfaces may be deleted dynamically.
+ */
+static int zebra_if_destroy_validate(const char *ifname, char *errmsg,
+				     size_t errmsg_len)
+{
+	uint16_t vlan;
+
+	if (!ifname || !ifname[0]) {
+		snprintf(errmsg, errmsg_len, "Invalid interface name");
+		return 1;
+	}
+
+	if (zebra_switch_svi_parse(ifname, &vlan))
+		return 0;
+	if (hsl_lag_group_find(ifname))
+		return 0;
+
+	snprintf(errmsg, errmsg_len,
+		 "Interface %s is a fixed physical port; only AGG and SVI "
+		 "interfaces can be deleted",
 		 ifname);
 	return 1;
 }
@@ -4321,6 +4352,7 @@ void zebra_if_init(void)
 
 	zebra_switch_vlan_init();
 	hook_register(if_create_validate, zebra_if_create_validate);
+	hook_register(if_destroy_validate, zebra_if_destroy_validate);
 	zebra_switch_show_init();
 	zebra_mirror_init();
 	zebra_mirror_show_init();

@@ -23,6 +23,8 @@
 #define HSL_LAG_MAX_MEMBERS 16
 #define HSL_LAG_MAX_PORTS 256
 #define HSL_LAG_NAME_LEN 16
+/* HSAI invalid gport sentinel; logic_port 0 is a valid physical port. */
+#define HSL_LAG_INVALID_GPORT 0xFFFFFFFFu
 
 enum hsl_lag_mode {
 	HSL_LAG_MODE_STATIC = 0,
@@ -60,6 +62,7 @@ struct hsl_lag_group {
 	uint32_t lag_id;             /* HSL id, 1..HSL_LAG_MAX_GROUPS */
 	uint8_t tid;                 /* SDK linkagg tid */
 	uint8_t port_index;          /* HSAI LAG port index */
+	uint32_t gport;              /* HSAI LAG gport (logic_port) */
 	uint8_t mode;                /* hsl_lag_mode */
 	uint8_t hash;                /* hsl_lag_hash */
 	uint16_t max_members;

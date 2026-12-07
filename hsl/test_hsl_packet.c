@@ -244,7 +244,8 @@ int main(void)
 
 	len = build_lacp(frame);
 	hsl_packet_rx(1, frame, len, 0, 0, 0);
-	CHECK(seen.lacp == 1, "LACP classified and dispatched");
+	CHECK(seen.lacp == 0,
+	      "LACP not dispatched in linux mode (kernel owns LACP)");
 
 	len = build_eapol(frame);
 	hsl_packet_rx(1, frame, len, 0, 0, 0);

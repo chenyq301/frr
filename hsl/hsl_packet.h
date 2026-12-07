@@ -124,6 +124,25 @@ int hsl_packet_consumer_unregister(uint8_t cls, hsl_pkt_rx_cb cb,
 void hsl_packet_set_tx_fn(hsl_pkt_tx_fn fn);
 int hsl_packet_send(uint32_t port_index, uint16_t vlan, const void *data,
 		    size_t len);
+
+/*
+ * Switch mode / kernel bridge.
+ *
+ * linux mode keeps the original Linux AF_PACKET + userspace TAP path.
+ * asic mode bridges LACP frames between the switch chip (HSL packet) and the
+ * Linux kernel through a kernel TAP; ZAPI packet-broker delivery is disabled.
+ */
+enum hsl_packet_switch_mode {
+	HSL_PACKET_MODE_LINUX = 0,
+	HSL_PACKET_MODE_ASIC = 1,
+};
+
+typedef int (*hsl_pkt_kernel_send_fn)(const void *data, size_t len);
+
+void hsl_packet_set_switch_mode(uint8_t mode);
+uint8_t hsl_packet_switch_mode(void);
+void hsl_packet_set_kernel_send_fn(hsl_pkt_kernel_send_fn fn);
+int hsl_packet_kernel_send(const void *data, size_t len);
 int hsl_packet_send_class(uint8_t cls, uint32_t port_index, uint16_t vlan,
 			  const void *data, size_t len);
 

@@ -443,6 +443,13 @@ DECLARE_HOOK(if_create_validate,
 	     (const char *ifname, char *errmsg, size_t errmsg_len),
 	     (ifname, errmsg, errmsg_len));
 
+/* Called from the northbound /frr-interface:lib/interface destroy validation.
+ * Daemons can restrict which interface types may be deleted at runtime.
+ */
+DECLARE_HOOK(if_destroy_validate,
+	     (const char *ifname, char *errmsg, size_t errmsg_len),
+	     (ifname, errmsg, errmsg_len));
+
 
 #define METRIC_MAX (~0)
 

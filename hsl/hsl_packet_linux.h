@@ -19,7 +19,10 @@
 int hsl_packet_linux_init(void);
 void hsl_packet_linux_fini(void);
 int hsl_packet_linux_fd(void);
+int hsl_packet_linux_kernel_fd(void);
 void hsl_packet_linux_read(void);
+void hsl_packet_linux_kernel_read(void);
+void hsl_packet_linux_set_kernel_tx_ifindex(uint32_t ifindex);
 int hsl_packet_linux_send(uint32_t ifindex, uint16_t vlan, const void *data,
 			  size_t len);
 

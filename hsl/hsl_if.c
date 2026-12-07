@@ -84,7 +84,10 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 
 	if (!if_inited)
 		return HSL_ERR_NOTSUP;
-	if (!ifindex || !gport)
+	/* gport 0 is a valid logic_port in xnt_app/port-mapping.json
+	 * (HSAI's invalid gport sentinel is 0xFFFFFFFF, not 0).
+	 */
+	if (!ifindex)
 		return HSL_ERR_INVAL;
 	if (type != HSL_IF_TYPE_PORT && type != HSL_IF_TYPE_SVI)
 		return HSL_ERR_INVAL;
@@ -202,6 +205,13 @@ int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 
 	e = if_find_vlan(vlan);
 	if (e) {
+		/* Mirror HSAI: an SVI VLAN is bound to exactly one ifindex. */
+		if (e->ifindex != ifindex) {
+			HSL_LOG(HSL_DBG_ERROR,
+				"SVI vlan=%u already bound to ifindex=%u, requested %u",
+				vlan, e->ifindex, ifindex);
+			return HSL_ERR_EXIST;
+		}
 		if (gport)
 			*gport = e->gport;
 		if (l3if_id)

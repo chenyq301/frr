@@ -27,7 +27,7 @@ FAIL=0
 ok()  { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$*" | tee -a "$LOG"; }
 bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$*" | tee -a "$LOG"; }
 
-COMMON="hsl_types.c hsl_acl.c hsl_qos.c hsl_if.c hsl_lag.c hsl_mirror.c hsl_packet.c hsl_route.c hsl_sdk_ctc.c hsl_packet_linux.c"
+COMMON="hsl_types.c hsl_acl.c hsl_qos.c hsl_if.c hsl_lag.c hsl_port_map.c hsl_mirror.c hsl_packet.c hsl_route.c hsl_sdk_ctc.c hsl_packet_linux.c"
 
 run_one() {
 	local name=$1
@@ -60,6 +60,8 @@ run_one test_hsl_lag test_hsl_lag.c
 run_one test_hsl_route test_hsl_route.c
 run_one test_hsl_mirror test_hsl_mirror.c
 run_one test_hsl_packet test_hsl_packet.c
+run_one test_hsl_packet_bridge test_hsl_packet_bridge.c
+run_one test_hsl_port_mode test_hsl_port_mode.c
 run_one test_hsl_debug test_hsl_debug.c
 
 printf '\n[module coverage]\n' | tee -a "$LOG"
@@ -88,6 +90,20 @@ if grep -q 'HSAI-API' "$ART/test_hsl_acl_qos.err"; then
 else
 	bad "HSAI boundary trace present"
 fi
+
+printf '\n[HSAI LAG/SVI coverage]\n' | tee -a "$LOG"
+for api in hsai_agg_module_init hsai_agg_group_get_max_members \
+	   hsai_agg_group_create_ex hsai_agg_group_member_port_add \
+	   hsai_agg_group_member_port_del hsai_agg_group_destroy \
+	   hsai_agg_group_mtu_set hsai_agg_group_load_balance_set \
+	   hsai_svi_create hsai_svi_delete; do
+	if grep -q "HSAI-API $api" "$ART/test_hsl_lag.err" \
+		"$ART/test_hsl_if.err" 2>/dev/null; then
+		ok "HSAI LAG/SVI API: $api"
+	else
+		bad "HSAI LAG/SVI API: $api"
+	fi
+done
 
 printf '\nResult: PASS=%d FAIL=%d\n' "$PASS" "$FAIL" | tee -a "$LOG"
 printf 'Artifacts: %s\n' "$ART" | tee -a "$LOG"

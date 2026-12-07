@@ -20,11 +20,40 @@ static struct {
 static struct hsl_packet_stats pkt_stats;
 static hsl_pkt_tx_fn pkt_tx_fn;
 static bool pkt_inited;
+static uint8_t packet_switch_mode = HSL_PACKET_MODE_LINUX;
+static hsl_pkt_kernel_send_fn kernel_send_fn;
 
 void hsl_packet_set_tx_fn(hsl_pkt_tx_fn fn)
 {
 	HSL_ENTER(HSL_DBG_PKT, "");
 	pkt_tx_fn = fn;
+}
+
+void hsl_packet_set_switch_mode(uint8_t mode)
+{
+	packet_switch_mode = mode == HSL_PACKET_MODE_ASIC
+				     ? HSL_PACKET_MODE_ASIC
+				     : HSL_PACKET_MODE_LINUX;
+}
+
+uint8_t hsl_packet_switch_mode(void)
+{
+	return packet_switch_mode;
+}
+
+void hsl_packet_set_kernel_send_fn(hsl_pkt_kernel_send_fn fn)
+{
+	kernel_send_fn = fn;
+}
+
+int hsl_packet_kernel_send(const void *data, size_t len)
+{
+	HSL_ENTER(HSL_DBG_PKT, "len=%zu", len);
+	if (!kernel_send_fn)
+		return HSL_ERR_NOTSUP;
+	if (!data || !len)
+		return HSL_ERR_INVAL;
+	return kernel_send_fn(data, len);
 }
 
 static uint64_t pkt_now_ns(void)
@@ -489,6 +518,24 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 		ethertype, vlan, hsl_packet_class_str(cls));
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX) {
 		pkt_stats.drop_invalid++;
+		return;
+	}
+
+	/*
+	 * LACP is not delivered to the ZAPI packet broker anymore.
+	 *
+	 * linux mode: the kernel bond owns LACP and the original per-port
+	 *             AF_PACKET path in lacpd/kernel is used; this global
+	 *             socket copy is simply dropped.
+	 * asic mode : the chip trapped the frame; inject it into the kernel
+	 *             TAP so the Linux bond LACP state machine sees it.
+	 */
+	if (cls == HSL_PKT_CLASS_LACP) {
+		if (packet_switch_mode == HSL_PACKET_MODE_ASIC)
+			(void)hsl_packet_kernel_send(data, len);
+		else
+			HSL_LOG(HSL_DBG_TRACE | HSL_DBG_PKT,
+				"packet RX LACP dropped in linux mode (kernel owns LACP)");
 		return;
 	}
 

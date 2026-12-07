@@ -52,6 +52,7 @@
 #include "hsai_qos.h"
 #include "hsai_if.h"
 #include "hsai_svi.h"
+#include "hsai_agg.h"
 #include "xnt_tl_api.h"
 #endif
 
@@ -1653,14 +1654,15 @@ int hsl_sdk_ctc_lag_init(void)
 	 * The FRR HSL only owns LAG objects; it must not call ctc_linkagg_init()
 	 * directly.
 	 */
-	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK, "LAG SDK init via HSAI");
-	return sdk_done("xnt_tl_linkagg_init", 0);
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK,
+		"HSAI-API hsai_agg_module_init");
+	return sdk_done("hsai_agg_module_init", 0);
 }
 
 int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
-				 uint8_t *port_index)
+				 uint8_t *port_index, uint32_t *gport)
 {
-	if (!g || !port_index || g->tid == 0 ||
+	if (!g || !port_index || !gport || g->tid == 0 ||
 	    g->tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
 
@@ -1693,22 +1695,27 @@ int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
 	 */
 #ifdef HSL_USE_REAL_HSAI
 	{
-		xnt_tl_linkagg_group_t ha = {0};
 		int ret;
 
-		ha.tid = g->tid;
-		ret = xnt_tl_linkagg_group_create(&ha);
+		/*
+		 * HSAI API: hsai_agg_group_create_ex(tid, &port_index, &gport)
+		 * Meaning: create the AGG group and return both the HSAI
+		 * port_index and the group gport (logic_port).  The gport is
+		 * the forwarding-plane handle stored by HSL.
+		 */
+		ret = hsai_agg_group_create_ex(g->tid, port_index, gport);
 		if (ret)
 			return ret;
-		*port_index = ha.port_index;
 	}
 #else
-	*port_index = g->tid; /* simplified reference mapping; board HSAI may use 0xF0+tid */
+	/* Host reference: mirror HSAI's port_index and AGG gport. */
+	*port_index = g->tid;
+	*gport = HSL_CTC_LAG_TID_TO_GPORT(g->tid);
 #endif
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG group create: tid=%u mode=%u members=%u port_index=%u",
-		g->tid, g->mode, g->member_num, *port_index);
-	return sdk_done("xnt_tl_linkagg_group_create", 0);
+		"HSAI-API hsai_agg_group_create_ex tid=%u mode=%u members=%u port_index=%u gport=0x%x logic_port=0x%x",
+		g->tid, g->mode, g->member_num, *port_index, *gport, *gport);
+	return sdk_done("hsai_agg_group_create_ex", 0);
 }
 
 int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
@@ -1737,8 +1744,8 @@ int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
 #endif
 	memset(hsl_sdk_lag_member[tid], 0, sizeof(hsl_sdk_lag_member[tid]));
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG group destroy: tid=%u", tid);
-	return sdk_done("xnt_tl_linkagg_group_destroy", 0);
+		"HSAI-API hsai_agg_group_destroy tid=%u", tid);
+	return sdk_done("hsai_agg_group_destroy", 0);
 }
 
 int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g)
@@ -1799,8 +1806,9 @@ int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index)
 #endif
 	hsl_sdk_lag_member[tid][port_index] = true;
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG member add: tid=%u port_index=%u", tid, port_index);
-	return sdk_done("xnt_tl_linkagg_group_add_port", 0);
+		"HSAI-API hsai_agg_group_member_port_add tid=%u port_index=%u",
+		tid, port_index);
+	return sdk_done("hsai_agg_group_member_port_add", 0);
 }
 
 int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
@@ -1825,8 +1833,9 @@ int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
 #endif
 	hsl_sdk_lag_member[tid][port_index] = false;
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG member remove: tid=%u port_index=%u", tid, port_index);
-	return sdk_done("xnt_tl_linkagg_group_remove_port", 0);
+		"HSAI-API hsai_agg_group_member_port_del tid=%u port_index=%u",
+		tid, port_index);
+	return sdk_done("hsai_agg_group_member_port_del", 0);
 }
 
 int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
@@ -1849,12 +1858,42 @@ int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
 	 * HSAI does not currently expose replace; the board HSL may call the
 	 * CTC API only after the HSAI/CTC ownership boundary is agreed.
 	 */
-	memset(hsl_sdk_lag_member[tid], 0, sizeof(hsl_sdk_lag_member[tid]));
-	for (uint16_t i = 0; i < count; i++)
-		hsl_sdk_lag_member[tid][ports[i]] = true;
+	{
+		bool new_set[HSL_SDK_LAG_MAX_PORTS] = {false};
+		uint16_t p;
+
+		for (uint16_t i = 0; i < count; i++)
+			new_set[ports[i]] = true;
+
+		for (p = 0; p < HSL_SDK_LAG_MAX_PORTS; p++) {
+			bool was = hsl_sdk_lag_member[tid][p];
+			bool now = new_set[p];
+			int ret;
+
+			if (was == now)
+				continue;
+			if (now)
+				HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK |
+						     HSL_DBG_LAG,
+					     "HSAI-API hsai_agg_group_member_port_add tid=%u port_index=%u",
+					     tid, p);
+			else
+				HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK |
+						     HSL_DBG_LAG,
+					     "HSAI-API hsai_agg_group_member_port_del tid=%u port_index=%u",
+					     tid, p);
+			ret = sdk_done(now ? "hsai_agg_group_member_port_add"
+					   : "hsai_agg_group_member_port_del",
+				       0);
+			if (ret)
+				return ret;
+			hsl_sdk_lag_member[tid][p] = now;
+		}
+	}
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG member replace: tid=%u count=%u", tid, count);
-	return sdk_done("xnt_tl_linkagg_group_replace_ports", 0);
+		"HSAI-API hsai_agg_group_member_port_replace tid=%u count=%u",
+		tid, count);
+	return 0;
 }
 
 int hsl_sdk_ctc_lag_get_ports(uint8_t tid, uint8_t *ports, uint16_t *count)
@@ -1912,8 +1951,8 @@ int hsl_sdk_ctc_lag_set_mtu(uint8_t tid, uint32_t mtu)
 		return HSL_ERR_SDK;
 #endif
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG MTU set: tid=%u mtu=%u", tid, mtu);
-	return sdk_done("xnt_tl_linkagg_group_mtu_set", 0);
+		"HSAI-API hsai_agg_group_mtu_set tid=%u mtu=%u", tid, mtu);
+	return sdk_done("hsai_agg_group_mtu_set", 0);
 }
 
 int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash)
@@ -1944,8 +1983,9 @@ int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash)
 		return HSL_ERR_SDK;
 #endif
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG global hash set: hash=%u", hash);
-	return sdk_done("xnt_tl_linkagg_group_global_load_balance_set", 0);
+		"HSAI-API hsai_agg_group_global_load_balance_set hash=%u",
+		hash);
+	return sdk_done("hsai_agg_group_global_load_balance_set", 0);
 }
 
 int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash)
@@ -1965,8 +2005,9 @@ int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash)
 	 *                            hash);
 	 */
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG group hash set: tid=%u hash=%u", tid, hash);
-	return sdk_done("xnt_tl_linkagg_group_load_balance_set", 0);
+		"HSAI-API hsai_agg_group_load_balance_set tid=%u hash=%u",
+		tid, hash);
+	return sdk_done("hsai_agg_group_load_balance_set", 0);
 }
 
 int hsl_sdk_ctc_lag_set_mac(uint8_t tid, const uint8_t mac[6])
@@ -2008,8 +2049,8 @@ int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members)
 	 */
 	*max_members = 16;
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
-		"LAG max members: %u", *max_members);
-	return sdk_done("xnt_tl_linkagg_get_max_members", 0);
+		"HSAI-API hsai_agg_group_get_max_members %u", *max_members);
+	return sdk_done("hsai_agg_group_get_max_members", 0);
 }
 
 /* =========================================================================

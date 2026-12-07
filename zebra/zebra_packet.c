@@ -45,6 +45,7 @@ struct zebra_packet_sub {
 
 static struct zebra_packet_sub *packet_subs;
 static struct event *packet_read_event;
+static struct event *packet_kernel_event;
 
 static const char *packet_class_str(uint8_t cls)
 {
@@ -552,9 +553,22 @@ DEFUN(show_packet_broker_stats, show_packet_broker_stats_cmd,
 	return CMD_SUCCESS;
 }
 
+static void zebra_packet_kernel_read(struct event *event)
+{
+	int fd;
+
+	packet_kernel_event = NULL;
+	hsl_packet_linux_kernel_read();
+	fd = hsl_packet_linux_kernel_fd();
+	if (fd >= 0)
+		event_add_read(zrouter.master, zebra_packet_kernel_read, NULL,
+			       fd, &packet_kernel_event);
+}
+
 void zebra_packet_init(void)
 {
 	int fd;
+	int kfd;
 
 	/*
 	 * The HSL log callback and debug mask are owned by
@@ -566,8 +580,15 @@ void zebra_packet_init(void)
 
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_BPDU,
 					   zebra_packet_hsl_rx, NULL);
+	/*
+	 * LACP is bridged to the kernel by hsl_packet (linux mode) or to the
+	 * kernel TAP (asic mode).  The ZAPI packet-broker path is temporarily
+	 * disabled, so do not register a LACP consumer.
+	 */
+#if 0
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_LACP,
 					   zebra_packet_hsl_rx, NULL);
+#endif
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_EAPOL,
 					   zebra_packet_hsl_rx, NULL);
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_LLDP,
@@ -585,6 +606,11 @@ void zebra_packet_init(void)
 		event_add_read(zrouter.master, zebra_packet_linux_read, NULL,
 			       fd, &packet_read_event);
 
+	kfd = hsl_packet_linux_kernel_fd();
+	if (kfd >= 0)
+		event_add_read(zrouter.master, zebra_packet_kernel_read, NULL,
+			       kfd, &packet_kernel_event);
+
 	hook_register(zserv_client_close, zebra_packet_client_close);
 
 	install_element(VIEW_NODE, &show_packet_broker_cmd);
@@ -599,13 +625,17 @@ void zebra_packet_fini(void)
 {
 	if (packet_read_event)
 		event_cancel(&packet_read_event);
+	if (packet_kernel_event)
+		event_cancel(&packet_kernel_event);
 
 	hsl_packet_linux_fini();
 
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_BPDU,
 					     zebra_packet_hsl_rx, NULL);
+#if 0
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_LACP,
 					     zebra_packet_hsl_rx, NULL);
+#endif
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_EAPOL,
 					     zebra_packet_hsl_rx, NULL);
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_LLDP,

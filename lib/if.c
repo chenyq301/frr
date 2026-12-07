@@ -64,6 +64,10 @@ DEFINE_HOOK(if_create_validate,
 	    (const char *ifname, char *errmsg, size_t errmsg_len),
 	    (ifname, errmsg, errmsg_len));
 
+DEFINE_HOOK(if_destroy_validate,
+	    (const char *ifname, char *errmsg, size_t errmsg_len),
+	    (ifname, errmsg, errmsg_len));
+
 /* Compare interface names, returning an integer greater than, equal to, or
  * less than 0, (following the strcmp convention), according to the
  * relationship between ifp1 and ifp2.  Interface names consist of an
@@ -1635,11 +1639,19 @@ static int lib_interface_destroy(struct nb_cb_destroy_args *args)
 	switch (args->event) {
 	case NB_EV_VALIDATE:
 		ifp = nb_running_get_entry(args->dnode, NULL, true);
+		if (!ifp) {
+			snprintf(args->errmsg, args->errmsg_len,
+				 "interface does not exist");
+			return NB_ERR_VALIDATION;
+		}
 		if (CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 			snprintf(args->errmsg, args->errmsg_len,
 				 "only inactive interfaces can be deleted");
 			return NB_ERR_VALIDATION;
 		}
+		if (hook_call(if_destroy_validate, ifp->name,
+			      args->errmsg, args->errmsg_len) != 0)
+			return NB_ERR_VALIDATION;
 		break;
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
