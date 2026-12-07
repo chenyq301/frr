@@ -2,9 +2,9 @@
 /*
  * HSL port mapping loader.
  *
- * This is a deliberately small JSON reader for the fixed xnt_app
- * port-mapping.json schema.  It avoids pulling a JSON library into the HSL
- * layer and keeps the board/host behavior identical.
+ * This is a deliberately small JSON reader for the fixed
+ * /etc/frr/port-mapping.json schema.  It avoids pulling a JSON library into
+ * the HSL layer and keeps the board/host behavior identical.
  */
 
 #include "hsl_port_map.h"
@@ -20,39 +20,33 @@
 #include <unistd.h>
 
 #define HSL_PORT_MAP_PATH_LEN 256
+#define HSL_PORT_MAP_DEFAULT_FILE "/etc/frr/port-mapping.json"
+
+static const char *hsl_port_map_candidates[] = {
+	"/usr/share/frr/xnt_app/hsai/port-mapping.json",
+	"/fw/usr/share/frr/xnt_app/hsai/port-mapping.json",
+	"/src/xnt_app/hsai/port-mapping.json",
+	"xnt_app/hsai/port-mapping.json",
+	NULL,
+};
 
 static char loaded_path[HSL_PORT_MAP_PATH_LEN];
 static unsigned int loaded_count;
 static enum hsl_switch_mode switch_mode = HSL_SWITCH_MODE_LINUX;
 
-static const char *hsl_port_map_candidates[] = {
-	"/etc/frr/xnt_app/hsai/port-mapping.json",
-	"/usr/share/frr/xnt_app/hsai/port-mapping.json",
-	/* lab: /fw is the FRR install tree bind mount */
-	"/fw/usr/share/frr/xnt_app/hsai/port-mapping.json",
-	"xnt_app/hsai/port-mapping.json",
-	"/src/xnt_app/hsai/port-mapping.json",
-	NULL,
-};
-
 const char *hsl_port_map_default_path(void)
 {
-	static char path[HSL_PORT_MAP_PATH_LEN];
 	const char *env = getenv(HSL_PORT_MAP_ENV);
 
 	if (env && env[0])
 		return env;
 
-	env = getenv("XNT_PORT_MAPPING_FILE");
-	if (env && env[0])
-		return env;
+	if (access(HSL_PORT_MAP_DEFAULT_FILE, R_OK) == 0)
+		return HSL_PORT_MAP_DEFAULT_FILE;
 
 	for (size_t i = 0; hsl_port_map_candidates[i]; i++)
-		if (access(hsl_port_map_candidates[i], R_OK) == 0) {
-			snprintf(path, sizeof(path), "%s",
-				 hsl_port_map_candidates[i]);
-			return path;
-		}
+		if (access(hsl_port_map_candidates[i], R_OK) == 0)
+			return hsl_port_map_candidates[i];
 
 	return NULL;
 }
@@ -236,6 +230,7 @@ int hsl_port_map_load(const char *path)
 		uint32_t logic_port = 0;
 		uint32_t ifindex = 0;
 		char type_buf[16] = "PHY";
+		char name_buf[HSL_IFNAME_LEN] = "";
 		const char *type = type_buf;
 
 		if (!logic_val || !parse_hex_u32(logic_val, &logic_port))
@@ -247,6 +242,40 @@ int hsl_port_map_load(const char *path)
 		ifindex_val = json_value_after(ifindex_key, "\"ifindex\"");
 		if (!ifindex_val || !parse_dec_u32(ifindex_val, &ifindex))
 			break;
+
+		/*
+		 * Optional "name" lets a portable mapping refer to a stable
+		 * interface name (p1/p2/...) instead of a Linux ifindex that
+		 * changes when veth/netns interfaces are recreated.  If the
+		 * name is present and currently exists, it wins; otherwise
+		 * the JSON ifindex remains the fallback.
+		 */
+		{
+			char *name_key = strstr(logic_val, "\"name\"");
+
+			if (name_key) {
+				char *q = strchr(name_key, ':');
+				char *start;
+				char *end;
+
+				if (q && (start = strchr(q, '"')) != NULL) {
+					start++;
+					end = strchr(start, '"');
+					if (end && (size_t)(end - start) <
+							   sizeof(name_buf)) {
+						memcpy(name_buf, start,
+						       (size_t)(end - start));
+						name_buf[end - start] = '\0';
+					}
+				}
+			}
+		}
+		if (name_buf[0]) {
+			unsigned int named_ifindex = if_nametoindex(name_buf);
+
+			if (named_ifindex)
+				ifindex = named_ifindex;
+		}
 
 		{
 			char *type_key = strstr(ifindex_val, "\"type\"");

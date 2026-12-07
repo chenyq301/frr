@@ -2,15 +2,18 @@
 /*
  * HSL port mapping loader.
  *
- * The switch SDK describes physical ports in xnt_app/hsai/port-mapping.json:
+ * The switch SDK describes physical ports in /etc/frr/port-mapping.json:
  *
  *   {
  *     "ports": [
- *       { "logic_port": "0x0001", "ifindex": 1, "type": "PHY" },
+ *       { "logic_port": "0x0001", "ifindex": 1, "name": "p1", "type": "PHY" },
  *       ...
  *     ]
  *   }
  *
+ * "ifindex" is the fallback; if "name" is present and the interface exists,
+ * the named interface is used.  This keeps the packaged mapping valid when
+ * Linux ifindexes change in a container/netns lab.
  * "logic_port" is the forwarding-plane gport.  HSL uses the Linux ifindex as
  * the control-plane handle and the logic_port as the gport returned to the
  * HSL IF/LAG modules and ultimately to zebra.

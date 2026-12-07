@@ -41,6 +41,7 @@ mgmtd_libmgmtd_a_SOURCES = \
 	mgmtd/mgmt_memory.c \
 	mgmtd/mgmt_txn.c \
 	mgmtd/mgmt_txn_cfg.c \
+	mgmtd/mgmt_port_map.c \
 	mgmtd/mgmt_vty.c \
 	mgmtd/mgmt_vty_frontend.c \
 	# end
@@ -54,6 +55,7 @@ noinst_HEADERS += \
 	mgmtd/mgmt_memory.h \
 	mgmtd/mgmt_txn.h \
 	mgmtd/mgmt_txn_priv.h \
+	mgmtd/mgmt_port_map.h \
 	zebra/zebra_cli.h \
 	# end
 

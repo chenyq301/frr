@@ -335,9 +335,10 @@ zebra_zebra_dplane_dpdk_la_CFLAGS = $(DPDK_CFLAGS)
 zebra_zebra_dplane_dpdk_la_LIBADD  = $(DPDK_LIBS)
 
 # xnt_app / xnt_tl_doc are the vendor HSAI reference sources and docs.
-# The port-mapping.json is installed so HSL can initialize the fixed
-# physical port set (logic_port <-> ifindex) at startup.
-nobase_dist_pkgdata_DATA = \
+# The port-mapping.json is packaged as /etc/frr/port-mapping.json and is the
+# single runtime source for the fixed physical port set.
+frrportmapdir = $(sysconfdir)/frr
+dist_frrportmap_DATA = \
 	xnt_app/hsai/port-mapping.json
 
 EXTRA_DIST += \

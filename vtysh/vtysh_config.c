@@ -5,6 +5,7 @@
 
 #include <zebra.h>
 #include <sys/wait.h>
+#include <net/if.h>
 
 #include "command.h"
 #include "linklist.h"
@@ -29,6 +30,9 @@ struct config {
 
 	/* Configuration string line. */
 	struct list *line;
+
+	/* Keep an empty interface section in the dump. */
+	bool force_show;
 
 	/* Configuration can be nested. */
 	struct config *parent;
@@ -252,6 +256,86 @@ static void config_add_line_head(struct list *config, const char *line)
 	listnode_add_head(config, XSTRDUP(MTYPE_VTYSH_CONFIG_LINE, line));
 }
 
+#define VTYSH_PORT_MAP_FILE "/etc/frr/port-mapping.json"
+#define VTYSH_PORT_MAP_MAX 128
+
+static char vtysh_port_map_names[VTYSH_PORT_MAP_MAX][IFNAMSIZ];
+static size_t vtysh_port_map_count;
+static bool vtysh_port_map_loaded;
+
+static void vtysh_port_map_load(void)
+{
+	FILE *fp;
+	long size;
+	char *buf;
+	char *p;
+
+	if (vtysh_port_map_loaded)
+		return;
+	vtysh_port_map_loaded = true;
+
+	fp = fopen(VTYSH_PORT_MAP_FILE, "r");
+	if (!fp)
+		return;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return;
+	}
+	size = ftell(fp);
+	if (size < 0 || size > (1 << 20)) {
+		fclose(fp);
+		return;
+	}
+	rewind(fp);
+	buf = calloc(1, (size_t)size + 1);
+	if (!buf) {
+		fclose(fp);
+		return;
+	}
+	if (fread(buf, 1, (size_t)size, fp) != (size_t)size) {
+		free(buf);
+		fclose(fp);
+		return;
+	}
+	fclose(fp);
+
+	for (p = buf; (p = strstr(p, "\"name\"")) != NULL; p++) {
+		char *colon = strchr(p, ':');
+		char *start;
+		char *end;
+		size_t n;
+
+		if (!colon || (start = strchr(colon, '"')) == NULL)
+			continue;
+		start++;
+		end = strchr(start, '"');
+		if (!end)
+			continue;
+		n = (size_t)(end - start);
+		if (!n || n >= IFNAMSIZ ||
+		    vtysh_port_map_count >= VTYSH_PORT_MAP_MAX)
+			continue;
+		memcpy(vtysh_port_map_names[vtysh_port_map_count], start, n);
+		vtysh_port_map_names[vtysh_port_map_count][n] = '\0';
+		vtysh_port_map_count++;
+	}
+
+	free(buf);
+}
+
+static bool vtysh_port_map_has(const char *ifname)
+{
+	vtysh_port_map_load();
+	if (!ifname)
+		return false;
+	while (*ifname == ' ')
+		ifname++;
+	for (size_t i = 0; i < vtysh_port_map_count; i++)
+		if (!strcmp(vtysh_port_map_names[i], ifname))
+			return true;
+	return false;
+}
+
 void vtysh_config_parse_line(void *arg, const char *line)
 {
 	char c;
@@ -350,8 +434,12 @@ void vtysh_config_parse_line(void *arg, const char *line)
 				config->exit =
 					XSTRDUP(MTYPE_VTYSH_CONFIG_LINE, line);
 			}
-		} else if (strncmp(line, "interface", strlen("interface")) == 0)
+		} else if (strncmp(line, "interface", strlen("interface")) == 0) {
 			config = config_get(INTERFACE_NODE, line);
+			if (config &&
+			    vtysh_port_map_has(line + strlen("interface")))
+				config->force_show = true;
+		}
 		else if (strncmp(line, "pseudowire", strlen("pseudowire")) == 0)
 			config = config_get(PW_NODE, line);
 		else if (strncmp(line, "vrf", strlen("vrf")) == 0)
@@ -543,7 +631,8 @@ static void configvec_dump(vector vec, bool nested)
 				 * are not under the VRF node.
 				 */
 				if (config->index == INTERFACE_NODE
-				    && list_isempty(config->line)) {
+				    && list_isempty(config->line) &&
+				    !config->force_show) {
 					config_del(config);
 					continue;
 				}
@@ -760,21 +849,8 @@ int vtysh_apply_config(const char *config_file_path, bool dry_run, bool do_fork)
  */
 void vtysh_config_write(void)
 {
-	const char *name;
 	char line[512];
 	uint32_t ival;
-
-	name = cmd_hostname_get();
-	if (name && name[0] != '\0') {
-		snprintf(line, sizeof(line), "hostname %s", name);
-		vtysh_config_parse_line(NULL, line);
-	}
-
-	name = cmd_domainname_get();
-	if (name && name[0] != '\0') {
-		snprintf(line, sizeof(line), "domainname %s", name);
-		vtysh_config_parse_line(NULL, line);
-	}
 
 	if (vtysh_write_integrated == WRITE_INTEGRATED_NO)
 		vtysh_config_parse_line(NULL,

@@ -481,6 +481,40 @@ static int vtysh_client_execute_name(const char *name, const char *line)
 	return ret;
 }
 
+static void vtysh_hostname_change(const char *hostname)
+{
+	char line[256];
+	size_t i;
+
+	if (hostname && hostname[0])
+		snprintf(line, sizeof(line), "hostname %s", hostname);
+	else
+		strlcpy(line, "no hostname", sizeof(line));
+
+	for (i = 0; i < array_size(vtysh_client); i++) {
+		if (!(vtysh_client[i].flag & VTYSH_ALL))
+			continue;
+		(void)vtysh_client_execute(&vtysh_client[i], line);
+	}
+}
+
+static void vtysh_domainname_change(const char *domainname)
+{
+	char line[256];
+	size_t i;
+
+	if (domainname && domainname[0])
+		snprintf(line, sizeof(line), "domainname %s", domainname);
+	else
+		strlcpy(line, "no domainname", sizeof(line));
+
+	for (i = 0; i < array_size(vtysh_client); i++) {
+		if (!(vtysh_client[i].flag & VTYSH_ALL))
+			continue;
+		(void)vtysh_client_execute(&vtysh_client[i], line);
+	}
+}
+
 /*
  * Retrieve all running config from daemons and parse it with the vtysh config
  * parser. Returned output is not displayed to the user.
@@ -6238,4 +6272,7 @@ void vtysh_init_vty(void)
 	install_element(CONFIG_NODE, &vtysh_enable_password_cmd);
 	install_element(CONFIG_NODE, &no_vtysh_enable_password_cmd);
 	install_element(CONFIG_NODE, &vtysh_exec_timeout_cmd);
+
+	hook_register(cmd_hostname_change, vtysh_hostname_change);
+	hook_register(cmd_domainname_change, vtysh_domainname_change);
 }

@@ -14,6 +14,7 @@
 #include "memory.h"
 #include "hash.h"
 #include "command_graph.h"
+#include "hook.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -637,6 +638,9 @@ extern int cmd_find_cmds(struct vty *vty, struct cmd_token **argv, int argc);
 
 extern int cmd_domainname_set(const char *domainname);
 extern int cmd_hostname_set(const char *hostname);
+
+DECLARE_HOOK(cmd_hostname_change, (const char *hostname), (hostname));
+DECLARE_HOOK(cmd_domainname_change, (const char *domainname), (domainname));
 extern const char *cmd_hostname_get(void);
 extern const char *cmd_domainname_get(void);
 extern const char *cmd_system_get(void);

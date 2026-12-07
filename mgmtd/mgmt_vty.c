@@ -22,6 +22,7 @@
 #include "mgmtd/mgmt_fe_adapter.h"
 #include "mgmtd/mgmt_ds.h"
 #include "mgmtd/mgmt_history.h"
+#include "mgmtd/mgmt_port_map.h"
 
 #include "mgmtd/mgmt_vty_clippy.c"
 #include "ripd/rip_nb.h"
@@ -585,6 +586,10 @@ static int mgmtd_config_write(struct vty *vty)
 	LY_LIST_FOR (running_config->dnode, root) {
 		nb_cli_show_dnode_cmds(vty, root, false);
 	}
+
+	/* Physical ports from port-mapping.json are visible even when they
+	 * have no configuration, so operators can enter the interface node. */
+	mgmt_port_map_config_write(vty);
 
 	return 1;
 }

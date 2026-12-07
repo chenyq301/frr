@@ -50,6 +50,7 @@
 #include "routemap.h"
 #include "frregex_real.h"
 #include "json.h"
+#include "version_info.h"
 
 #include "frrscript.h"
 
@@ -1146,6 +1147,9 @@ DECLARE_KOOH(cmd_execute_done, (struct vty *vty, const char *cmd_exec),
 DEFINE_KOOH(cmd_execute_done, (struct vty *vty, const char *cmd_exec),
 	    (vty, cmd_exec));
 
+DEFINE_HOOK(cmd_hostname_change, (const char *hostname), (hostname));
+DEFINE_HOOK(cmd_domainname_change, (const char *domainname), (domainname));
+
 /*
  * cmd_execute hook subscriber to handle `|` actions.
  */
@@ -1441,35 +1445,45 @@ DEFUN (show_version,
 {
 	int uj = use_json(argc, argv);
 	json_object *json = NULL;
+	struct frr_version_info info;
+	char uptime[64];
+	char boottime[64];
+	char copyright[160];
+	uint64_t uptime_sec = 0;
+
+	frr_version_info_load(&info);
+	if (frr_system_boot_uptime(&uptime_sec)) {
+		frr_format_uptime(uptime_sec, uptime, sizeof(uptime));
+		frr_format_boot_time(uptime_sec, boottime, sizeof(boottime));
+	} else {
+		strlcpy(uptime, "unknown", sizeof(uptime));
+		strlcpy(boottime, "unknown", sizeof(boottime));
+	}
+	snprintf(copyright, sizeof(copyright),
+		 "Copyright (c) %s. All rights reserved.", info.company);
 
 	if (uj) {
 		json = json_object_new_object();
-		json_object_string_add(json,
-				       "hostName",
-				       host.name ? host.name : "");
-		json_object_string_add(json,
-				       "version", FRR_VERSION);
-		json_object_string_add(json,
-				       "name", FRR_FULL_NAME);
-		json_object_string_add(json,
-				       "copyright", FRR_COPYRIGHT);
-		json_object_string_add(json,
-				       "gitInformation", GIT_INFO);
-#ifdef ENABLE_VERSION_BUILD_CONFIG
-		json_object_string_add(json,
-				       "configureLine", FRR_CONFIG_ARGS);
-#endif
+		json_object_string_add(json, "company", info.company);
+		json_object_string_add(json, "softwareVersion",
+				       info.software_version);
+		json_object_string_add(json, "copyright", copyright);
+		json_object_string_add(json, "hardwareModel",
+				       info.hardware_model);
+		json_object_string_add(json, "systemUptime", uptime);
+		json_object_string_add(json, "systemBootTime", boottime);
 		vty_out(vty, "%s\n",
 			json_object_to_json_string_ext(json, JSON_C_TO_STRING_PRETTY));
 		json_object_free(json);
 	} else {
-		vty_out(vty, "%s %s (%s) on %s(%s).\n", FRR_FULL_NAME, FRR_VERSION,
-			cmd_hostname_get() ? cmd_hostname_get() : "", cmd_system_get(),
-			cmd_release_get());
-		vty_out(vty, "%s%s\n", FRR_COPYRIGHT, GIT_INFO);
-#ifdef ENABLE_VERSION_BUILD_CONFIG
-		vty_out(vty, "configured with:\n    %s\n", FRR_CONFIG_ARGS);
-#endif
+		vty_out(vty, "%s Software, Standard Version:%s,\n",
+			info.company, info.software_version);
+		vty_out(vty, "%s\n", copyright);
+		vty_out(vty, "\n");
+		vty_out(vty, "System uptime is %s.\n", uptime);
+		vty_out(vty, "System boot time is %s.\n", boottime);
+		vty_out(vty, "\n");
+		vty_out(vty, "Hardware Type is %s\n", info.hardware_model);
 	}
 
 	return CMD_SUCCESS;
@@ -1878,6 +1892,7 @@ int cmd_domainname_set(const char *domainname)
 {
 	XFREE(MTYPE_HOST, host.domainname);
 	host.domainname = domainname ? XSTRDUP(MTYPE_HOST, domainname) : NULL;
+	hook_call(cmd_domainname_change, host.domainname);
 	return CMD_SUCCESS;
 }
 
@@ -1912,6 +1927,7 @@ int cmd_hostname_set(const char *hostname)
 {
 	XFREE(MTYPE_HOST, host.name);
 	host.name = hostname ? XSTRDUP(MTYPE_HOST, hostname) : NULL;
+	hook_call(cmd_hostname_change, host.name);
 	return CMD_SUCCESS;
 }
 
@@ -2538,7 +2554,9 @@ void cmd_init(int terminal)
 	host.config = NULL;
 	host.noconfig = (terminal < 0);
 	host.lines = -1;
-	cmd_banner_motd_line(FRR_DEFAULT_MOTD);
+	/* vtysh (terminal == 0) must not print the FRR greeting/copyright. */
+	if (terminal > 0)
+		cmd_banner_motd_line(FRR_DEFAULT_MOTD);
 	host.motdfile = NULL;
 	host.allow_reserved_ranges = false;
 
