@@ -6,6 +6,8 @@
 
 #include <zebra.h>
 
+#include <fnmatch.h>
+
 #include "if.h"
 #include "lib_errors.h"
 #include "vty.h"
@@ -51,8 +53,84 @@
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_l2.h"
 #include "zebra/zebra_dplane.h"
+#include "json.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZINFO, "Zebra Interface Information");
+DEFINE_MTYPE_STATIC(ZEBRA, ZIF_IGNORE, "Zebra interface ignore");
+
+#define ZEBRA_IF_IGNORE_FILE "/etc/frr/zebra-ignore.json"
+#define ZEBRA_IF_IGNORE_ENV "ZEBRA_IF_IGNORE_FILE"
+
+static struct list *zebra_if_ignore_patterns;
+static bool zebra_if_ignore_loaded;
+
+static const char *zebra_if_ignore_path(void)
+{
+	const char *env = getenv(ZEBRA_IF_IGNORE_ENV);
+
+	return (env && env[0]) ? env : ZEBRA_IF_IGNORE_FILE;
+}
+
+void zebra_if_ignore_load(void)
+{
+	struct json_object *root, *array;
+	const char *path;
+	size_t i, count;
+
+	if (zebra_if_ignore_loaded)
+		return;
+	zebra_if_ignore_loaded = true;
+	zebra_if_ignore_patterns = list_new();
+
+	path = zebra_if_ignore_path();
+	root = json_object_from_file(path);
+	if (!root) {
+		zlog_debug("zebra interface ignore: cannot read %s", path);
+		return;
+	}
+
+	if (!json_object_object_get_ex(root, "ignore", &array) ||
+	    !json_object_is_type(array, json_type_array)) {
+		zlog_warn("zebra interface ignore: %s has no ignore array", path);
+		json_object_put(root);
+		return;
+	}
+
+	count = json_object_array_length(array);
+	for (i = 0; i < count; i++) {
+		struct json_object *value = json_object_array_get_idx(array, i);
+		const char *pattern = json_object_get_string(value);
+
+		if (pattern && pattern[0])
+			listnode_add(zebra_if_ignore_patterns,
+				     XSTRDUP(MTYPE_ZIF_IGNORE, pattern));
+	}
+	json_object_put(root);
+
+	if (listcount(zebra_if_ignore_patterns))
+		zlog_info("zebra interface ignore: loaded %u pattern(s) from %s",
+			  listcount(zebra_if_ignore_patterns), path);
+}
+
+bool zebra_if_is_ignored(const char *ifname)
+{
+	struct listnode *node;
+	char *pattern;
+
+	if (!ifname || !ifname[0])
+		return false;
+
+	if (!zebra_if_ignore_loaded)
+		zebra_if_ignore_load();
+
+	for (ALL_LIST_ELEMENTS_RO(zebra_if_ignore_patterns, node, pattern)) {
+		if (strcmp(pattern, ifname) == 0 ||
+		    fnmatch(pattern, ifname, 0) == 0)
+			return true;
+	}
+
+	return false;
+}
 
 #define ZEBRA_PTM_SUPPORT
 
@@ -4338,6 +4416,9 @@ static int zebra_if_destroy_validate(const char *ifname, char *errmsg,
 /* Allocate and initialize interface vector. */
 void zebra_if_init(void)
 {
+	/* Load the ignore list before the initial netlink interface dump. */
+	zebra_if_ignore_load();
+
 	/* Initialize interface and new hook. */
 	hook_register_prio(if_add, 0, if_zebra_new_hook);
 	hook_register_prio(if_del, 0, if_zebra_delete_hook);

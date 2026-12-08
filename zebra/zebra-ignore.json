@@ -1,0 +1,7 @@
+{
+    "ignore": [
+        "br0",
+        "pkt-kernel",
+        "mon[0-9]*"
+    ]
+}

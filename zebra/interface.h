@@ -273,6 +273,8 @@ DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, json_object *json_if, struc
 	 == ZEBRA_IF_SLAVE_BOND)
 
 extern void zebra_if_init(void);
+extern void zebra_if_ignore_load(void);
+extern bool zebra_if_is_ignored(const char *ifname);
 extern bool zebra_if_is_lag_member(const struct interface *ifp);
 extern const char *zebra_if_lag_group(const struct interface *ifp);
 

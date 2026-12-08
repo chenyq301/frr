@@ -988,6 +988,11 @@ fi
 AM_CONDITIONAL([DOC], [test "$enable_doc" != "no" -a "$frr_py_mod_sphinx" != "false"])
 AM_CONDITIONAL([DOC_HTML], [test "$enable_doc_html" = "yes"])
 
+AC_ARG_WITH([vpp-sdk],
+  [AS_HELP_STRING([--with-vpp-sdk], [link zebra with the VPP SDK backend (default: no)])],
+  [with_vpp_sdk=$withval], [with_vpp_sdk=no])
+AM_CONDITIONAL([HAVE_VPP_SDK], [test "x$with_vpp_sdk" != "xno"])
+
 FRR_PYTHON_MOD_EXEC([sphinx], [--version], [
   PYSPHINX="-m sphinx"
 ], [

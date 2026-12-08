@@ -27,6 +27,7 @@
 #include "zebra/debug.h"
 #include "zebra/kernel_netlink.h"
 #include "hsl/hsl_lag.h"
+#include "vpp_sdk.h"
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_ns.h"
@@ -670,6 +671,28 @@ int zebra_switch_hal_port_apply(const struct interface *ifp,
 	if (!ifp || !cfg)
 		return -1;
 
+	if (vpp_sdk_init_once() == 0 &&
+	    (cfg->enabled || vpp_sdk_port_exists(ifp->name))) {
+		uint8_t allow[VPP_SDK_ALLOW_MAP_BYTES] = {0};
+		bool trunk = cfg->mode == ZEBRA_SWITCHPORT_MODE_TRUNK;
+		int rv;
+
+		if (cfg->enabled && trunk && bf_is_inited(cfg->trunk_allow)) {
+			for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
+			     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++)
+				if (bf_test_index(cfg->trunk_allow, vid))
+					allow[vid / 8] |= 1u << (vid % 8);
+		}
+
+		rv = vpp_sdk_port_apply(ifp->name, cfg->enabled, trunk,
+					cfg->access_vlan, cfg->native_vlan,
+					allow);
+		if (rv)
+			zlog_warn("vpp-sdk: port %s apply failed: %s",
+				  ifp->name, vpp_sdk_last_error());
+		return 0;
+	}
+
 	zebra_switchport_vlans_string(cfg, vlans, sizeof(vlans));
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_PORT, "op=%s if=%s ifindex=%u vrf=%s vlan=%u enabled=%s mode=%s access-vlan=%u native-vlan=%u allow=%s",
 		   switch_hal_port_op_name(op), ifp->name, ifp->ifindex,
@@ -692,6 +715,18 @@ void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
 {
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_VLAN, "op=%s vlan=%u", switch_hal_vlan_op_name(op),
 		   vlan_id);
+
+	if (vpp_sdk_init_once() == 0) {
+		bool add = op == ZEBRA_SWITCH_HAL_VLAN_CREATE;
+		int rv = add ? vpp_sdk_vlan_create(vlan_id)
+			     : vpp_sdk_vlan_delete(vlan_id);
+
+		if (rv)
+			zlog_warn("vpp-sdk: vlan %u %s failed: %s", vlan_id,
+				  add ? "create" : "delete",
+				  vpp_sdk_last_error());
+		return;
+	}
 
 	if (!switch_hal_bridge_ready())
 		return;

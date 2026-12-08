@@ -22,6 +22,15 @@
 #include "zebra/zebra_switch_hal_util.h"
 #include "zebra/zebra_switch_qos_hal.h"
 
+/*
+ * Contract log for the QoS dataplane model.  These lines are consumed by
+ * the ACL/QoS regression and describe the semantic ASIC/HAL operation;
+ * they are emitted at info level, like the ACL policy policer/redirect
+ * contract logs in zebra_switch_policy.c.
+ */
+#define ZEBRA_POLICY_HAL_CONTRACT(fmt, ...)                                   \
+	zlog_info("POLICY-HAL: " fmt, ##__VA_ARGS__)
+
 static int qos_hal_run(const char *fmt, ...)
 {
 	char cmd[1024];
@@ -157,7 +166,8 @@ void zebra_qos_hal_log_drop(const char *name, uint32_t green_max,
 			    uint32_t yellow_prob, uint32_t red_max,
 			    uint32_t red_prob)
 {
-	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "ASIC drop-profile %s green %u/%u yellow %u/%u red %u/%u",
+	ZEBRA_POLICY_HAL_CONTRACT(
+		"ASIC drop-profile %s green %u/%u yellow %u/%u red %u/%u",
 		name, green_max, green_prob, yellow_max, yellow_prob, red_max,
 		red_prob);
 }
@@ -166,7 +176,8 @@ void zebra_qos_hal_log_queue(uint8_t queue, const char *sched, uint8_t mode,
 			     uint32_t weight, uint32_t pir, const char *drop,
 			     bool red)
 {
-	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "ASIC queue %u sched=%s mode=%s weight=%u pir=%u drop=%s red=%s",
+	ZEBRA_POLICY_HAL_CONTRACT(
+		"ASIC queue %u sched=%s mode=%s weight=%u pir=%u drop=%s red=%s",
 		queue, sched, mode == 0 ? "sp" : "dwrr", weight, pir, drop,
 		red ? "yes" : "no");
 }
@@ -175,6 +186,7 @@ void zebra_qos_hal_log_port_policer(const char *direction,
 				   const char *profile, uint32_t cir,
 				   uint32_t cbs)
 {
-	ZEBRA_POLICY_HAL_DBG(ZEBRA_HAL_DBG_QOS, "ASIC port policer %s profile=%s cir=%u cbs=%u",
-		direction, profile, cir, cbs);
+	ZEBRA_POLICY_HAL_CONTRACT(
+		"ASIC port policer %s profile=%s cir=%u cbs=%u", direction,
+		profile, cir, cbs);
 }

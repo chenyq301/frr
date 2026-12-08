@@ -135,8 +135,13 @@ void zebra_hal_lib_init(void)
 
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SWITCH, "zebra_hal_lib_init");
 	hsl_log_set_callback(hsl_lib_log);
-	/* HSL internal debug is off unless explicitly enabled. */
-	hsl_debug_set(dbg ? dbg : "none");
+	/*
+	 * Keep the HSL API contract logs (table import/rule sync/bind,
+	 * QoS policer/queue programming) visible by default.  The ACL/QoS
+	 * regression consumes these lines; FRR_HSL_DEBUG can still override
+	 * the mask for a quieter or more verbose build.
+	 */
+	hsl_debug_set(dbg ? dbg : "api");
 	/* HSAI boundary debug defaults to all-on during development. */
 	if (hsai_dbg)
 		hsl_hsai_debug_set(hsai_dbg);

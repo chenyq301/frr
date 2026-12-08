@@ -32,6 +32,16 @@ man8 += $(MANBUILD)/frr-zebra.8
 endif
 
 zebra_zebra_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
+
+# VPP SDK backend: linked into zebra like libhsl.
+# The build wrapper mounts the directory containing libvppsdk.so here.
+# Enabled only with --with-vpp-sdk, so normal FRR builds are unaffected.
+if HAVE_VPP_SDK
+VPP_SDK_LIB = /vpp-sdk-lib
+zebra_zebra_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/vpp-sdk/include
+zebra_zebra_LDFLAGS = -Wl,--allow-shlib-undefined
+zebra_zebra_LDADD += -L$(VPP_SDK_LIB) -lvppsdk
+endif
 if HAVE_PROTOBUF3
 zebra_zebra_LDADD += mlag/libmlag_pb.la $(PROTOBUF_C_LIBS)
 zebra/zebra_mlag.$(OBJEXT): mlag/mlag.pb-c.h
@@ -340,6 +350,12 @@ zebra_zebra_dplane_dpdk_la_LIBADD  = $(DPDK_LIBS)
 frrportmapdir = $(sysconfdir)/frr
 dist_frrportmap_DATA = \
 	xnt_app/hsai/port-mapping.json
+
+# Interfaces used internally by the switch/packet dataplane or by test labs.
+# They remain in the kernel but must not become zebra interfaces.
+zebra_ignoredir = $(sysconfdir)/frr
+dist_zebra_ignore_DATA = \
+	zebra/zebra-ignore.json
 
 EXTRA_DIST += \
 	xnt_app \

@@ -1390,6 +1390,15 @@ int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 		return -1;
 	}
 
+	/* Internal switch/packet interfaces and test-lab veths must stay in the
+	 * kernel but are not zebra-managed interfaces.
+	 */
+	if (zebra_if_is_ignored(name)) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: ignoring interface %s", __func__, name);
+		return 0;
+	}
+
 	if (tb[IFLA_LINKINFO]) {
 		netlink_parse_rtattr_nested(linkinfo, IFLA_INFO_MAX,
 					    tb[IFLA_LINKINFO]);
