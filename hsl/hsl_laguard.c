@@ -549,6 +549,19 @@ int hsl_laguard_zone_delete(const char *name)
 	return HSL_OK;
 }
 
+int hsl_laguard_zone_set_desc(int idx, const char *desc)
+{
+	if (idx < 0 || idx >= HSL_LAGUARD_MAX_ZONES
+	    || !hsl_laguard_m.zones[idx].used)
+		return HSL_ERR_NOENT;
+	snprintf(hsl_laguard_m.zones[idx].desc,
+		 sizeof(hsl_laguard_m.zones[idx].desc), "%s",
+		 desc ? desc : "");
+	HSL_LOG(HSL_DBG_LAGUARD | HSL_DBG_STATE, "zone %s description set",
+		hsl_laguard_m.zones[idx].name);
+	return HSL_OK;
+}
+
 int hsl_laguard_zone_set_priority(int idx, uint16_t prio)
 {
 	if (idx < 0 || idx >= HSL_LAGUARD_MAX_ZONES

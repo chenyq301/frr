@@ -2,17 +2,23 @@
 /*
  * zebra_switch_laguard_cli.c - 经典攻击防护 CLI
  *
- * CLI 采用"天融信风格"：
- *   firewall profile <name>         定义策略模板（malformed 检查集合）
- *   firewall zone <name>            定义区域（接口集合 + 优先级）
- *   zone bind profile <name>        区域绑定策略
- *   firewall laguard global ...     全局参数
- *   show firewall ...               查询
+ * 命令树：
+ *   firewall profile <name>
+ *     description LINE
+ *     malformed <type> action <drop|alert|drop-alert>
+ *     no malformed <type>
+ *   firewall zone <name>
+ *     description LINE
+ *     priority <1-100>
+ *     add interface IFNAME
+ *     bind profile <name>
+ *     no bind profile
+ *   firewall laguard global ...
+ *   show firewall ...
  *
- * 数据流：CLI -> zebra_laguard_*（zebra 适配）-> hsl_laguard_* -> HSAI -> VPP
- *
- * 说明：本期 CLI 采用 DEFPY 直接调用适配层（不走 mgmtd NB 写库），
- * 配置存于 HSL 对象；后续可平滑迁移到 YANG/NB。
+ * 配置路径：CLI 只把改动放进 mgmtd 候选配置，事务提交时由
+ * zebra_switch_laguard_nb.c 的 apply_finish 从候选配置全量重建 HSL。
+ * 这样 CLI 本身无业务状态，天然支持回滚/回放。
  */
 #include <zebra.h>
 
@@ -20,36 +26,23 @@
 #include "if.h"
 #include "log.h"
 #include "libfrr.h"
+#include "northbound.h"
+#include "northbound_cli.h"
 #include "vrf.h"
 #include "vty.h"
+#include "yang.h"
 
 #include "zebra/interface.h"
 #include "zebra/zebra_switch_laguard.h"
+#include "zebra/zebra_switch_laguard_nb.h"
 #include "zebra/zebra_switch_laguard_cli_clippy.c"
 
-/*
- * 视图上下文：用 VTY_PUSH_XPATH 保存视图对象名。
- *
- * 说明：FRR 的 struct vty 没有 index 成员（已由 XPath 机制取代），
- * 这里把 profile/zone 名字压入 xpath 栈，视图内命令通过
- * laguard_ctx_name() 取回。名字以 "profile:" / "zone:" 前缀区分。
- */
-#define LAGUARD_CTX_PROFILE_PREFIX "profile:"
-#define LAGUARD_CTX_ZONE_PREFIX "zone:"
+#define LAG_XP_ROOT    "/frr-zebra:zebra/switch/laguard"
+#define LAG_XP_GLOBAL  LAG_XP_ROOT "/global"
+#define LAG_XP_PROFILE LAG_XP_ROOT "/profile[name='%s']"
+#define LAG_XP_ZONE    LAG_XP_ROOT "/zone[name='%s']"
 
-static const char *laguard_ctx_name(struct vty *vty, const char *prefix)
-{
-	const char *cur;
-
-	if (vty->xpath_index == 0)
-		return NULL;
-	cur = VTY_CURR_XPATH;
-	if (strncmp(cur, prefix, strlen(prefix)))
-		return NULL;
-	return cur + strlen(prefix);
-}
-
-/* CLI 节点：profile 视图与 zone 视图。 */
+/* CLI 视图节点：profile 视图与 zone 视图。 */
 static struct cmd_node laguard_profile_node = {
 	.name = "LAGUARD_PROFILE",
 	.node = LAGUARD_PROFILE_NODE,
@@ -64,413 +57,520 @@ static struct cmd_node laguard_zone_node = {
 	.prompt = "%s(config-zone)# ",
 };
 
-/* ---------------- 进入 profile 视图 ---------------- */
+/*
+ * 视图上下文：VTY_PUSH_XPATH 保存的是**真正的 XPath**
+ *   /frr-zebra:zebra/switch/laguard/profile[name='xxx']
+ *   /frr-zebra:zebra/switch/laguard/zone[name='yyy']
+ * nb_cli 会拿它做对象存在性校验，因此不能放自定义串。
+ * 这里从 XPath 里解析出 name。
+ */
+static const char *laguard_ctx_name(struct vty *vty, const char *key)
+{
+	const char *cur;
+	const char *p;
+	static char name[64];
+	char needle[32];
+
+	if (vty->xpath_index == 0)
+		return NULL;
+	cur = VTY_CURR_XPATH;
+	/* key 形如 "profile" / "zone" */
+	snprintf(needle, sizeof(needle), "/%s[name='", key);
+	p = strstr(cur, needle);
+	if (!p)
+		return NULL;
+	p += strlen(needle);
+	snprintf(name, sizeof(name), "%.*s", (int)(strchr(p, '\'') - p), p);
+	return name;
+}
 
 /*
- * 视图入口命令。
+ * 提交命令并把候选配置同步到 HSL。
  *
- * 用 DEFPY_NOSH：nosh 表示“不生成 vtysh shell 版本”——vtysh 侧由
- * vtysh.c 中手写的 DEFUNSH 负责本地切节点并转发，避免同名命令重复
- * （否则 vtysh 报 Ambiguous）。
+ * 为什么在 CLI 侧再做一次重建：
+ *   NB 的 apply_finish 拿到的是"被修改的节点"，删除后该节点已脱离候选
+ *   配置树，无法由此上溯到根；而 CLI 手里有 vty->candidate_config
+ *   （整棵候选配置），可以稳定地全量重建，保证：
+ *     - 新增/修改/删除都能收敛；
+ *     - 回滚（候选配置回到旧值）后重建出的就是旧状态。
+ * apply_finish 仍然保留，用于 mgmt/RPC 路径。
+ */
+static int laguard_commit(struct vty *vty, const char *base_fmt, ...)
+{
+	va_list ap;
+	char base[XPATH_MAXLEN] = {};
+	int rv;
+
+	if (!base_fmt) {
+		rv = nb_cli_apply_changes(vty, NULL);
+	} else {
+		va_start(ap, base_fmt);
+		vsnprintf(base, sizeof(base), base_fmt, ap);
+		va_end(ap);
+		rv = nb_cli_apply_changes(vty, "%s", base);
+	}
+	if (rv == CMD_SUCCESS && vty->candidate_config)
+		zebra_laguard_nb_rebuild(vty->candidate_config->dnode);
+	return rv;
+}
+
+/*
+ * 查询候选配置中是否存在某节点。
+ *
+ * 说明：本分支没有 nb_cli_dnode()，直接查 vty->candidate_config，
+ * 与 zebra_mirror_cli.c 的做法一致。
+ */
+static bool laguard_dnode_exists(struct vty *vty, const char *xpath)
+{
+	return vty && vty->candidate_config
+	       && yang_dnode_exists(vty->candidate_config->dnode, xpath);
+}
+
+/* 进入视图前确保对象存在（NB 语义：进入视图即创建 list 条目）。 */
+static int laguard_enter_profile(struct vty *vty, const char *name)
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath), LAG_XP_PROFILE, name);
+	nb_cli_enqueue_change(vty, ".", NB_OP_CREATE, NULL);
+	if (laguard_commit(vty, "%s", xpath) != CMD_SUCCESS)
+		return CMD_WARNING;
+
+	VTY_PUSH_XPATH(LAGUARD_PROFILE_NODE, xpath);
+	return CMD_SUCCESS;
+}
+
+static int laguard_enter_zone(struct vty *vty, const char *name)
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath), LAG_XP_ZONE, name);
+	nb_cli_enqueue_change(vty, ".", NB_OP_CREATE, NULL);
+	if (laguard_commit(vty, "%s", xpath) != CMD_SUCCESS)
+		return CMD_WARNING;
+
+	VTY_PUSH_XPATH(LAGUARD_ZONE_NODE, xpath);
+	return CMD_SUCCESS;
+}
+
+/* ---------------- 进入视图 ---------------- */
+
+/*
+ * 视图入口命令用 DEFPY_NOSH（不生成 vtysh 侧命令）：
+ * vtysh 侧由 vtysh.c 手写 DEFUNSH 负责本地切节点并转发，
+ * 否则两边都注册会报 Ambiguous。
  */
 DEFPY_NOSH(firewall_profile_enter, firewall_profile_enter_cmd,
       "firewall profile WORD$name",
-      FIREWALL_STR
-      "Security profile\n"
-      "Profile name\n")
+      FIREWALL_STR "Security profile\n" "Profile name\n")
 {
-	int rv = zebra_laguard_profile_set(name, NULL);
-
-	if (rv) {
-		vty_out(vty, "%% Create profile %s failed: %s\n", name,
-			strerror(-rv));
-		return CMD_WARNING;
-	}
-
-	{
-		char ctx[48];
-
-		snprintf(ctx, sizeof(ctx), LAGUARD_CTX_PROFILE_PREFIX "%s",
-			 name);
-		VTY_PUSH_XPATH(LAGUARD_PROFILE_NODE, ctx);
-	}
-	return CMD_SUCCESS;
+	return laguard_enter_profile(vty, name);
 }
 
-/* 进入 zone 视图。 */
 DEFPY_NOSH(firewall_zone_enter, firewall_zone_enter_cmd,
       "firewall zone WORD$name",
-      FIREWALL_STR
-      "Security zone\n"
-      "Zone name\n")
+      FIREWALL_STR "Security zone\n" "Zone name\n")
 {
-	int rv = zebra_laguard_zone_set(name, 0, NULL);
+	return laguard_enter_zone(vty, name);
+}
 
-	if (rv) {
-		vty_out(vty, "%% Create zone %s failed: %s\n", name,
-			strerror(-rv));
+/* ---------------- profile 视图 ---------------- */
+
+DEFPY_YANG(laguard_profile_desc, laguard_profile_desc_cmd,
+	   "description LINE$desc",
+	   "Description\n" "Text\n")
+{
+	const char *pname = laguard_ctx_name(vty, "profile");
+	char px[XPATH_MAXLEN];
+
+	if (!pname)
+		return CMD_WARNING;
+	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+	nb_cli_enqueue_change(vty, "./description", NB_OP_MODIFY, desc);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(no_laguard_profile_desc, no_laguard_profile_desc_cmd,
+	   "no description",
+	   NO_STR "Description\n")
+{
+	const char *pname = laguard_ctx_name(vty, "profile");
+	char px[XPATH_MAXLEN];
+
+	if (!pname)
+		return CMD_WARNING;
+	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+	nb_cli_enqueue_change(vty, "./description", NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+/*
+ * malformed 检查项。
+ *
+ * <type>  和 <act> 都是枚举（YANG enumeration），输入时会自动补全，
+ *         不再是自由输入的 WORD。
+ * 动作只保留 drop / alert / drop-alert 三种（按需求收敛）。
+ */
+DEFPY_YANG(laguard_malformed_set, laguard_malformed_set_cmd,
+	   "malformed <land|land-port|ping-of-death|jumbo|smurf|fraggle>$type action <drop|alert|drop-alert>$act",
+	   "Malformed packet check\n"
+	   "LAND attack\n"
+	   "LAND with equal ports\n"
+	   "Ping of death\n"
+	   "Jumbo / oversize / trailing bytes\n"
+	   "Smurf attack\n"
+	   "Fraggle attack\n"
+	   "Action on hit\n"
+	   "Drop the packet\n"
+	   "Alert (log) only\n"
+	   "Drop and alert\n")
+{
+	const char *pname = laguard_ctx_name(vty, "profile");
+	char px[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!pname)
+		return CMD_WARNING;
+	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+
+	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
+	if (!laguard_dnode_exists(vty, xpath))
+		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']/action", type);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, act);
+
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(laguard_malformed_set2, laguard_malformed_set2_cmd,
+	   "malformed <teardrop|frag-anomaly|icmp>$type action <drop|alert|drop-alert>$act",
+	   "Malformed packet check\n"
+	   "Teardrop\n"
+	   "Fragment anomaly\n"
+	   "ICMP anomaly\n"
+	   "Action on hit\n"
+	   "Drop the packet\n"
+	   "Alert (log) only\n"
+	   "Drop and alert\n")
+{
+	const char *pname = laguard_ctx_name(vty, "profile");
+	char px[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!pname)
+		return CMD_WARNING;
+	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+
+	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
+	if (!laguard_dnode_exists(vty, xpath))
+		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']/action", type);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, act);
+
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(no_laguard_malformed, no_laguard_malformed_cmd,
+	   "no malformed <land|land-port|ping-of-death|jumbo|smurf|fraggle>$type",
+	   NO_STR "Malformed packet check\n"
+	   "LAND attack\n" "LAND with equal ports\n" "Ping of death\n"
+	   "Jumbo / oversize / trailing bytes\n" "Smurf attack\n"
+	   "Fraggle attack\n")
+{
+	const char *pname = laguard_ctx_name(vty, "profile");
+	char px[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!pname)
+		return CMD_WARNING;
+	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(no_laguard_malformed2, no_laguard_malformed2_cmd,
+	   "no malformed <teardrop|frag-anomaly|icmp>$type",
+	   NO_STR "Malformed packet check\n"
+	   "Teardrop\n" "Fragment anomaly\n" "ICMP anomaly\n")
+{
+	const char *pname = laguard_ctx_name(vty, "profile");
+	char px[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!pname)
+		return CMD_WARNING;
+	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(no_firewall_profile, no_firewall_profile_cmd,
+	   "no firewall profile WORD$name",
+	   NO_STR FIREWALL_STR "Security profile\n" "Profile name\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath), LAG_XP_PROFILE, name);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+/* ---------------- zone 视图 ---------------- */
+
+/* zone 描述（新增）：与 profile 的 description 对称。 */
+DEFPY_YANG(laguard_zone_desc, laguard_zone_desc_cmd,
+	   "description LINE$desc",
+	   "Description\n" "Text\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	nb_cli_enqueue_change(vty, "./description", NB_OP_MODIFY, desc);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(no_laguard_zone_desc, no_laguard_zone_desc_cmd,
+	   "no description",
+	   NO_STR "Description\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	nb_cli_enqueue_change(vty, "./description", NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(laguard_zone_priority, laguard_zone_priority_cmd,
+	   "priority (1-100)$prio",
+	   "Zone priority\n" "1-100, larger is more trusted\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+	char buf[8];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	snprintf(buf, sizeof(buf), "%u", prio);
+	nb_cli_enqueue_change(vty, "./priority", NB_OP_MODIFY, buf);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(laguard_zone_add_if, laguard_zone_add_if_cmd,
+	   "add interface IFNAME$ifname",
+	   "Add interface to zone\n" "Interface\n" "Interface name\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+
+	/* 接口必须存在（校验放在 CLI，mgmtd 不一定有接口列表）。 */
+	if (!if_lookup_by_name(ifname, VRF_DEFAULT)) {
+		vty_out(vty, "%% Interface %s does not exist\n", ifname);
 		return CMD_WARNING;
 	}
+	snprintf(xpath, sizeof(xpath), "./interface[.='%s']", ifname);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	return laguard_commit(vty, NULL);
+}
 
+DEFPY_YANG(no_laguard_zone_add_if, no_laguard_zone_add_if_cmd,
+	   "no add interface IFNAME$ifname",
+	   NO_STR "Add interface to zone\n" "Interface\n"
+	   "Interface name\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	snprintf(xpath, sizeof(xpath), "./interface[.='%s']", ifname);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(laguard_zone_bind_profile, laguard_zone_bind_profile_cmd,
+	   "bind profile WORD$pname",
+	   "Bind\n" "Security profile\n" "Profile name\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+
+	/* profile 必须存在，否则 HSL 侧会静默失败。 */
 	{
-		char ctx[48];
+		char px[XPATH_MAXLEN];
 
-		snprintf(ctx, sizeof(ctx), LAGUARD_CTX_ZONE_PREFIX "%s", name);
-		VTY_PUSH_XPATH(LAGUARD_ZONE_NODE, ctx);
-	}
-	return CMD_SUCCESS;
-}
-
-/* ---------------- profile 视图内的命令 ---------------- */
-
-DEFPY(laguard_profile_desc, laguard_profile_desc_cmd,
-      "description LINE$desc",
-      "Description\n"
-      "Text\n")
-{
-	const char *pname = laguard_ctx_name(vty, LAGUARD_CTX_PROFILE_PREFIX);
-
-	if (!pname)
-		return CMD_WARNING;
-	zebra_laguard_profile_set(pname, desc);
-	return CMD_SUCCESS;
-}
-
-/*
- * malformed 检查定义。
- *
- *   malformed <type> enable action <act>
- *   malformed <type> disable
- *
- * <type> 为组名（land/teardrop/smurf/...），<act> 为动作名。
- * "log" 是 "alert" 的别名：action drop log 等价于 action drop+alert。
- */
-DEFPY(laguard_malformed_set, laguard_malformed_set_cmd,
-      "[no$no] malformed WORD$type [enable$en] [action WORD$act] [log$log]",
-      NO_STR
-      "Malformed packet check\n"
-      "Check type (land|land-port|ping-of-death|jumbo|smurf|fraggle|"
-      "teardrop|frag-anomaly|icmp)\n"
-      "Enable\n"
-      "Action\n"
-      "Action name (none|drop|forward-to-cpu|copy-to-cpu|alert|drop+alert|"
-      "copy+alert)\n"
-      "Log matches (alias for alert)\n")
-{
-	const char *pname = laguard_ctx_name(vty, LAGUARD_CTX_PROFILE_PREFIX);
-	int mal = zebra_laguard_mal_from_name(type);
-	int action = ZEBRA_LAGUARD_ACT_DROP_ALERT;
-	bool enabled = true;
-	int rv;
-
-	if (!pname)
-		return CMD_WARNING;
-	if (mal < 0) {
-		vty_out(vty, "%% Unknown malformed type '%s'\n", type);
-		return CMD_WARNING;
-	}
-	if (no) {
-		rv = zebra_laguard_profile_del_malformed(pname, mal);
-	} else {
-		if (act) {
-			if (!strcmp(act, "none"))
-				action = ZEBRA_LAGUARD_ACT_NONE;
-			else if (!strcmp(act, "drop"))
-				action = ZEBRA_LAGUARD_ACT_DROP;
-			else if (!strcmp(act, "forward-to-cpu"))
-				action = ZEBRA_LAGUARD_ACT_FORWARD_TO_CPU;
-			else if (!strcmp(act, "copy-to-cpu"))
-				action = ZEBRA_LAGUARD_ACT_COPY_TO_CPU;
-			else if (!strcmp(act, "alert"))
-				action = ZEBRA_LAGUARD_ACT_ALERT;
-			else if (!strcmp(act, "drop+alert")
-				 || !strcmp(act, "drop+log"))
-				action = ZEBRA_LAGUARD_ACT_DROP_ALERT;
-			else if (!strcmp(act, "copy+alert")
-				 || !strcmp(act, "copy+log"))
-				action = ZEBRA_LAGUARD_ACT_COPY_ALERT;
-			else {
-				vty_out(vty, "%% Unknown action '%s'\n", act);
-				return CMD_WARNING;
-			}
+		snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
+		if (!laguard_dnode_exists(vty, px)) {
+			vty_out(vty, "%% Profile %s does not exist\n", pname);
+			return CMD_WARNING;
 		}
-		/* "log" 关键字：把动作补上 ALERT（drop -> drop+alert） */
-		if (log) {
-			if (action == ZEBRA_LAGUARD_ACT_DROP)
-				action = ZEBRA_LAGUARD_ACT_DROP_ALERT;
-			else if (action == ZEBRA_LAGUARD_ACT_COPY_TO_CPU)
-				action = ZEBRA_LAGUARD_ACT_COPY_ALERT;
-			else if (action == ZEBRA_LAGUARD_ACT_NONE)
-				action = ZEBRA_LAGUARD_ACT_ALERT;
-		}
-		if (en)
-			enabled = true;
-		rv = zebra_laguard_profile_set_malformed(pname, mal, enabled,
-							 action);
 	}
 
-	if (rv) {
-		vty_out(vty, "%% %s malformed %s failed: %s\n",
-			no ? "Remove" : "Set", type, strerror(-rv));
-		return CMD_WARNING;
-	}
-	return CMD_SUCCESS;
+	nb_cli_enqueue_change(vty, "./profile", NB_OP_MODIFY, pname);
+	return laguard_commit(vty, NULL);
 }
 
-DEFPY(no_firewall_profile, no_firewall_profile_cmd,
-      "no firewall profile WORD$name",
-      NO_STR FIREWALL_STR
-      "Security profile\n"
-      "Profile name\n")
+DEFPY_YANG(no_laguard_zone_bind_profile, no_laguard_zone_bind_profile_cmd,
+	   "no bind profile",
+	   NO_STR "Bind\n" "Security profile\n")
 {
-	int rv = zebra_laguard_profile_del(name);
-
-	if (rv) {
-		vty_out(vty, "%% Delete profile %s failed: %s\n", name,
-			strerror(-rv));
-		return CMD_WARNING;
-	}
-	return CMD_SUCCESS;
-}
-
-/* ---------------- zone 视图内的命令 ---------------- */
-
-DEFPY(laguard_zone_priority, laguard_zone_priority_cmd,
-      "priority (1-100)$prio",
-      "Zone priority\n"
-      "1-100, larger is more trusted\n")
-{
-	const char *zname = laguard_ctx_name(vty, LAGUARD_CTX_ZONE_PREFIX);
-	struct zebra_laguard_zone_row row;
-	int rv;
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
 
 	if (!zname)
 		return CMD_WARNING;
-	zebra_laguard_zone_get(zname, &row);
-	rv = zebra_laguard_zone_set(zname, (int)prio,
-				    row.profile[0] ? row.profile : NULL);
-	if (rv) {
-		vty_out(vty, "%% Set priority failed: %s\n", strerror(-rv));
-		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	nb_cli_enqueue_change(vty, "./profile", NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+DEFPY_YANG(no_firewall_zone, no_firewall_zone_cmd,
+	   "no firewall zone WORD$name",
+	   NO_STR FIREWALL_STR "Security zone\n" "Zone name\n")
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath), LAG_XP_ZONE, name);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+/* ---------------- global ---------------- */
+
+/* 统一的 global 修改：在当前全局节点上改一个叶子。 */
+static int laguard_global_set(struct vty *vty, const char *leaf,
+			      const char *value)
+{
+	char path[64];
+
+	snprintf(path, sizeof(path), "./%s", leaf);
+	nb_cli_enqueue_change(vty, path, NB_OP_MODIFY, value);
+	return laguard_commit(vty, LAG_XP_GLOBAL);
+}
+
+DEFPY_YANG(fwg_hold, fwg_hold_cmd,
+	   "firewall laguard global hold-time (10-60000)$hold",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Fragment group hold time\n" "Milliseconds\n")
+{
+	char buf[16];
+
+	snprintf(buf, sizeof(buf), "%u", hold);
+	return laguard_global_set(vty, "hold-time", buf);
+}
+
+DEFPY_YANG(fwg_tomb, fwg_tomb_cmd,
+	   "firewall laguard global tombstone-time (0-600000)$tomb",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Blocked group lifetime\n" "Milliseconds\n")
+{
+	char buf[16];
+
+	snprintf(buf, sizeof(buf), "%u", tomb);
+	return laguard_global_set(vty, "tombstone-time", buf);
+}
+
+DEFPY_YANG(fwg_groups, fwg_groups_cmd,
+	   "firewall laguard global max-groups (16-65536)$groups",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Maximum fragment groups\n" "Count\n")
+{
+	char buf[16];
+
+	snprintf(buf, sizeof(buf), "%u", groups);
+	return laguard_global_set(vty, "max-groups", buf);
+}
+
+DEFPY_YANG(fwg_frag, fwg_frag_cmd,
+	   "firewall laguard global max-frag-per-group (2-1024)$frag",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Maximum fragments per group\n" "Count\n")
+{
+	char buf[16];
+
+	snprintf(buf, sizeof(buf), "%u", frag);
+	return laguard_global_set(vty, "max-frag-per-group", buf);
+}
+
+DEFPY_YANG(fwg_mtu, fwg_mtu_cmd,
+	   "firewall laguard global mtu-limit (68-65535)$mtu",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Oversize threshold\n" "Bytes\n")
+{
+	char buf[16];
+
+	snprintf(buf, sizeof(buf), "%u", mtu);
+	return laguard_global_set(vty, "mtu-limit", buf);
+}
+
+/* alert 是 presence 容器：enable 创建，disable 删除。 */
+DEFPY_YANG(fwg_alert, fwg_alert_cmd,
+	   "firewall laguard global alert <enable|disable>$state",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Alert generation\n" "Enable alerts\n" "Disable alerts\n")
+{
+	if (!strcmp(state, "enable")) {
+		if (!laguard_dnode_exists(vty, LAG_XP_GLOBAL "/alert"))
+			nb_cli_enqueue_change(vty, "./alert", NB_OP_CREATE,
+					      NULL);
+		return laguard_commit(vty, LAG_XP_GLOBAL);
 	}
-	return CMD_SUCCESS;
+	nb_cli_enqueue_change(vty, "./alert", NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, LAG_XP_GLOBAL);
 }
 
-DEFPY(laguard_zone_add_if, laguard_zone_add_if_cmd,
-      "[no$no] add interface IFNAME$ifname",
-      NO_STR
-      "Add interface to zone\n"
-      "Interface\n"
-      "Interface name\n")
+DEFPY_YANG(fwg_thr, fwg_thr_cmd,
+	   "firewall laguard global alert-threshold (1-3600)$thr",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Alert suppression window\n" "Seconds\n")
 {
-	const char *zname = laguard_ctx_name(vty, LAGUARD_CTX_ZONE_PREFIX);
-	int rv;
+	char buf[16];
 
-	if (!zname)
-		return CMD_WARNING;
-	rv = no ? zebra_laguard_zone_del_if(zname, ifname)
-		    : zebra_laguard_zone_add_if(zname, ifname);
-
-	if (rv) {
-		vty_out(vty, "%% %s interface %s %s: %s\n",
-			no ? "Remove" : "Add", ifname,
-			no ? "from zone" : "to zone", strerror(-rv));
-		return CMD_WARNING;
-	}
-	return CMD_SUCCESS;
+	/* 阈值挂在 presence 容器下，未开启告警时先建立容器。 */
+	if (!laguard_dnode_exists(vty, LAG_XP_GLOBAL "/alert"))
+		nb_cli_enqueue_change(vty, "./alert", NB_OP_CREATE, NULL);
+	snprintf(buf, sizeof(buf), "%u", thr);
+	nb_cli_enqueue_change(vty, "./alert/threshold", NB_OP_MODIFY, buf);
+	return laguard_commit(vty, LAG_XP_GLOBAL);
 }
 
-DEFPY(laguard_zone_bind_profile, laguard_zone_bind_profile_cmd,
-      "bind profile WORD$pname",
-      "Bind\n"
-      "Security profile\n"
-      "Profile name\n")
+DEFPY_YANG(fwg_punt, fwg_punt_cmd,
+	   "firewall laguard global punt <drop|socket>$mode",
+	   FIREWALL_STR "Laguard\n" "Global parameters\n"
+	   "Punt copy handling\n" "Drop copies\n"
+	   "Send copies to socket (reserved)\n")
 {
-	const char *zname = laguard_ctx_name(vty, LAGUARD_CTX_ZONE_PREFIX);
-	struct zebra_laguard_zone_row row;
-	int rv;
-
-	if (!zname)
-		return CMD_WARNING;
-	zebra_laguard_zone_get(zname, &row);
-	rv = zebra_laguard_zone_set(zname, row.priority, pname);
-	if (rv) {
-		vty_out(vty, "%% Bind profile failed: %s\n", strerror(-rv));
-		return CMD_WARNING;
-	}
-	return CMD_SUCCESS;
+	if (!laguard_dnode_exists(vty, LAG_XP_GLOBAL "/punt"))
+		nb_cli_enqueue_change(vty, "./punt", NB_OP_CREATE, NULL);
+	nb_cli_enqueue_change(vty, "./punt/mode", NB_OP_MODIFY, mode);
+	return laguard_commit(vty, LAG_XP_GLOBAL);
 }
 
-/*
- * no bind profile：解绑当前 zone 的 profile。
- *
- * 说明：不写成 "[no$no] bind profile WORD"，因为 WORD 是必选的，
- * "no bind profile"（不带名字）无法匹配。
- */
-DEFPY(laguard_zone_unbind_profile, laguard_zone_unbind_profile_cmd,
-      "no bind profile",
-      NO_STR
-      "Bind\n"
-      "Security profile\n")
+DEFPY_YANG(no_firewall_laguard_global, no_firewall_laguard_global_cmd,
+	   "no firewall laguard global",
+	   NO_STR FIREWALL_STR "Laguard\n" "Global parameters\n")
 {
-	const char *zname = laguard_ctx_name(vty, LAGUARD_CTX_ZONE_PREFIX);
-	struct zebra_laguard_zone_row row;
-	int rv;
-
-	if (!zname)
-		return CMD_WARNING;
-	(void)row;
-	rv = zebra_laguard_zone_unbind_profile(zname);
-	if (rv) {
-		vty_out(vty, "%% Unbind profile failed: %s\n", strerror(-rv));
-		return CMD_WARNING;
-	}
-	return CMD_SUCCESS;
-}
-
-DEFPY(no_firewall_zone, no_firewall_zone_cmd,
-      "no firewall zone WORD$name",
-      NO_STR FIREWALL_STR
-      "Security zone\n"
-      "Zone name\n")
-{
-	int rv = zebra_laguard_zone_del(name);
-
-	if (rv) {
-		vty_out(vty, "%% Delete zone %s failed: %s\n", name,
-			strerror(-rv));
-		return CMD_WARNING;
-	}
-	return CMD_SUCCESS;
-}
-
-/* ---------------- 全局参数 ---------------- */
-
-/*
- * 全局参数：拆成独立命令，避免 clippy 对含空格替代项的限制，
- * 同时让 ? 提示更清晰。
- */
-DEFPY(fwg_hold, fwg_hold_cmd,
-      "firewall laguard global hold-time (10-60000)$hold",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Fragment group hold time\n" "Milliseconds (10-60000)\n")
-{
-	struct zebra_laguard_global g;
-
-	zebra_laguard_global_get(&g);
-	g.hold_ms = (uint32_t)hold;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_tomb, fwg_tomb_cmd,
-      "firewall laguard global tombstone-time (0-600000)$tomb",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Blocked group lifetime\n" "Milliseconds (0-600000)\n")
-{
-	struct zebra_laguard_global g;
-
-	zebra_laguard_global_get(&g);
-	g.tombstone_ms = (uint32_t)tomb;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_groups, fwg_groups_cmd,
-      "firewall laguard global max-groups (16-65536)$groups",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Maximum fragment groups\n" "Count (16-65536)\n")
-{
-	struct zebra_laguard_global g;
-
-	zebra_laguard_global_get(&g);
-	g.max_groups = (uint32_t)groups;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_frag, fwg_frag_cmd,
-      "firewall laguard global max-frag-per-group (2-1024)$frag",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Maximum fragments per group\n" "Count (2-1024)\n")
-{
-	struct zebra_laguard_global g;
-
-	zebra_laguard_global_get(&g);
-	g.max_frag_per_group = (uint32_t)frag;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_mtu, fwg_mtu_cmd,
-      "firewall laguard global mtu-limit (68-65535)$mtu",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Oversize threshold\n" "Bytes (68-65535)\n")
-{
-	struct zebra_laguard_global g;
-
-	zebra_laguard_global_get(&g);
-	g.mtu_limit = (uint32_t)mtu;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_alert, fwg_alert_cmd,
-      "firewall laguard global alert WORD$alert",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Alert generation\n" "enable or disable\n")
-{
-	struct zebra_laguard_global g;
-
-	if (strcmp(alert, "enable") && strcmp(alert, "disable")) {
-		vty_out(vty, "%% alert must be enable or disable\n");
-		return CMD_WARNING;
-	}
-	zebra_laguard_global_get(&g);
-	g.alert_enable = strcmp(alert, "enable") ? 0 : 1;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_thr, fwg_thr_cmd,
-      "firewall laguard global alert-threshold (1-3600)$thr",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Alert suppression window\n" "Seconds (1-3600)\n")
-{
-	struct zebra_laguard_global g;
-
-	zebra_laguard_global_get(&g);
-	g.alert_threshold = (uint32_t)thr;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(fwg_punt, fwg_punt_cmd,
-      "firewall laguard global punt WORD$punt",
-      FIREWALL_STR "Laguard\n" "Global parameters\n"
-      "Punt copy handling\n" "drop or socket (socket reserved)\n")
-{
-	struct zebra_laguard_global g;
-
-	if (strcmp(punt, "drop") && strcmp(punt, "socket")) {
-		vty_out(vty, "%% punt must be drop or socket\n");
-		return CMD_WARNING;
-	}
-	zebra_laguard_global_get(&g);
-	g.punt_mode = strcmp(punt, "socket") ? 0 : 1;
-	return zebra_laguard_global_set(&g) ? CMD_WARNING : CMD_SUCCESS;
-}
-
-DEFPY(no_firewall_laguard_global, no_firewall_laguard_global_cmd,
-      "no firewall laguard global",
-      NO_STR FIREWALL_STR "Laguard\n" "Global parameters\n")
-{
-	struct zebra_laguard_global g;
-
-	memset(&g, 0, sizeof(g));
-	g.hold_ms = 200;
-	g.tombstone_ms = 2000;
-	g.max_groups = 2048;
-	g.max_frag_per_group = 32;
-	g.mtu_limit = 9000;
-	g.alert_enable = 0;
-	g.alert_threshold = 5;
-	g.punt_mode = 0;
-	zebra_laguard_global_set(&g);
-	return CMD_SUCCESS;
+	nb_cli_enqueue_change(vty, LAG_XP_GLOBAL, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
 }
 
 /* ---------------- show ---------------- */
@@ -505,27 +605,14 @@ DEFPY(show_firewall_profile, show_firewall_profile_cmd,
 		for (mal = 0; mal < ZEBRA_LAGUARD_MAL_MAX; mal++) {
 			uint8_t en = 0;
 			uint32_t act = 0;
-			char abuf[64] = "-";
-			int b;
 
 			if (zebra_laguard_profile_malformed_get(name, mal, &en,
 								&act))
 				continue;
-			b = 0;
-			if (act & 0x1)
-				b += snprintf(abuf + b, sizeof(abuf) - b, "drop");
-			if (act & 0x4)
-				b += snprintf(abuf + b, sizeof(abuf) - b,
-					      "%scopy-to-cpu", b ? "+" : "");
-			if (act & 0x2)
-				b += snprintf(abuf + b, sizeof(abuf) - b,
-					      "%sforward-to-cpu", b ? "+" : "");
-			if (act & 0x8)
-				b += snprintf(abuf + b, sizeof(abuf) - b,
-					      "%salert", b ? "+" : "");
 			vty_out(vty, "  %-16s %-8s %s\n",
 				zebra_laguard_mal_name(mal), en ? "yes" : "no",
-				b ? abuf : "-");
+				en ? zebra_laguard_action_to_nb((uint16_t)act)
+				   : "-");
 		}
 		return CMD_SUCCESS;
 	}
@@ -558,6 +645,7 @@ DEFPY(show_firewall_zone, show_firewall_zone_cmd,
 		}
 		vty_out(vty, "Zone: %s   Priority: %u   Profile: %s\n",
 			r.name, r.priority, r.profile[0] ? r.profile : "-");
+		vty_out(vty, "Description: %s\n", r.desc[0] ? r.desc : "-");
 		vty_out(vty, "Interfaces (%u):\n", r.if_count);
 		for (j = 0; j < r.if_count && j < 64; j++)
 			vty_out(vty, "  %s\n", r.interfaces[j]);
@@ -565,17 +653,18 @@ DEFPY(show_firewall_zone, show_firewall_zone_cmd,
 	}
 
 	zebra_laguard_zone_dump(rows, &n);
-	vty_out(vty, "%-16s %-10s %-20s %s\n", "Zone", "Priority", "Profile",
-		"Interfaces");
+	vty_out(vty, "%-14s %-9s %-16s %-20s %s\n", "Zone", "Priority",
+		"Profile", "Interfaces", "Description");
 	for (i = 0; i < n; i++) {
 		int j;
 
-		vty_out(vty, "%-16s %-10u %-20s ", rows[i].name,
+		vty_out(vty, "%-14s %-9u %-16s ", rows[i].name,
 			rows[i].priority,
 			rows[i].profile[0] ? rows[i].profile : "-");
 		for (j = 0; j < rows[i].if_count && j < 64; j++)
 			vty_out(vty, "%s ", rows[i].interfaces[j]);
-		vty_out(vty, "\n");
+		vty_out(vty, "   %s\n",
+			rows[i].desc[0] ? rows[i].desc : "-");
 	}
 	if (!n)
 		vty_out(vty, "No security zone configured.\n");
@@ -631,15 +720,30 @@ DEFPY(show_firewall_laguard, show_firewall_laguard_cmd,
 		size_t n = 0, i;
 
 		zebra_laguard_alert_drain(rows, &n);
-		vty_out(vty, "%-10s %-14s %-16s %-10s %s\n", "Time",
-			"Zone", "Attack", "Interface", "Source");
-		for (i = 0; i < n; i++)
-			vty_out(vty, "%-10.0f %-14s %-16s %-10s %u.%u.%u.%u\n",
+		vty_out(vty, "%-10s %-10s %-16s %-10s %-22s %s\n", "Time",
+			"Zone", "Attack", "Interface", "Source", "Destination");
+		for (i = 0; i < n; i++) {
+			char sbuf[INET6_ADDRSTRLEN] = "-";
+			char dbuf[INET6_ADDRSTRLEN] = "-";
+
+			/* af: 0=IPv4 1=IPv6（与插件 laguard_attack af 定义一致） */
+			if (rows[i].af == 0) {
+				inet_ntop(AF_INET, rows[i].src, sbuf,
+					  sizeof(sbuf));
+				inet_ntop(AF_INET, rows[i].dst, dbuf,
+					  sizeof(dbuf));
+			} else {
+				inet_ntop(AF_INET6, rows[i].src, sbuf,
+					  sizeof(sbuf));
+				inet_ntop(AF_INET6, rows[i].dst, dbuf,
+					  sizeof(dbuf));
+			}
+			vty_out(vty,
+				"%-10.0f %-10s %-16s %-10s %-22s %s\n",
 				rows[i].ts, rows[i].zone,
 				zebra_laguard_mal_name(rows[i].attack),
-				rows[i].ifname, rows[i].src[0],
-				rows[i].src[1], rows[i].src[2],
-				rows[i].src[3]);
+				rows[i].ifname, sbuf, dbuf);
+		}
 		if (!n)
 			vty_out(vty, "No alerts.\n");
 		return CMD_SUCCESS;
@@ -689,37 +793,15 @@ int laguard_cli_config_write(struct vty *vty)
 		for (mal = 0; mal < ZEBRA_LAGUARD_MAL_MAX; mal++) {
 			uint8_t en = 0;
 			uint32_t act = 0;
-			const char *an = NULL;
+			const char *an;
 
 			if (zebra_laguard_profile_malformed_get(prows[i].name,
 								mal, &en, &act))
 				continue;
 			if (!en)
 				continue;
-			switch (act) {
-			case 0x1:
-				an = "drop";
-				break;
-			case 0x9:
-				an = "drop+alert";
-				break;
-			case 0x5:
-				an = "copy-to-cpu";
-				break;
-			case 0xd:
-				an = "copy+alert";
-				break;
-			case 0x8:
-				an = "alert";
-				break;
-			case 0x2:
-				an = "forward-to-cpu";
-				break;
-			default:
-				an = "none";
-				break;
-			}
-			vty_out(vty, " malformed %s enable action %s\n",
+			an = zebra_laguard_action_to_nb((uint16_t)act);
+			vty_out(vty, " malformed %s action %s\n",
 				zebra_laguard_mal_name(mal), an);
 			written = 1;
 		}
@@ -732,6 +814,8 @@ int laguard_cli_config_write(struct vty *vty)
 		int j;
 
 		vty_out(vty, "firewall zone %s\n", zrows[i].name);
+		if (zrows[i].desc[0])
+			vty_out(vty, " description %s\n", zrows[i].desc);
 		vty_out(vty, " priority %u\n", zrows[i].priority);
 		for (j = 0; j < zrows[i].if_count && j < 64; j++)
 			vty_out(vty, " add interface %s\n",
@@ -787,14 +871,21 @@ void laguard_cli_init(void)
 
 	/* profile 视图 */
 	install_element(LAGUARD_PROFILE_NODE, &laguard_profile_desc_cmd);
+	install_element(LAGUARD_PROFILE_NODE, &no_laguard_profile_desc_cmd);
 	install_element(LAGUARD_PROFILE_NODE, &laguard_malformed_set_cmd);
+	install_element(LAGUARD_PROFILE_NODE, &laguard_malformed_set2_cmd);
+	install_element(LAGUARD_PROFILE_NODE, &no_laguard_malformed_cmd);
+	install_element(LAGUARD_PROFILE_NODE, &no_laguard_malformed2_cmd);
 	install_default(LAGUARD_PROFILE_NODE);
 
 	/* zone 视图 */
+	install_element(LAGUARD_ZONE_NODE, &laguard_zone_desc_cmd);
+	install_element(LAGUARD_ZONE_NODE, &no_laguard_zone_desc_cmd);
 	install_element(LAGUARD_ZONE_NODE, &laguard_zone_priority_cmd);
 	install_element(LAGUARD_ZONE_NODE, &laguard_zone_add_if_cmd);
+	install_element(LAGUARD_ZONE_NODE, &no_laguard_zone_add_if_cmd);
 	install_element(LAGUARD_ZONE_NODE, &laguard_zone_bind_profile_cmd);
-	install_element(LAGUARD_ZONE_NODE, &laguard_zone_unbind_profile_cmd);
+	install_element(LAGUARD_ZONE_NODE, &no_laguard_zone_bind_profile_cmd);
 	install_default(LAGUARD_ZONE_NODE);
 
 	/* show */

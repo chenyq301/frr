@@ -91,6 +91,7 @@ struct hsl_laguard_profile {
 struct hsl_laguard_zone {
 	bool used;
 	char name[HSL_LAGUARD_NAME_LEN];
+	char desc[HSL_LAGUARD_DESC_LEN];
 	uint16_t priority;
 	/* 接口用名字标识：SDK 以 ifname 定位 VPP 接口最可靠，
 	 * 不依赖 Linux ifindex 与 VPP sw_if_index 的映射。 */
@@ -187,6 +188,8 @@ int hsl_laguard_zone_delete(const char *name);
 int hsl_laguard_zone_find(const char *name);
 const char *hsl_laguard_zone_name(int idx);
 int hsl_laguard_zone_set_priority(int idx, uint16_t prio);
+/* 设置 zone 描述（zone 视图下的 description 命令）。 */
+int hsl_laguard_zone_set_desc(int idx, const char *desc);
 int hsl_laguard_zone_add_if(int idx, const char *ifname);
 int hsl_laguard_zone_del_if(int idx, const char *ifname);
 int hsl_laguard_zone_bind_profile(int idx, const char *profile);

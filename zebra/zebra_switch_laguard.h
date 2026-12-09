@@ -75,6 +75,8 @@ int zebra_laguard_profile_del_malformed(const char *name, int mal);
 /* ---------------- zone ---------------- */
 int zebra_laguard_zone_set(const char *name, int priority,
 			   const char *profile);
+/* 设置 zone 描述。 */
+int zebra_laguard_zone_set_desc(const char *name, const char *desc);
 int zebra_laguard_zone_del(const char *name);
 int zebra_laguard_zone_add_if(const char *zone, const char *ifname);
 int zebra_laguard_zone_del_if(const char *zone, const char *ifname);
@@ -105,6 +107,7 @@ struct zebra_laguard_profile_row {
 
 struct zebra_laguard_zone_row {
 	char name[32];
+	char desc[64];
 	uint16_t priority;
 	char profile[32];
 	uint16_t if_count;

@@ -12,6 +12,7 @@
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch_policy.h"
+#include "zebra/zebra_switch_laguard_nb.h"
 
 const char *features[] = {
 #if HAVE_BFDD == 0
@@ -1638,6 +1639,134 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.cbs = {
 				.create = lib_interface_zebra_switchport_trunk_allow_vlan_create,
 				.destroy = lib_interface_zebra_switchport_trunk_allow_vlan_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/hold-time",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_hold_time_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/tombstone-time",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_tombstone_time_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/max-groups",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_max_groups_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/max-frag-per-group",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_max_frag_per_group_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/mtu-limit",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_mtu_limit_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/alert",
+			.cbs = {
+				.create = zebra_laguard_nb_global_alert_create,
+				.destroy = zebra_laguard_nb_global_alert_destroy,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/alert/threshold",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_alert_threshold_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/global/punt/mode",
+			.cbs = {
+				.modify = zebra_laguard_nb_global_punt_mode_modify,
+				.apply_finish = zebra_laguard_nb_global_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/profile",
+			.cbs = {
+				.create = zebra_laguard_nb_profile_create,
+				.destroy = zebra_laguard_nb_profile_destroy,
+				.apply_finish = zebra_laguard_nb_profile_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/profile/description",
+			.cbs = {
+				.modify = zebra_laguard_nb_profile_description_modify,
+				.destroy = zebra_laguard_nb_profile_description_destroy,
+				.apply_finish = zebra_laguard_nb_profile_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/profile/malformed",
+			.cbs = {
+				.create = zebra_laguard_nb_profile_malformed_create,
+				.destroy = zebra_laguard_nb_profile_malformed_destroy,
+				.apply_finish = zebra_laguard_nb_profile_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/profile/malformed/action",
+			.cbs = {
+				.modify = zebra_laguard_nb_profile_malformed_action_modify,
+				.apply_finish = zebra_laguard_nb_profile_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/zone",
+			.cbs = {
+				.create = zebra_laguard_nb_zone_create,
+				.destroy = zebra_laguard_nb_zone_destroy,
+				.apply_finish = zebra_laguard_nb_zone_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/zone/description",
+			.cbs = {
+				.modify = zebra_laguard_nb_zone_description_modify,
+				.destroy = zebra_laguard_nb_zone_description_destroy,
+				.apply_finish = zebra_laguard_nb_zone_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/zone/priority",
+			.cbs = {
+				.modify = zebra_laguard_nb_zone_priority_modify,
+				.apply_finish = zebra_laguard_nb_zone_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/zone/profile",
+			.cbs = {
+				.modify = zebra_laguard_nb_zone_profile_modify,
+				.destroy = zebra_laguard_nb_zone_profile_destroy,
+				.apply_finish = zebra_laguard_nb_zone_apply_finish,
+			}
+		},
+		{
+			.xpath = "/frr-zebra:zebra/switch/laguard/zone/interface",
+			.cbs = {
+				.create = zebra_laguard_nb_zone_interface_create,
+				.destroy = zebra_laguard_nb_zone_interface_destroy,
+				.move = zebra_laguard_nb_zone_interface_move,
+				.apply_finish = zebra_laguard_nb_zone_apply_finish,
 			}
 		},
 		{

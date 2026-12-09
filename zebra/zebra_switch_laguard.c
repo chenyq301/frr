@@ -201,6 +201,19 @@ int zebra_laguard_zone_set(const char *name, int priority,
 	return rv;
 }
 
+int zebra_laguard_zone_set_desc(const char *name, const char *desc)
+{
+	int idx = hsl_laguard_zone_find(name);
+	int rv;
+
+	if (idx < 0)
+		return -ENODEV;
+	rv = laguard_hsl_errno(hsl_laguard_zone_set_desc(idx, desc));
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAGUARD, "zone %s description %s rv=%d",
+		      name, desc ? desc : "", rv);
+	return rv;
+}
+
 int zebra_laguard_zone_del(const char *name)
 {
 	int rv = laguard_hsl_errno(hsl_laguard_zone_delete(name));
@@ -357,6 +370,7 @@ int zebra_laguard_zone_dump(struct zebra_laguard_zone_row *rows, size_t *n)
 			continue;
 		memset(&rows[cnt], 0, sizeof(rows[cnt]));
 		snprintf(rows[cnt].name, sizeof(rows[cnt].name), "%s", z->name);
+		snprintf(rows[cnt].desc, sizeof(rows[cnt].desc), "%s", z->desc);
 		rows[cnt].priority = z->priority;
 		if (z->profile >= 0)
 			snprintf(rows[cnt].profile, sizeof(rows[cnt].profile),
@@ -382,6 +396,7 @@ int zebra_laguard_zone_get(const char *name, struct zebra_laguard_zone_row *row)
 	z = &hsl_laguard_m.zones[idx];
 	memset(row, 0, sizeof(*row));
 	snprintf(row->name, sizeof(row->name), "%s", z->name);
+	snprintf(row->desc, sizeof(row->desc), "%s", z->desc);
 	row->priority = z->priority;
 	if (z->profile >= 0)
 		snprintf(row->profile, sizeof(row->profile), "%s",

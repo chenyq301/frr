@@ -3682,6 +3682,7 @@ module frr-zebra {
           leaf probability { type uint8 { range "0..100"; } }
         }
       }
+
       }
 
       container mac-address-table {
@@ -3725,6 +3726,145 @@ module frr-zebra {
           }
         }
       }
+      container laguard {
+        description
+          "Classic attack (malformed packet) protection.";
+
+        container global {
+          description
+            "Global laguard parameters.";
+
+          leaf hold-time {
+            type uint32 { range "10..60000"; }
+            units "milliseconds";
+            default "200";
+            description "Fragment group hold time.";
+          }
+          leaf tombstone-time {
+            type uint32 { range "0..600000"; }
+            units "milliseconds";
+            default "2000";
+            description "Blocked group tombstone lifetime.";
+          }
+          leaf max-groups {
+            type uint32 { range "16..65536"; }
+            default "2048";
+            description "Maximum fragment groups per thread.";
+          }
+          leaf max-frag-per-group {
+            type uint32 { range "2..1024"; }
+            default "32";
+            description "Maximum fragments per group.";
+          }
+          leaf mtu-limit {
+            type uint32 { range "68..65535"; }
+            default "9000";
+            description "Oversize detection threshold.";
+          }
+          container alert {
+            presence "Enable alert generation.";
+            description
+              "Alert generation and suppression.";
+            leaf threshold {
+              type uint32 { range "1..3600"; }
+              units "seconds";
+              default "5";
+              description
+                "Suppression window per (attack, source).";
+            }
+          }
+          container punt {
+            description
+              "Punt copy handling.";
+            leaf mode {
+              type enumeration {
+                enum drop;
+                enum socket;
+              }
+              default "drop";
+              description
+                "Punt copy mode (socket is reserved for a later release).";
+            }
+          }
+        }
+
+        list profile {
+          key "name";
+          description
+            "Security profile: a reusable set of malformed checks.";
+
+          leaf name {
+            type string { length "1..31"; }
+            description "Profile name.";
+          }
+          leaf description {
+            type string { length "0..63"; }
+            description "Free-form description.";
+          }
+
+          list malformed {
+            key "type";
+            description
+              "One malformed check family.";
+
+            leaf type {
+              type enumeration {
+                enum land;
+                enum land-port;
+                enum ping-of-death;
+                enum jumbo;
+                enum smurf;
+                enum fraggle;
+                enum teardrop;
+                enum frag-anomaly;
+                enum icmp;
+              }
+              description "Malformed packet category.";
+            }
+            leaf action {
+              type enumeration {
+                enum drop;
+                enum alert;
+                enum drop-alert;
+              }
+              default "drop-alert";
+              description
+                "Action taken on hit.  drop-alert means drop and alert.";
+            }
+          }
+        }
+
+        list zone {
+          key "name";
+          description
+            "Security zone: a group of interfaces with a profile.";
+
+          leaf name {
+            type string { length "1..31"; }
+            description "Zone name.";
+          }
+          leaf description {
+            type string { length "0..63"; }
+            description "Free-form description.";
+          }
+          leaf priority {
+            type uint8 { range "1..100"; }
+            default "50";
+            description "Security priority, larger is more trusted.";
+          }
+          leaf profile {
+            type string { length "0..31"; }
+            description
+              "Bound profile name. Empty means nothing enabled.";
+          }
+          leaf-list interface {
+            type string { length "1..64"; }
+            ordered-by user;
+            description "Interfaces belonging to this zone.";
+          }
+        }
+      }
+
     }
 
     leaf workqueue-hold-timer {
