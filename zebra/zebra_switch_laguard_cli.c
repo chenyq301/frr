@@ -750,12 +750,55 @@ DEFPY(show_firewall_laguard, show_firewall_laguard_cmd,
 	}
 
 	if (stats) {
-		vty_out(vty, "Apply:  ok=%" PRIu64 " fail=%" PRIu64 "\n", ok,
-			fail);
-		vty_out(vty, "Alerts: seen=%" PRIu64 " suppressed=%" PRIu64
+		int a, sync_rv;
+		uint64_t tot_pkt = 0, tot_alert = 0;
+
+		vty_out(vty, "Global counters:\n");
+		vty_out(vty, "  Apply:   ok=%" PRIu64 "  fail=%" PRIu64 "\n",
+			ok, fail);
+		vty_out(vty, "  Alerts:  seen=%" PRIu64 " suppressed=%" PRIu64
 			    " dropped=%" PRIu64 "\n",
 			seen, supp, drop);
-		vty_out(vty, "Punt:   received=%" PRIu64 "\n", punt);
+		vty_out(vty, "  Punt:    received=%" PRIu64 "\n", punt);
+
+		/*
+		 * 按需从 VPP 拉取命中计数（零常驻开销）。
+		 * 失败时仍打印已有数据，并明确标注，避免误读为"全部为 0"。
+		 */
+		sync_rv = zebra_laguard_attack_stats_sync();
+		if (sync_rv)
+			vty_out(vty,
+				"  Note: plugin statistics unavailable (%s);"
+				" packet counters shown as last known values\n",
+				strerror(-sync_rv));
+
+		vty_out(vty, "\nPer-attack statistics (%d detection points):\n",
+			ZEBRA_LAGUARD_ATTACK_MAX);
+		vty_out(vty, "%-20s %-8s %-12s %-12s %s\n", "Attack",
+			"Enabled", "Action", "Packets", "Alerts");
+		for (a = 0; a < ZEBRA_LAGUARD_ATTACK_MAX; a++) {
+			struct zebra_laguard_attack_row r;
+			const char *act = "-";
+
+			if (zebra_laguard_attack_stats_get((uint8_t)a, &r))
+				continue;
+
+			if (r.enabled)
+				act = zebra_laguard_action_mask_name(r.actions);
+
+			vty_out(vty, "%-20s %-8s %-12s %-12" PRIu64 " %" PRIu64
+				    "\n",
+				zebra_laguard_attack_name(a),
+				r.enabled ? "yes" : "no", act, r.packets,
+				r.alerts);
+
+			tot_pkt += r.packets;
+			tot_alert += r.alerts;
+		}
+
+		vty_out(vty, "\nTotals: packets=%" PRIu64 "  alerts=%" PRIu64
+			    "\n",
+			tot_pkt, tot_alert);
 		return CMD_SUCCESS;
 	}
 

@@ -16,6 +16,9 @@
 
 struct hsl_laguard_main hsl_laguard_m;
 
+/* 前向声明：下发路径里会调用，实现位于文件后半部分。 */
+static void lag_recompute_attack_any(void);
+
 /*
  * malformed 组名 -> 展开的 SDK 原子攻击。
  *
@@ -164,6 +167,9 @@ void hsl_laguard_init(void)
 		m->zones[i].profile = -1;
 	for (i = 0; i < HSL_LAGUARD_MAX_IFS; i++)
 		m->ifs[i].zone = -1;
+	m->attack_enabled_any = 0;
+	memset(m->attack_actions_any, 0, sizeof(m->attack_actions_any));
+	memset(m->attack_alerts, 0, sizeof(m->attack_alerts));
 	m->inited = true;
 
 	HSL_LOG(HSL_DBG_LAGUARD, "ENTER %s: init", __func__);
@@ -454,10 +460,13 @@ static int lag_if_apply(const char *ifname, uint32_t want_mask,
 		}
 	}
 
-	if (rv == HSL_OK)
+	if (rv == HSL_OK) {
 		hsl_laguard_m.stats.apply_ok++;
-	else
+		/* 重新计算攻击使能聚合视图（任一接口下发即置位）。 */
+		lag_recompute_attack_any();
+	} else {
 		hsl_laguard_m.stats.apply_fail++;
+	}
 	return rv;
 }
 
@@ -856,6 +865,10 @@ void hsl_laguard_alert_add(const char *ifname, uint8_t attack, uint8_t af,
 
 	m->alert_tail = next;
 
+	/* 按攻击分类计数（只统计 HSL 真正收下的告警）。 */
+	if (attack < HSL_LAGUARD_ATTACK_MAX)
+		m->attack_alerts[attack]++;
+
 	HSL_LOG(HSL_DBG_LAGUARD | HSL_DBG_STATE,
 		"alert zone=%s atk=%s src=%u.%u.%u.%u if=%s",
 		a->zone, hsl_laguard_attack_name(attack), src[0], src[1],
@@ -878,6 +891,62 @@ void hsl_laguard_alert_clear(void)
 	hsl_laguard_m.alert_head = hsl_laguard_m.alert_tail = 0;
 	memset(lag_alert_dedup, 0, sizeof(lag_alert_dedup));
 	HSL_LOG(HSL_DBG_LAGUARD | HSL_DBG_STATE, "alert clear");
+}
+
+/* ---------------- 按攻击分类统计 ---------------- */
+
+/*
+ * 重新计算"哪些攻击至少在一个接口上使能"的聚合视图。
+ *
+ * 实现：遍历所有接口状态表的 applied_mask；同时记录每个攻击最近一次
+ * 下发的动作，供 CLI 展示。
+ */
+static void lag_recompute_attack_any(void)
+{
+	struct hsl_laguard_main *m = &hsl_laguard_m;
+	int i, a;
+
+	m->attack_enabled_any = 0;
+	for (i = 0; i < m->n_ifs; i++) {
+		struct hsl_laguard_if_state *st = &m->ifs[i];
+
+		if (!st->used)
+			continue;
+		for (a = 0; a < HSL_LAGUARD_ATTACK_MAX; a++)
+			if (st->applied_mask & (1u << a)) {
+				m->attack_enabled_any |= (1u << a);
+				m->attack_actions_any[a] = st->applied_actions[a];
+			}
+	}
+}
+
+void hsl_laguard_attack_alert_count(uint8_t attack)
+{
+	if (attack >= HSL_LAGUARD_ATTACK_MAX)
+		return;
+	hsl_laguard_m.attack_alerts[attack]++;
+}
+
+void hsl_laguard_attack_packets_set(uint8_t attack, uint64_t packets)
+{
+	if (attack >= HSL_LAGUARD_ATTACK_MAX)
+		return;
+	hsl_laguard_m.stats.attack[attack].packets = packets;
+}
+
+int hsl_laguard_attack_stats_get(uint8_t attack,
+				 struct hsl_laguard_attack_stats *out)
+{
+	struct hsl_laguard_main *m = &hsl_laguard_m;
+
+	if (!out || attack >= HSL_LAGUARD_ATTACK_MAX)
+		return HSL_ERR_INVAL;
+
+	out->packets = m->stats.attack[attack].packets;
+	out->alerts = m->attack_alerts[attack];
+	out->enabled = !!(m->attack_enabled_any & (1u << attack));
+	out->actions = m->attack_actions_any[attack];
+	return HSL_OK;
 }
 
 /* ---------------- 全局 / 统计 ---------------- */
@@ -905,4 +974,6 @@ void hsl_laguard_stats_get(struct hsl_laguard_stats *out)
 void hsl_laguard_stats_reset(void)
 {
 	memset(&hsl_laguard_m.stats, 0, sizeof(hsl_laguard_m.stats));
+	memset(hsl_laguard_m.attack_alerts, 0,
+	       sizeof(hsl_laguard_m.attack_alerts));
 }

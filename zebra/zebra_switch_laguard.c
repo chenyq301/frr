@@ -492,7 +492,87 @@ void zebra_laguard_stats_get(uint64_t *apply_ok, uint64_t *apply_fail,
 		*punt_received = st.punt_received;
 }
 
+/* ---------------- 按攻击分类统计 ---------------- */
+
+/*
+ * 从 VPP 拉取全部检测点的命中计数并写入 HSL。
+ *
+ * 说明：
+ *   - 只在 show 之前调用，不注册常驻定时器；
+ *   - 插件计数是累加值，因此拉取结果可以直接覆盖 HSL 中的快照；
+ *   - 插件/SDK 不可用时返回错误，但不清零已有数据（避免误报"归零"）。
+ */
+int zebra_laguard_attack_stats_sync(void)
+{
+	uint64_t pkt[HSL_LAGUARD_ATTACK_MAX] = {0};
+	int rv, a;
+
+	/*
+	 * 先触发一次非阻塞告警轮询：
+	 * 插件的告警事件是异步到达的，若统计前不 poll，
+	 * 刚产生的告警还停留在 SDK 队列里，会表现为 alerts 偏小。
+	 */
+	hsl_sdk_ctc_laguard_alert_poll();
+
+	rv = hsl_sdk_ctc_laguard_attack_stats(pkt);
+	if (rv != HSL_OK) {
+		ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAGUARD,
+			      "attack stats sync failed rv=%d", rv);
+		return rv;
+	}
+
+	for (a = 0; a < HSL_LAGUARD_ATTACK_MAX; a++)
+		hsl_laguard_attack_packets_set((uint8_t)a, pkt[a]);
+
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAGUARD, "attack stats synced");
+	return 0;
+}
+
+int zebra_laguard_attack_stats_get(uint8_t attack,
+				   struct zebra_laguard_attack_row *out)
+{
+	struct hsl_laguard_attack_stats st;
+	int rv;
+
+	if (!out)
+		return -EINVAL;
+	rv = hsl_laguard_attack_stats_get(attack, &st);
+	if (rv)
+		return laguard_hsl_errno(rv);
+	out->packets = st.packets;
+	out->alerts = st.alerts;
+	out->enabled = st.enabled;
+	out->actions = st.actions;
+	return 0;
+}
+
 /* ---------------- 名称工具 ---------------- */
+
+/*
+ * HSL 动作位图 -> 可读名称。
+ *
+ * 说明：CLI 的 zebra_laguard_action_name() 接收的是 CLI 枚举，
+ * 而统计里的 actions 是 HSL 位图，两者不能混用。
+ */
+const char *zebra_laguard_action_mask_name(uint16_t mask)
+{
+	switch (mask) {
+	case 0:
+		return "count";
+	case HSL_LAGUARD_ACT_DROP:
+		return "drop";
+	case HSL_LAGUARD_ACT_ALERT:
+		return "alert";
+	case HSL_LAGUARD_ACT_DROP | HSL_LAGUARD_ACT_ALERT:
+		return "drop-alert";
+	case HSL_LAGUARD_ACT_FORWARD_TO_CPU:
+		return "forward-to-cpu";
+	case HSL_LAGUARD_ACT_COPY_TO_CPU:
+		return "copy-to-cpu";
+	default:
+		return "other";
+	}
+}
 
 const char *zebra_laguard_attack_name(int attack)
 {

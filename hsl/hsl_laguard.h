@@ -140,6 +140,26 @@ struct hsl_laguard_global {
 	uint32_t punt_max_rate;
 };
 
+/*
+ * 单类攻击的统计。
+ *
+ * 字段语义：
+ *   packets : 数据面命中该攻击的包数（来自 VPP 插件的累加计数器）；
+ *   alerts  : HSL **实际收下**的告警条数（已过去重与队列检查）；
+ *   enabled : 是否有任一接口当前使能了该攻击（聚合值）；
+ *   actions : 使能时的动作位图（取最近一次下发的值）。
+ *
+ * 注意：packets 与 alerts 不是一回事——
+ *   - 攻击动作为 drop 且未配 alert 时，packets 增长但 alerts 不变；
+ *   - 告警被去重/队列满丢弃时，不会计入 alerts。
+ */
+struct hsl_laguard_attack_stats {
+	uint64_t packets;
+	uint64_t alerts;
+	uint8_t enabled;
+	uint16_t actions;
+};
+
 /* 统计。 */
 struct hsl_laguard_stats {
 	uint64_t alerts_seen;
@@ -149,6 +169,9 @@ struct hsl_laguard_stats {
 	uint64_t punt_dropped;
 	uint64_t apply_ok;
 	uint64_t apply_fail;
+
+	/* 按攻击分类统计（27 个检测点）。 */
+	struct hsl_laguard_attack_stats attack[HSL_LAGUARD_ATTACK_MAX];
 };
 
 /* 主结构（单例）。 */
@@ -162,6 +185,12 @@ struct hsl_laguard_main {
 	struct hsl_laguard_alert alert_ring[HSL_LAGUARD_ALERT_RING];
 	uint16_t alert_head;
 	uint16_t alert_tail;
+	/* 攻击使能/动作的聚合视图：
+	 * 位 i = 至少有一个接口下发了攻击 i；actions_any 记录最近一次动作。 */
+	uint32_t attack_enabled_any;
+	uint16_t attack_actions_any[HSL_LAGUARD_ATTACK_MAX];
+	/* 告警计数（按攻击），与 stats.attack[].packets 分离维护。 */
+	uint64_t attack_alerts[HSL_LAGUARD_ATTACK_MAX];
 	bool inited;
 };
 
@@ -218,6 +247,16 @@ void hsl_laguard_alert_clear(void);
 int hsl_laguard_global_set(const struct hsl_laguard_global *g);
 void hsl_laguard_stats_get(struct hsl_laguard_stats *out);
 void hsl_laguard_stats_reset(void);
+
+/* ---------------- 按攻击分类统计 ---------------- */
+
+/* 告警被 HSL 收下时递增对应的 alerts 计数。 */
+void hsl_laguard_attack_alert_count(uint8_t attack);
+/* 写入某攻击的数据面命中包数（覆盖写，值来自 VPP）。 */
+void hsl_laguard_attack_packets_set(uint8_t attack, uint64_t packets);
+/* 读取单条攻击统计。 */
+int hsl_laguard_attack_stats_get(uint8_t attack,
+				 struct hsl_laguard_attack_stats *out);
 
 /* 类型/攻击名称工具（CLI 展示用）。 */
 const char *hsl_laguard_mal_name(int type);

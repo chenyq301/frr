@@ -146,10 +146,28 @@ void zebra_laguard_stats_get(uint64_t *apply_ok, uint64_t *apply_fail,
 			     uint64_t *alerts_seen, uint64_t *alerts_suppressed,
 			     uint64_t *alerts_dropped, uint64_t *punt_received);
 
+/* ---------------- 按攻击分类统计 ---------------- */
+
+/* 从 VPP 拉取全部检测点的命中计数（不改变配置，幂等）。 */
+int zebra_laguard_attack_stats_sync(void);
+
+struct zebra_laguard_attack_row {
+	uint64_t packets;
+	uint64_t alerts;
+	uint8_t enabled;
+	uint16_t actions;
+};
+
+/* 读取单类攻击统计（含已同步的 packets）。 */
+int zebra_laguard_attack_stats_get(uint8_t attack,
+				   struct zebra_laguard_attack_row *out);
+
 /* 名称/动作工具（CLI 帮助与回显）。 */
 const char *zebra_laguard_mal_name(int mal);
 int zebra_laguard_mal_from_name(const char *s);
 const char *zebra_laguard_action_name(int action);
+/* HSL 动作位图 -> CLI 可读名称（drop / alert / drop-alert / count）。 */
+const char *zebra_laguard_action_mask_name(uint16_t mask);
 
 /* 告警轮询：把 HSL 队列里的告警取出来并 zlog_warn。 */
 void zebra_laguard_alert_poll(void);

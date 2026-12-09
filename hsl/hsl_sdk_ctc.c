@@ -2980,3 +2980,25 @@ void hsl_sdk_ctc_laguard_alert_poll(void)
 		return;
 	(void)hsai_laguard_alert_poll();
 }
+
+/*
+ * 拉取全部检测点的命中计数。
+ *
+ * 说明：
+ *   - HSAI 侧一次 dump 拿回 27 条（插件计数按攻击全局汇总）；
+ *   - 插件缺失时返回 NOTSUP，调用方按"全部 0"展示，不视为错误。
+ */
+int hsl_sdk_ctc_laguard_attack_stats(uint64_t *out)
+{
+	int rv;
+
+	if (!out)
+		return HSL_ERR_INVAL;
+
+	rv = hsai_laguard_stats_get_all(out);
+	HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD, "laguard_attack_stats rv=%d", rv);
+
+	if (rv == HSAI_LAGUARD_ERR_NOTSUP)
+		return HSL_ERR_NOTSUP;
+	return rv == HSAI_LAGUARD_OK ? HSL_OK : HSL_ERR_SDK;
+}

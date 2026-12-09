@@ -67,6 +67,19 @@ int hsai_laguard_alert_poll(void);
 int hsai_laguard_stats_get(const char *ifname, uint8_t attack,
 			   uint64_t *packets);
 
+/*
+ * 一次取回全部检测点的命中计数。
+ *
+ * 参数：
+ *   packets : 输出数组，调用方保证长度 >= HSAI_LAGUARD_ATTACK_MAX，
+ *             按 attack 枚举下标存放，未取到的项保持 0。
+ *
+ * 说明：
+ *   - 插件统计是"按攻击全局汇总"的，一次 dump 即可拿到 27 条；
+ *   - 插件缺失返回 HSAI_LAGUARD_ERR_NOTSUP，调用方按"全部 0"处理。
+ */
+int hsai_laguard_stats_get_all(uint64_t *packets);
+
 /* 插件能力查询（0=可用，非 0=不可用）。 */
 int hsai_laguard_available(void);
 

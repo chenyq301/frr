@@ -248,6 +248,37 @@ int hsai_laguard_stats_get(const char *ifname, uint8_t attack,
     return HSAI_LAGUARD_OK;
 }
 
+int hsai_laguard_stats_get_all(uint64_t *packets)
+{
+    if (!packets)
+        return HSAI_LAGUARD_ERR_PARAM;
+    memset(packets, 0, sizeof(uint64_t) * HSAI_LAGUARD_ATTACK_MAX);
+
+    if (!lag_inited || !lag_available)
+        return HSAI_LAGUARD_ERR_NOTSUP;
+
+#if LAG_BACKEND_VPP
+    {
+        struct vpp_sdk_laguard_stat stats[64];
+        size_t n = 0;
+        int rv, i;
+
+        /*
+         * sw_if_index = ~0（全部接口）、attack = -1（SDK 内部转成 NONE）。
+         * 插件的计数本来就是按攻击全局汇总的，因此这里不区分接口。
+         */
+        rv = vpp_sdk_laguard_get_stats(~0u, -1, stats, &n);
+        if (rv)
+            return HSAI_LAGUARD_ERR_SDK;
+        for (i = 0; i < (int)n && i < (int)(sizeof(stats) / sizeof(stats[0]));
+             i++)
+            if (stats[i].attack < HSAI_LAGUARD_ATTACK_MAX)
+                packets[stats[i].attack] = stats[i].packets;
+    }
+#endif
+    return HSAI_LAGUARD_OK;
+}
+
 int hsai_laguard_available(void)
 {
 #if LAG_BACKEND_VPP

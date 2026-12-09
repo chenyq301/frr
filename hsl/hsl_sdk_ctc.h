@@ -736,6 +736,16 @@ int hsl_sdk_ctc_laguard_rule_set(const char *ifname, uint8_t attack,
 /* 周期轮询 SDK 告警（由 HSL 定时器或 zebra 主循环调用）。 */
 void hsl_sdk_ctc_laguard_alert_poll(void);
 
+/*
+ * 拉取全部检测点的命中计数，写入 HSL 的按攻击统计。
+ *
+ * 参数：
+ *   out : 输出数组，长度 >= HSL_LAGUARD_ATTACK_MAX，按 attack 下标存放。
+ *
+ * 返回：HSL_OK；插件/SDK 不可用时 HSL_ERR_NOTSUP（out 全 0）。
+ */
+int hsl_sdk_ctc_laguard_attack_stats(uint64_t *out);
+
 /* Failure injection used by the unit test. */
 void hsl_sdk_ctc_fail_clear(void);
 int hsl_sdk_ctc_fail_set(const char *api, int err);
