@@ -183,6 +183,9 @@ void vpp_sdk_warn(const char *fmt, ...)
 /* debug 级：请求/应答细节，默认不输出。 */
 void vpp_sdk_dbg(const char *fmt, ...)
 	__attribute__((format(printf, 1, 2)));
+/* 清空本线程错误文本（成功路径用）。 */
+void vpp_sdk_clear_error(void);
+
 /* 记录错误并输出；错误文本保存在线程局部缓冲区。 */
 void vpp_sdk_set_error(const char *fmt, ...)
 	__attribute__((format(printf, 1, 2)));
@@ -239,5 +242,165 @@ int vpp_sdk_set_pvid(uint32_t sw_if_index, uint32_t pvid_sw_if_index,
 		     uint16_t pvid_vid);
 int vpp_sdk_if_set_up(uint32_t sw_if_index);
 int vpp_sdk_if_set_mtu(uint32_t sw_if_index, uint32_t mtu);
+
+
+/* ================================================================== */
+/* laguard（经典攻击防护）——SDK 内部定义                              */
+/*                                                                     */
+/* 设计依据：02-接口设计-v4.3.md §2.4。                                */
+/* 分层：                                                              */
+/*   - vpp_sdk.c         : vapi 薄封装 + 能力探测 + 事件回调注册；     */
+/*   - vpp_sdk_laguard.c : 业务层（影子状态、幂等、reconcile、队列）。 */
+/* ================================================================== */
+
+/* 27 个攻击的数组尺寸（与 laguard.api 的 laguard_attack 枚举一致）。 */
+#define VPP_SDK_LAGUARD_N_ATTACKS 27
+
+/*
+ * 能力探测结果。
+ *
+ * 说明：
+ *   - 每条消息一个 bool，由 vpp_sdk_init 里的 vapi_is_msg_available 填充；
+ *   - alert_event 是事件（vapi_msg_id_laguard_alert），单独探测；
+ *   - icmp_amp_supported 是功能级能力（一期插件不支持，恒 false）；
+ *   - all_ok 为 true 时 laguard 公共接口才工作，否则一律返回 -ENOSYS，
+ *     不影响 VLAN 等其他模块。
+ */
+struct vpp_sdk_laguard_caps {
+	bool attack_enable_disable;
+	bool attack_set_action;
+	bool attack_get;
+	bool attack_dump;
+	bool interface_set;
+	bool interface_get;
+	bool attack_enable_all;
+	bool attack_set_action_all;
+	bool set_global;
+	bool get_global;
+	bool stats_dump;
+	bool group_stats_dump;
+	bool group_flush;
+	bool want_alert;
+	bool alert_event;
+	bool icmp_amp_supported;
+	bool all_ok;
+};
+
+/* 每次接口配置的期望状态（进程级，跨 VPP 重连保留）。 */
+struct vpp_sdk_laguard_ifcfg {
+	bool used;
+	char name[IFNAMSIZ];		/* Linux 接口名，重连后按名字重映射 */
+	uint8_t enabled[VPP_SDK_LAGUARD_N_ATTACKS];
+	uint16_t actions[VPP_SDK_LAGUARD_N_ATTACKS];
+};
+
+#define VPP_SDK_LAGUARD_MAX_IFCFG 128
+#define VPP_SDK_LAGUARD_ALERT_QUEUE 64
+
+/* 按 Linux 名查影子接口配置（供业务层与单元测试使用）。 */
+struct vpp_sdk_laguard_ifcfg;
+struct vpp_sdk_laguard_ifcfg *lag_ifcfg_find(const char *name);
+
+/* laguard 影子状态（进程级）。 */
+struct vpp_sdk_laguard_shadow {
+	bool inited;
+	struct vpp_sdk_laguard_ifcfg ifcfg[VPP_SDK_LAGUARD_MAX_IFCFG];
+	int n_ifcfg;
+
+	/* 接口首次出现时套用的默认策略（set_defaults 设置）。 */
+	uint8_t defaults_enabled[VPP_SDK_LAGUARD_N_ATTACKS];
+	uint16_t defaults_actions[VPP_SDK_LAGUARD_N_ATTACKS];
+	bool defaults_set;
+
+	/* 全局参数影子（get_global 填充，reconcile 用于重放）。 */
+	struct vpp_sdk_laguard_global global;
+
+	/* 告警订阅与队列。 */
+	bool alert_wanted;
+	vpp_sdk_lag_alert_cb_t alert_cb;
+	void *alert_arg;
+	struct vpp_sdk_laguard_alert alert_q[VPP_SDK_LAGUARD_ALERT_QUEUE];
+	uint32_t alert_q_head;
+	uint32_t alert_q_tail;
+	uint32_t alert_dropped;
+};
+
+/* 单条 get 的上下文（vapi 回调填 out）。 */
+struct lag_sdk_get_ctx {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_laguard_rule *out;
+};
+
+/* attack_dump 的上下文。 */
+struct lag_sdk_dump_ctx {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_laguard_rule *rules;
+	size_t n;
+};
+
+/* stats_dump 的上下文。 */
+struct lag_sdk_stats_ctx {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_laguard_stat *stats;
+	size_t n;
+};
+
+/* group_stats 的上下文。 */
+struct lag_sdk_gstats_ctx {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_laguard_group_stats *out;
+};
+
+/* get_global 的上下文。 */
+struct lag_sdk_global_ctx {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_laguard_global *out;
+};
+
+extern struct vpp_sdk_laguard_caps vpp_sdk_laguard_caps;
+extern struct vpp_sdk_laguard_shadow vpp_sdk_laguard_shadow;
+
+/* ---------------- vapi 薄封装（vpp_sdk.c 实现） ---------------- */
+int vpp_sdk_laguard_api_attack_enable_disable(uint32_t sw_if_index, int attack,
+					      int enable);
+int vpp_sdk_laguard_api_attack_set_action(uint32_t sw_if_index, int attack,
+					  uint16_t actions);
+int vpp_sdk_laguard_api_interface_set(uint32_t sw_if_index,
+				      const uint8_t *enabled,
+				      const uint16_t *actions);
+int vpp_sdk_laguard_api_attack_get(uint32_t sw_if_index, int attack,
+				   struct vpp_sdk_laguard_rule *out);
+int vpp_sdk_laguard_api_attack_dump(uint32_t sw_if_index,
+				    struct vpp_sdk_laguard_rule *rules,
+				    size_t *n);
+int vpp_sdk_laguard_api_attack_enable_all(int attack, int enable,
+					  uint32_t flags);
+int vpp_sdk_laguard_api_attack_set_action_all(int attack, uint16_t actions,
+					      uint32_t flags);
+int vpp_sdk_laguard_api_set_global(const struct vpp_sdk_laguard_global *cfg,
+				   uint32_t which_mask, int port_op,
+				   uint32_t port);
+int vpp_sdk_laguard_api_get_global(struct vpp_sdk_laguard_global *cfg);
+int vpp_sdk_laguard_api_stats_dump(uint32_t sw_if_index, int attack,
+				   struct vpp_sdk_laguard_stat *stats,
+				   size_t *n);
+int vpp_sdk_laguard_api_group_stats(struct vpp_sdk_laguard_group_stats *out);
+int vpp_sdk_laguard_api_group_flush(uint32_t sw_if_index, uint8_t af);
+int vpp_sdk_laguard_api_want_alert(bool enable);
+
+/* ---------------- 生命周期（vpp_sdk.c 调用） ---------------- */
+/* 连接成功后探测 laguard 消息能力。 */
+void vpp_sdk_laguard_caps_probe(vapi_ctx_t ctx);
+/* 断开/释放时清理连接级状态（保留影子配置）。 */
+void vpp_sdk_laguard_fini(void);
+
+/* ---------------- 业务层（vpp_sdk_laguard.c 实现） ---------------- */
+/* 重连/启动后按影子状态重放 laguard 配置；无状态时返回 0。 */
+int vpp_sdk_laguard_reconcile(void);
+/* 事件回调（vapi_set_event_cb 注册）：只拷贝入队。
+ * 注意：26.10 的 vapi_event_cb 签名是 (ctx, callback_ctx, payload)，
+ * 不含 vapi_msg_id_t 参数。 */
+vapi_error_e vpp_sdk_laguard_alert_event_cb(vapi_ctx_t ctx, void *arg,
+					    void *msg);
 
 #endif /* VPP_SDK_INTERNAL_H */

@@ -57,6 +57,7 @@
 #include <vapi/interface.api.vapi.h>
 #include <vapi/l2.api.vapi.h>
 #include <vapi/vpe.api.vapi.h>
+#include <vapi/laguard.api.vapi.h>
 
 /*
  * VPP binary API 消息 ID 定义。
@@ -75,6 +76,7 @@
 DEFINE_VAPI_MSG_IDS_VPE_API_JSON;
 DEFINE_VAPI_MSG_IDS_INTERFACE_API_JSON;
 DEFINE_VAPI_MSG_IDS_L2_API_JSON;
+DEFINE_VAPI_MSG_IDS_LAGUARD_API_JSON;
 
 /* SDK 单例：保存 vapi 上下文、端口影子状态和最近错误。 */
 struct vpp_sdk vpp_sdk;
@@ -304,6 +306,12 @@ void vpp_sdk_set_error(const char *fmt, ...)
 }
 
 /* 返回当前线程最近错误；没有错误时返回 "no error"。 */
+/* 清空本线程错误文本（内部使用：成功路径避免残留旧错误）。 */
+void vpp_sdk_clear_error(void)
+{
+	vpp_sdk_tls_error[0] = '\0';
+}
+
 const char *vpp_sdk_last_error(void)
 {
 	return vpp_sdk_tls_error[0] ? vpp_sdk_tls_error : "no error";
@@ -2040,6 +2048,15 @@ static int vpp_sdk_init_locked(const char *api_socket)
 		vpp_sdk_log("VPP lacks sw_interface_set_pvid; "
 			    "native-vlan (PVID) support disabled");
 
+	/*
+	 * 可选能力：laguard 插件（经典攻击防护）。
+	 *
+	 * 功能：逐条 vapi_is_msg_available 探测 14 条请求 + 1 个事件；
+	 * 注意：插件缺失是常见部署形态，不能阻断初始化；缺失时
+	 *       vpp_sdk_laguard_* 一律返回 -ENOSYS，VLAN 功能不受影响。
+	 */
+	vpp_sdk_laguard_caps_probe(vpp_sdk.ctx);
+
 	/* 建立端口映射；失败则清理连接。
 	 * 注意：vapi_disconnect/vapi_ctx_free 只释放客户端资源。 */
 	if (vpp_sdk_reload_ports() != 0) {
@@ -2198,6 +2215,9 @@ static void vpp_sdk_fini_locked(void)
 		port_free(&vpp_sdk.ports[i]);
 	vpp_sdk.nports = 0;
 
+	/* 清理 laguard 连接级状态（caps/订阅），保留影子配置。 */
+	vpp_sdk_laguard_fini();
+
 	/* 显式 fini 表示进程退出：清空期望配置，避免下次 init 误 reconcile。 */
 	vpp_sdk_desired_clear();
 
@@ -2240,4 +2260,929 @@ void vpp_sdk_dump(void)
 					    v, p->tagged_subif[v],
 					    p->tagged_bd[v]);
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* laguard：vapi 回调与上下文                                          */
+/* ------------------------------------------------------------------ */
+
+/* attack_enable_disable / set_action / interface_set / set_global /
+ * enable_all / set_action_all / group_flush / want_alert 共用：
+ * 只需 retval。 */
+#define LAG_SDK_RETVAL_CB(fn, payload_t)                                     \
+	static vapi_error_e fn(struct vapi_ctx_s *ctx, void *arg,             \
+			       vapi_error_e rv, bool is_last,                 \
+			       payload_t *reply)                              \
+	{                                                                     \
+		struct vpp_call_ctx *call = arg;                              \
+		(void)ctx;                                                    \
+		(void)is_last;                                                \
+		call->retval =                                                \
+			(rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR; \
+		call->done = true;                                            \
+		return VAPI_OK;                                               \
+	}
+
+LAG_SDK_RETVAL_CB(laguard_enable_disable_cb,
+		  vapi_payload_laguard_attack_enable_disable_reply)
+LAG_SDK_RETVAL_CB(laguard_set_action_cb,
+		  vapi_payload_laguard_attack_set_action_reply)
+LAG_SDK_RETVAL_CB(laguard_interface_set_cb,
+		  vapi_payload_laguard_interface_set_reply)
+LAG_SDK_RETVAL_CB(laguard_enable_all_cb,
+		  vapi_payload_laguard_attack_enable_all_reply)
+LAG_SDK_RETVAL_CB(laguard_set_action_all_cb,
+		  vapi_payload_laguard_attack_set_action_all_reply)
+LAG_SDK_RETVAL_CB(laguard_set_global_cb,
+		  vapi_payload_laguard_set_global_reply)
+LAG_SDK_RETVAL_CB(laguard_group_flush_cb,
+		  vapi_payload_laguard_group_flush_reply)
+LAG_SDK_RETVAL_CB(laguard_want_alert_cb,
+		  vapi_payload_laguard_want_alert_reply)
+
+/*
+ * laguard_attack_get 应答回调。
+ *
+ * 参数：
+ *   ctx     : vapi 上下文（未使用）；
+ *   arg     : struct lag_sdk_get_ctx *；
+ *   rv      : 传输结果；
+ *   is_last : autoreply 恒 true；
+ *   reply   : 应答 payload（字段已是主机序）。
+ *
+ * 注意：rv != VAPI_OK 或 reply->retval != 0 时不写 out。
+ */
+static vapi_error_e laguard_attack_get_cb(
+	struct vapi_ctx_s *ctx, void *arg, vapi_error_e rv, bool is_last,
+	vapi_payload_laguard_attack_get_reply *reply)
+{
+	struct lag_sdk_get_ctx *c = arg;
+
+	(void)ctx;
+	(void)is_last;
+	c->call.retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	if (rv == VAPI_OK && reply && reply->retval == 0 && c->out) {
+		c->out->attack = reply->attack;
+		c->out->enabled = reply->enabled;
+		c->out->actions = reply->actions;
+	}
+	c->call.done = true;
+	return VAPI_OK;
+}
+
+/*
+ * laguard_attack_dump 的 details 回调。
+ *
+ * 参数：
+ *   reply : 单条 details；最后一条 control_ping 会以 NULL 回调；
+ *   arg   : struct lag_sdk_dump_ctx *。
+ *
+ * 注意（C4）：attack >= 27 时忽略并记日志，不按索引写用户数组。
+ */
+static vapi_error_e laguard_attack_dump_cb(
+	struct vapi_ctx_s *ctx, void *arg, vapi_error_e rv, bool is_last,
+	vapi_payload_laguard_attack_details *reply)
+{
+	struct lag_sdk_dump_ctx *c = arg;
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		c->call.retval = VPP_SDK_ERR;
+		c->call.done = true;
+		return VAPI_OK;
+	}
+	if (reply) {
+		if (reply->attack >= VPP_SDK_LAGUARD_ATTACK_MAX) {
+			vpp_sdk_warn("laguard: unexpected attack id %u in dump",
+				     reply->attack);
+			return VAPI_OK;
+		}
+		c->rules[reply->attack].attack = reply->attack;
+		c->rules[reply->attack].enabled = reply->enabled;
+		c->rules[reply->attack].actions = reply->actions;
+		c->n++;
+	} else if (is_last) {
+		/* control_ping 结束：置 done */
+		c->call.retval = 0;
+		c->call.done = true;
+	}
+	return VAPI_OK;
+}
+
+/* laguard_stats_dump 的 details 回调。 */
+static vapi_error_e laguard_stats_dump_cb(
+	struct vapi_ctx_s *ctx, void *arg, vapi_error_e rv, bool is_last,
+	vapi_payload_laguard_stats_details *reply)
+{
+	struct lag_sdk_stats_ctx *c = arg;
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		c->call.retval = VPP_SDK_ERR;
+		c->call.done = true;
+		return VAPI_OK;
+	}
+	if (reply) {
+		struct vpp_sdk_laguard_stat *s = &c->stats[c->n];
+
+		s->sw_if_index = reply->sw_if_index;
+		s->attack = reply->attack;
+		s->enabled = reply->enabled;
+		s->actions = reply->actions;
+		s->packets = reply->packets;
+		c->n++;
+	} else if (is_last) {
+		c->call.retval = 0;
+		c->call.done = true;
+	}
+	return VAPI_OK;
+}
+
+/* laguard_group_stats_dump 的回调（只有一条）。 */
+static vapi_error_e laguard_group_stats_cb(
+	struct vapi_ctx_s *ctx, void *arg, vapi_error_e rv, bool is_last,
+	vapi_payload_laguard_group_stats_details *reply)
+{
+	struct lag_sdk_gstats_ctx *c = arg;
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		c->call.retval = VPP_SDK_ERR;
+		c->call.done = true;
+		return VAPI_OK;
+	}
+	if (reply) {
+		c->out->groups_active = reply->groups_active;
+		c->out->groups_blocked = reply->groups_blocked;
+		c->out->groups_tombstone = reply->groups_tombstone;
+		c->out->groups_evicted = reply->groups_evicted;
+		c->out->total_fragments = reply->total_fragments;
+		c->out->max_groups = reply->max_groups;
+		c->out->max_frag_per_group = reply->max_frag_per_group;
+	} else if (is_last) {
+		c->call.retval = 0;
+		c->call.done = true;
+	}
+	return VAPI_OK;
+}
+
+/* laguard_get_global 的回调（只有一条）。 */
+static vapi_error_e laguard_get_global_cb(
+	struct vapi_ctx_s *ctx, void *arg, vapi_error_e rv, bool is_last,
+	vapi_payload_laguard_get_global_reply *reply)
+{
+	struct lag_sdk_global_ctx *c = arg;
+	uint32_t i;
+
+	(void)ctx;
+	(void)is_last;
+	c->call.retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	if (rv == VAPI_OK && reply && reply->retval == 0) {
+		struct vpp_sdk_laguard_global *g = c->out;
+
+		g->group_timeout_ms = reply->group_timeout_ms;
+		g->tombstone_ttl_ms = reply->tombstone_ttl_ms;
+		g->expire_interval_ms = reply->expire_interval_ms;
+		g->max_groups = reply->max_groups;
+		g->max_frag_per_group = reply->max_frag_per_group;
+		g->mtu_limit = reply->mtu_limit;
+		g->n_fraggle_ports = reply->n_fraggle_ports;
+		for (i = 0; i < VPP_SDK_LAGUARD_MAX_FRAGGLE_PORTS; i++)
+			g->fraggle_ports[i] = reply->fraggle_ports[i];
+		g->icmp_amp_window_ms = reply->icmp_amp_window_ms;
+		g->icmp_amp_limit = reply->icmp_amp_limit;
+		g->log_level = reply->log_level;
+		for (i = 0; i < 4; i++)
+			g->punt_reason[i] = reply->punt_reason[i];
+	}
+	c->call.done = true;
+	return VAPI_OK;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* laguard：vapi 薄封装                                                */
+/*                                                                     */
+/* 本段只做四件事：装配消息、发送、等待应答、把 retval 原样返回。      */
+/* 业务语义（影子状态、幂等、reconcile、动作合法性）都在             */
+/* vpp_sdk_laguard.c 中实现，不在这里。                                */
+/*                                                                     */
+/* 设计依据：02-接口设计-v4.3.md §2.5。                                */
+/* 统一约定：                                                          */
+/*   - 每个调用点前都有中文块注释（功能/方向/字段/用法/注意）；       */
+/*   - rv == VAPI_OK 只代表传输成功，业务结果看 reply->retval；        */
+/*   - 未连接或被禁用时返回 VPP_SDK_ERR，不发送消息。                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * VPP binary API：laguard_attack_enable_disable
+ *
+ * 功能：
+ *   使能/去使能某接口上的某个攻击检测（只改 enabled，不改 actions）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   sw_if_index : 目标接口索引；
+ *   attack      : 攻击枚举（见 vpp_sdk_laguard_attack_t）；
+ *   enable      : 1 使能 / 0 去使能。
+ *
+ * 应答：
+ *   retval 0 成功；-2 接口无效；-6 插件未加载；-7 参数非法。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_attack_enable_disable(ctx) -> 填 payload ->
+ *   vapi_laguard_attack_enable_disable(ctx, msg, cb, &call) ->
+ *   vpp_sdk_wait(&call)。
+ *
+ * 注意事项：
+ *   - 字段为网络序：sw_if_index 用 htonl；u8 字段不转换；
+ *   - 幂等：VPP 侧重复使能同一攻击不报错；
+ *   - 该接口"第一个攻击使能"时 VPP 才把节点插入特征弧。
+ */
+int vpp_sdk_laguard_api_attack_enable_disable(uint32_t sw_if_index, int attack,
+					      int enable)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_attack_enable_disable *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_attack_enable_disable(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_attack_enable_disable failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	msg->payload.attack = (uint8_t)attack;
+	msg->payload.enable = enable ? 1 : 0;
+
+	rv = vapi_laguard_attack_enable_disable(vpp_sdk.ctx, msg,
+					       laguard_enable_disable_cb,
+					       &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_attack_enable_disable");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_attack_set_action
+ *
+ * 功能：
+ *   设定某接口某攻击命中后的动作位图（只改 actions，不改 enabled）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   sw_if_index : 目标接口；
+ *   attack      : 攻击枚举；
+ *   actions     : VPP_SDK_LAGUARD_ACTION_* 位图（网络序 u16）。
+ *
+ * 应答：
+ *   retval 0；-2 接口无效；-6 未加载；-7 attack 非法或动作位非法/互斥。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_attack_set_action -> 填 payload ->
+ *   vapi_laguard_attack_set_action -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - actions 中 DROP / FORWARD_TO_CPU / COPY_TO_CPU 至多一个，
+ *     否则 VPP 返回 -7；SDK 业务层会提前用 -EINVAL 拦掉；
+ *   - 未使能时也可以先设动作，使能后生效。
+ */
+int vpp_sdk_laguard_api_attack_set_action(uint32_t sw_if_index, int attack,
+					  uint16_t actions)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_attack_set_action *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_attack_set_action(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_attack_set_action failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	msg->payload.attack = (uint8_t)attack;
+	msg->payload.actions = (actions);
+
+	rv = vapi_laguard_attack_set_action(vpp_sdk.ctx, msg,
+					    laguard_set_action_cb, &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_attack_set_action");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_interface_set
+ *
+ * 功能：
+ *   一次性覆盖某接口全部 27 个攻击的 enabled + actions（快照恢复/批量下发）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   sw_if_index : 目标接口；
+ *   enabled[27] : enabled[i] = 1/0，i 为攻击枚举值；
+ *   actions[27] : actions[i] 为动作位图。
+ *
+ * 应答：
+ *   retval 0；-2 接口无效；-6 未加载；-7 任意动作位非法。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_interface_set -> 逐字节填 enabled/actions ->
+ *   vapi_laguard_interface_set -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - 覆盖写：未显式开启的攻击会被关闭；
+ *   - enabled 是 u8 数组，无需字节序转换；actions 是 u16 数组，需 htons；
+ *   - 接口 27 项全部关闭时 VPP 会移除该接口的特征弧。
+ */
+int vpp_sdk_laguard_api_interface_set(uint32_t sw_if_index,
+				      const uint8_t *enabled,
+				      const uint16_t *actions)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_interface_set *msg;
+	vapi_error_e rv;
+	int i;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (!enabled || !actions)
+		return -EINVAL;
+
+	msg = vapi_alloc_laguard_interface_set(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_interface_set failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	for (i = 0; i < VPP_SDK_LAGUARD_ATTACK_MAX; i++) {
+		msg->payload.enabled[i] = enabled[i] ? 1 : 0;
+		msg->payload.actions[i] = (actions[i]);
+	}
+
+	rv = vapi_laguard_interface_set(vpp_sdk.ctx, msg,
+					laguard_interface_set_cb, &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_interface_set");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_attack_get
+ *
+ * 功能：
+ *   读取某接口某攻击的 enabled 与 actions。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply）。
+ *
+ * 请求字段：
+ *   sw_if_index / attack。
+ *
+ * 应答：
+ *   enabled / actions / sw_if_index；retval 见错误码。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_attack_get -> 填 payload ->
+ *   vapi_laguard_attack_get(ctx, msg, cb, &call) -> vpp_sdk_wait；
+ *   回调里把 enabled/actions 写入 out。
+ *
+ * 注意事项：
+ *   - 回调里 reply 的字段已是主机序（vapi 在 dispatch 时已 swap_to_host），
+ *     **不要**再 ntohs；
+ *   - 业务失败时不写 out。
+ */
+int vpp_sdk_laguard_api_attack_get(uint32_t sw_if_index, int attack,
+				   struct vpp_sdk_laguard_rule *out)
+{
+	struct lag_sdk_get_ctx ctx = { 0 };
+	vapi_msg_laguard_attack_get *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_attack_get(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_attack_get failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	msg->payload.attack = (uint8_t)attack;
+	ctx.out = out;
+
+	rv = vapi_laguard_attack_get(vpp_sdk.ctx, msg, laguard_attack_get_cb,
+				     &ctx);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_attack_get");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&ctx.call);
+}
+
+/*
+ * VPP binary API：laguard_attack_dump
+ *
+ * 功能：
+ *   列出某接口全部 27 个攻击的配置（固定 27 条，不分页）。
+ *
+ * 消息方向：
+ *   client -> VPP（dump 请求），VPP -> client（多条 laguard_attack_details），
+ *   最后以 control_ping_reply 结束。
+ *
+ * 请求字段：
+ *   sw_if_index。
+ *
+ * 应答（每条 details）：
+ *   attack / enabled / actions / sw_if_index。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_attack_dump -> 发送 -> vpp_sdk_wait；
+ *   details 回调按 attack 索引写入调用方数组。
+ *
+ * 注意事项：
+ *   - 最后一条 control_ping_reply 会以 reply == NULL, is_last == true
+ *     回调，**必须判空**；
+ *   - 回调里 attack >= 27 时忽略并记日志（版本不一致防御，C4）；
+ *   - 数组按 attack 索引，容量必须是 27，天然不会越界。
+ */
+int vpp_sdk_laguard_api_attack_dump(uint32_t sw_if_index,
+				    struct vpp_sdk_laguard_rule *rules,
+				    size_t *n)
+{
+	struct lag_sdk_dump_ctx ctx = { 0 };
+	vapi_msg_laguard_attack_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (!rules || !n)
+		return -EINVAL;
+
+	msg = vapi_alloc_laguard_attack_dump(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_attack_dump failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	ctx.rules = rules;
+	ctx.n = 0;
+
+	rv = vapi_laguard_attack_dump(vpp_sdk.ctx, msg, laguard_attack_dump_cb,
+				      &ctx);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_attack_dump");
+		return VPP_SDK_ERR;
+	}
+	if (vpp_sdk_wait(&ctx.call) < 0)
+		return VPP_SDK_ERR;
+	*n = ctx.n;
+	return 0;
+}
+
+/*
+ * VPP binary API：laguard_attack_enable_all
+ *
+ * 功能：
+ *   对所有已存在的顶层接口使能/去使能某攻击（不改 actions）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   attack / enable；
+ *   flags : bit0 = ALL_IFS（作用于全部接口）。
+ *
+ * 应答：
+ *   retval 0；-7 attack/flags 非法；部分接口失败时返回第一个错误。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_attack_enable_all -> 填 payload ->
+ *   vapi_laguard_attack_enable_all -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - 只作用于调用时已存在的接口；之后新建的接口需再次调用；
+ *   - 部分失败不回滚已成功的接口。
+ */
+int vpp_sdk_laguard_api_attack_enable_all(int attack, int enable,
+					  uint32_t flags)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_attack_enable_all *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_attack_enable_all(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_attack_enable_all failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.attack = (uint8_t)attack;
+	msg->payload.enable = enable ? 1 : 0;
+	msg->payload.flags = (flags);
+
+	rv = vapi_laguard_attack_enable_all(vpp_sdk.ctx, msg,
+					    laguard_enable_all_cb, &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_attack_enable_all");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_attack_set_action_all
+ *
+ * 功能：
+ *   对所有已存在的顶层接口设定某攻击的动作（不改 enabled）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   attack / actions / flags。
+ *
+ * 应答：
+ *   retval 0；-7 参数非法。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_attack_set_action_all -> 填 payload ->
+ *   vapi_laguard_attack_set_action_all -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - actions 的互斥规则同 attack_set_action；
+ *   - 只作用于调用时已存在的接口。
+ */
+int vpp_sdk_laguard_api_attack_set_action_all(int attack, uint16_t actions,
+					      uint32_t flags)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_attack_set_action_all *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_attack_set_action_all(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_attack_set_action_all failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.attack = (uint8_t)attack;
+	msg->payload.actions = (actions);
+	msg->payload.flags = (flags);
+
+	rv = vapi_laguard_attack_set_action_all(vpp_sdk.ctx, msg,
+						laguard_set_action_all_cb,
+						&call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_attack_set_action_all");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_set_global
+ *
+ * 功能：
+ *   修改全局参数（组超时、墓碑、Fraggle 端口表、日志级别等）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   flags            : 要修改的字段位（VPP_SDK_LAGUARD_GF_*）；
+ *   group_timeout_ms / tombstone_ttl_ms / expire_interval_ms /
+ *   max_groups / max_frag_per_group / mtu_limit；
+ *   fraggle_port_op  : 0=add 1=del 2=clear 3=replace；
+ *   fraggle_port     : add/del 时有效；
+ *   n_fraggle_ports + fraggle_ports[32] : replace 时有效；
+ *   icmp_amp_* / log_level。
+ *
+ * 应答：
+ *   retval 0；-7 flags 非法或端口表越界。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_set_global -> 按 flags 只填需要改的字段 ->
+ *   vapi_laguard_set_global -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - 只改 flags 中置位的字段；
+ *   - icmp_amp_* 一期只读：传非 0 也会被忽略并记 warning（不报错）；
+ *   - 端口表 replace 是原子替换，clear+add 非原子。
+ */
+int vpp_sdk_laguard_api_set_global(const struct vpp_sdk_laguard_global *cfg,
+				   uint32_t which_mask, int port_op,
+				   uint32_t port)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_set_global *msg;
+	vapi_error_e rv;
+	uint32_t i;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (!cfg)
+		return -EINVAL;
+
+	msg = vapi_alloc_laguard_set_global(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_set_global failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.flags = (which_mask);
+	msg->payload.group_timeout_ms = (cfg->group_timeout_ms);
+	msg->payload.tombstone_ttl_ms = (cfg->tombstone_ttl_ms);
+	msg->payload.expire_interval_ms = (cfg->expire_interval_ms);
+	msg->payload.max_groups = (cfg->max_groups);
+	msg->payload.max_frag_per_group = (cfg->max_frag_per_group);
+	msg->payload.mtu_limit = (cfg->mtu_limit);
+	msg->payload.fraggle_port_op = (uint8_t)port_op;
+	msg->payload.fraggle_port = (port);
+	msg->payload.n_fraggle_ports = (cfg->n_fraggle_ports);
+	for (i = 0; i < VPP_SDK_LAGUARD_MAX_FRAGGLE_PORTS; i++)
+		msg->payload.fraggle_ports[i] = (cfg->fraggle_ports[i]);
+	msg->payload.icmp_amp_window_ms = (cfg->icmp_amp_window_ms);
+	msg->payload.icmp_amp_limit = (cfg->icmp_amp_limit);
+	msg->payload.log_level = cfg->log_level;
+
+	rv = vapi_laguard_set_global(vpp_sdk.ctx, msg, laguard_set_global_cb,
+				     &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_set_global");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_get_global
+ *
+ * 功能：
+ *   读取全局参数（含只读的 punt reason 编号）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply）。
+ *
+ * 请求字段：无。
+ *
+ * 应答：
+ *   全部全局参数 + punt_reason[4]；retval 见错误码。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_get_global -> 发送 -> 回调写 out。
+ *
+ * 注意事项：
+ *   - 回调字段已是主机序，不要再 ntoh；
+ *   - punt_reason[4] 顺序：ip4-drop/ip4-copy/ip6-drop/ip6-copy。
+ */
+int vpp_sdk_laguard_api_get_global(struct vpp_sdk_laguard_global *cfg)
+{
+	struct lag_sdk_global_ctx ctx = { 0 };
+	vapi_msg_laguard_get_global *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (!cfg)
+		return -EINVAL;
+
+	msg = vapi_alloc_laguard_get_global(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_get_global failed");
+		return VPP_SDK_ERR;
+	}
+	ctx.out = cfg;
+
+	rv = vapi_laguard_get_global(vpp_sdk.ctx, msg, laguard_get_global_cb,
+				     &ctx);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_get_global");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&ctx.call);
+}
+
+/*
+ * VPP binary API：laguard_stats_dump
+ *
+ * 功能：
+ *   按 (接口, 攻击) 返回命中计数。
+ *
+ * 消息方向：
+ *   client -> VPP（dump），VPP -> client（多条 laguard_stats_details），
+ *   control_ping 结束。
+ *
+ * 请求字段：
+ *   sw_if_index : ~0 表示全部接口；
+ *   attack      : NONE(27) 表示全部攻击。
+ *
+ * 应答（每条 details）：
+ *   sw_if_index / attack / enabled / actions / packets（u64）。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_stats_dump -> 发送 -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - 最后一条 reply == NULL，必须判空；
+ *   - packets 是 u64，回调里已是主机序；
+ *   - 一期计数按攻击全局汇总，sw_if_index 仅回显。
+ */
+int vpp_sdk_laguard_api_stats_dump(uint32_t sw_if_index, int attack,
+				   struct vpp_sdk_laguard_stat *stats,
+				   size_t *n)
+{
+	struct lag_sdk_stats_ctx ctx = { 0 };
+	vapi_msg_laguard_stats_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (!stats || !n)
+		return -EINVAL;
+
+	msg = vapi_alloc_laguard_stats_dump(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_stats_dump failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	msg->payload.attack = (uint8_t)attack;
+	ctx.stats = stats;
+	ctx.n = 0;
+
+	rv = vapi_laguard_stats_dump(vpp_sdk.ctx, msg, laguard_stats_dump_cb,
+				     &ctx);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_stats_dump");
+		return VPP_SDK_ERR;
+	}
+	if (vpp_sdk_wait(&ctx.call) < 0)
+		return VPP_SDK_ERR;
+	*n = ctx.n;
+	return 0;
+}
+
+/*
+ * VPP binary API：laguard_group_stats_dump
+ *
+ * 功能：
+ *   读取分片组表使用量（活跃/blocked/墓碑/逐出/总分片数）。
+ *
+ * 消息方向：
+ *   client -> VPP（dump），VPP -> client（一条 group_stats_details）。
+ *
+ * 请求字段：无。
+ *
+ * 应答：
+ *   groups_active / groups_blocked / groups_tombstone / groups_evicted /
+ *   total_fragments / max_groups / max_frag_per_group。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_group_stats_dump -> 发送 -> vpp_sdk_wait。
+ *
+ * 注意事项：最后一条 reply == NULL，必须判空。
+ */
+int vpp_sdk_laguard_api_group_stats(struct vpp_sdk_laguard_group_stats *out)
+{
+	struct lag_sdk_gstats_ctx ctx = { 0 };
+	vapi_msg_laguard_group_stats_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (!out)
+		return -EINVAL;
+
+	msg = vapi_alloc_laguard_group_stats_dump(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_group_stats_dump failed");
+		return VPP_SDK_ERR;
+	}
+	ctx.out = out;
+
+	rv = vapi_laguard_group_stats_dump(vpp_sdk.ctx, msg,
+					   laguard_group_stats_cb, &ctx);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_group_stats_dump");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&ctx.call);
+}
+
+/*
+ * VPP binary API：laguard_group_flush
+ *
+ * 功能：
+ *   清空分片组表（运维/调试）。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   sw_if_index : ~0 表示全部；
+ *   af          : 0=v4 1=v6 0xff=全部。
+ *
+ * 应答：retval 0；-7 af 非法。
+ *
+ * 使用方法：
+ *   vapi_alloc_laguard_group_flush -> 发送 -> vpp_sdk_wait。
+ *
+ * 注意事项：
+ *   - 组表是 per-thread 的，flush 只清当前线程那一份，
+ *     其余线程靠 expire 自然超时；
+ *   - 会清掉 blocked 状态，慎用。
+ */
+int vpp_sdk_laguard_api_group_flush(uint32_t sw_if_index, uint8_t af)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_group_flush *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_group_flush(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_group_flush failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = (sw_if_index);
+	msg->payload.af = af;
+
+	rv = vapi_laguard_group_flush(vpp_sdk.ctx, msg, laguard_group_flush_cb,
+				      &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_group_flush");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：laguard_want_alert
+ *
+ * 功能：
+ *   订阅/取消订阅 laguard_alert 事件。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply），autoreply。
+ *
+ * 请求字段：
+ *   enable : 1 订阅 / 0 取消。
+ *
+ * 应答：retval 0；-7 enable 非法。
+ *
+ * 使用方法：
+ *   - 订阅前先 vapi_set_event_cb(ctx, vapi_msg_id_laguard_alert, cb, NULL)；
+ *   - 再发 want_alert(1)；
+ *   - 取消时反过来：want_alert(0) -> vapi_clear_event_cb。
+ *
+ * 注意事项：
+ *   - VPP 断线重连后订阅关系丢失，reconcile 时必须重新订阅；
+ *   - 事件回调在 vapi dispatch 中被调用，只能拷贝、不能阻塞。
+ */
+int vpp_sdk_laguard_api_want_alert(bool enable)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_laguard_want_alert *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_laguard_want_alert(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc laguard_want_alert failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.enable = enable ? 1 : 0;
+
+	rv = vapi_laguard_want_alert(vpp_sdk.ctx, msg, laguard_want_alert_cb,
+				     &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "laguard_want_alert");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
 }

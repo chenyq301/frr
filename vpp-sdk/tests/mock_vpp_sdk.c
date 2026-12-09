@@ -117,6 +117,7 @@ const struct mock_call *mock_get(const char *op, int n)
 void mock_reset(void)
 {
 	mock.ncalls = 0;
+
 	mock.create_fail = 0;
 	mock.mtu_fail = 0;
 	mock.up_fail = 0;
@@ -127,6 +128,10 @@ void mock_reset(void)
 	mock.pvid_fail = 0;
 	mock.parent_down_strict = false;
 	mock.next_index = 100;
+	mock.lag_calls = 0;
+	mock_lag_calls = 0;
+	memset(mock.lag_last_enabled, 0, sizeof(mock.lag_last_enabled));
+	memset(mock.lag_last_actions, 0, sizeof(mock.lag_last_actions));
 	mock.last_error[0] = '\0';
 	/* 测试默认模拟支持 PVID 的 VPP；需要验证降级时单独置 false。 */
 	vpp_sdk.has_pvid = true;
@@ -246,7 +251,250 @@ void vpp_sdk_set_error(const char *fmt, ...)
 	va_end(ap);
 }
 
+/* 清空错误文本（vpp_sdk.c 有此实现；mock 里同样清空）。 */
+void vpp_sdk_clear_error(void)
+{
+	mock.last_error[0] = '\0';
+}
+
 const char *vpp_sdk_last_error(void)
 {
 	return mock.last_error[0] ? mock.last_error : "no error";
+}
+
+/* ================================================================== */
+/* laguard 薄封装桩（只记录，不发送）                                  */
+/*                                                                     */
+/* 说明：单元测试只验证业务层的影子状态/幂等/默认策略，不需要真实    */
+/* vapi；这里把 14 个 api_* 实现为"记录调用 + 成功返回"。              */
+/* ================================================================== */
+
+int mock_lag_calls;
+int mock_lag_last_enabled[VPP_SDK_LAGUARD_ATTACK_MAX];
+
+int vpp_sdk_laguard_api_attack_enable_disable(uint32_t sw_if_index, int attack,
+					      int enable)
+{
+	record("lag_enable_disable", (int)sw_if_index, attack, enable);
+	mock.lag_calls++;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_attack_set_action(uint32_t sw_if_index, int attack,
+					  uint16_t actions)
+{
+	record("lag_set_action", (int)sw_if_index, attack, (int)actions);
+	mock.lag_calls++;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_interface_set(uint32_t sw_if_index,
+				      const uint8_t *enabled,
+				      const uint16_t *actions)
+{
+	int i;
+
+	record("lag_interface_set", (int)sw_if_index, 0, 0);
+	mock.lag_calls++;
+	for (i = 0; i < VPP_SDK_LAGUARD_ATTACK_MAX; i++) {
+		mock.lag_last_enabled[i] = enabled[i];
+		mock.lag_last_actions[i] = actions[i];
+		mock_lag_last_enabled[i] = enabled[i];
+	}
+	mock_lag_calls = mock.lag_calls;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_attack_get(uint32_t sw_if_index, int attack,
+				   struct vpp_sdk_laguard_rule *out)
+{
+	record("lag_attack_get", (int)sw_if_index, attack, 0);
+	mock.lag_calls++;
+	if (out) {
+		out->attack = (uint8_t)attack;
+		out->enabled = 0;
+		out->actions = 0;
+	}
+	return 0;
+}
+
+int vpp_sdk_laguard_api_attack_dump(uint32_t sw_if_index,
+				    struct vpp_sdk_laguard_rule *rules,
+				    size_t *n)
+{
+	int i;
+
+	record("lag_attack_dump", (int)sw_if_index, 0, 0);
+	mock.lag_calls++;
+	for (i = 0; i < VPP_SDK_LAGUARD_ATTACK_MAX; i++) {
+		rules[i].attack = (uint8_t)i;
+		rules[i].enabled = 0;
+		rules[i].actions = 0;
+	}
+	*n = VPP_SDK_LAGUARD_ATTACK_MAX;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_attack_enable_all(int attack, int enable,
+					  uint32_t flags)
+{
+	record("lag_enable_all", attack, enable, (int)flags);
+	mock.lag_calls++;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_attack_set_action_all(int attack, uint16_t actions,
+					      uint32_t flags)
+{
+	record("lag_set_action_all", attack, (int)actions, (int)flags);
+	mock.lag_calls++;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_set_global(const struct vpp_sdk_laguard_global *cfg,
+				   uint32_t which_mask, int port_op,
+				   uint32_t port)
+{
+	(void)cfg;
+	record("lag_set_global", (int)which_mask, port_op, (int)port);
+	mock.lag_calls++;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_get_global(struct vpp_sdk_laguard_global *cfg)
+{
+	record("lag_get_global", 0, 0, 0);
+	mock.lag_calls++;
+	if (cfg) {
+		cfg->group_timeout_ms = 200;
+		cfg->tombstone_ttl_ms = 2000;
+		cfg->expire_interval_ms = 50;
+		cfg->max_groups = 2048;
+		cfg->max_frag_per_group = 32;
+		cfg->mtu_limit = 9000;
+	}
+	return 0;
+}
+
+int vpp_sdk_laguard_api_stats_dump(uint32_t sw_if_index, int attack,
+				   struct vpp_sdk_laguard_stat *stats,
+				   size_t *n)
+{
+	record("lag_stats_dump", (int)sw_if_index, attack, 0);
+	mock.lag_calls++;
+	stats[0].sw_if_index = sw_if_index;
+	stats[0].attack = (uint8_t)attack;
+	stats[0].packets = 0;
+	*n = 1;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_group_stats(struct vpp_sdk_laguard_group_stats *out)
+{
+	record("lag_group_stats", 0, 0, 0);
+	mock.lag_calls++;
+	if (out)
+		memset(out, 0, sizeof(*out));
+	return 0;
+}
+
+int vpp_sdk_laguard_api_group_flush(uint32_t sw_if_index, uint8_t af)
+{
+	record("lag_group_flush", (int)sw_if_index, af, 0);
+	mock.lag_calls++;
+	return 0;
+}
+
+int vpp_sdk_laguard_api_want_alert(bool enable)
+{
+	record("lag_want_alert", enable ? 1 : 0, 0, 0);
+	mock.lag_calls++;
+	return 0;
+}
+
+/* vapi 事件注册桩：单元测试不真正分发事件。 */
+void vapi_set_event_cb(vapi_ctx_t ctx, vapi_msg_id_t id, vapi_event_cb cb,
+		       void *arg)
+{
+	(void)ctx;
+	(void)id;
+	(void)cb;
+	(void)arg;
+}
+
+void vapi_clear_event_cb(vapi_ctx_t ctx, vapi_msg_id_t id)
+{
+	(void)ctx;
+	(void)id;
+}
+
+/* ================================================================== */
+/* vapi 运行时桩（单元测试不需要真实 libvapiclient）                    */
+/* ================================================================== */
+
+/* 消息 ID 变量：由生成头声明为 extern，这里给出定义。 */
+vapi_msg_id_t vapi_msg_id_laguard_attack_enable_disable = 1;
+vapi_msg_id_t vapi_msg_id_laguard_attack_set_action = 2;
+vapi_msg_id_t vapi_msg_id_laguard_attack_get = 3;
+vapi_msg_id_t vapi_msg_id_laguard_attack_dump = 4;
+vapi_msg_id_t vapi_msg_id_laguard_interface_set = 5;
+vapi_msg_id_t vapi_msg_id_laguard_interface_get = 6;
+vapi_msg_id_t vapi_msg_id_laguard_attack_enable_all = 7;
+vapi_msg_id_t vapi_msg_id_laguard_attack_set_action_all = 8;
+vapi_msg_id_t vapi_msg_id_laguard_set_global = 9;
+vapi_msg_id_t vapi_msg_id_laguard_get_global = 10;
+vapi_msg_id_t vapi_msg_id_laguard_stats_dump = 11;
+vapi_msg_id_t vapi_msg_id_laguard_group_stats_dump = 12;
+vapi_msg_id_t vapi_msg_id_laguard_group_flush = 13;
+vapi_msg_id_t vapi_msg_id_laguard_want_alert = 14;
+vapi_msg_id_t vapi_msg_id_laguard_alert = 15;
+
+/* 能力探测：mock 一律返回"可用"，业务层测试用 caps_enable 覆盖。 */
+bool vapi_is_msg_available(vapi_ctx_t ctx, vapi_msg_id_t id)
+{
+	(void)ctx;
+	(void)id;
+	return true;
+}
+
+/* 事件分发：单元测试不产生事件。 */
+vapi_error_e vapi_dispatch_one(vapi_ctx_t ctx)
+{
+	(void)ctx;
+	return VAPI_EAGAIN;
+}
+
+vapi_error_e vapi_dispatch_one_timedwait(vapi_ctx_t ctx, u32 wait_time)
+{
+	(void)ctx;
+	(void)wait_time;
+	return VAPI_EAGAIN;
+}
+
+/* vlan.c 的 reconcile 会调用 laguard 重放。
+ * 用弱符号：test_laguard_mock 链接了真实业务层时以业务层为准，
+ * test_vlan_mock 不链接业务层时用这个桩。 */
+__attribute__((weak)) int vpp_sdk_laguard_reconcile(void)
+{
+	return 0;
+}
+
+/*
+ * 预置若干端口映射（laguard 单元测试专用）。
+ *
+ * 说明：VLAN 测试自己用 add_port() 建端口，所以不能放进 mock_reset；
+ * 这里单独提供，由 test_laguard_mock.c 在用例开始时调用。
+ */
+void mock_lag_setup_ports(void)
+{
+	memset(&vpp_sdk, 0, sizeof(vpp_sdk));
+	vpp_sdk.ready = true;
+	vpp_sdk.nports = 10;
+	for (int i = 0; i < 10; i++) {
+		snprintf(vpp_sdk.ports[i].name, sizeof(vpp_sdk.ports[i].name),
+			 "eth%d", i);
+		snprintf(vpp_sdk.ports[i].vpp_name,
+			 sizeof(vpp_sdk.ports[i].vpp_name), "host-eth%d", i);
+		vpp_sdk.ports[i].sw_if_index = (uint32_t)i;
+	}
 }

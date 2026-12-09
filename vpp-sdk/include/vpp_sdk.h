@@ -186,6 +186,254 @@ bool vpp_sdk_port_exists(const char *ifname);
 /* 打印端口/子接口/BD 影子状态，用于调试和测试日志。 */
 void vpp_sdk_dump(void);
 
+/* ==================================================================
+ * LagGuard（经典攻击防护）
+ *
+ * 对应 VPP 插件 src/plugins/laguard（laguard_plugin.so）。
+ *
+ * 使用顺序：
+ *   1) vpp_sdk_init()；
+ *   2) vpp_sdk_laguard_available() 探测插件；
+ *   3) vpp_sdk_laguard_attack_set_action() 设定动作；
+ *   4) vpp_sdk_laguard_attack_enable_disable() 使能；
+ *   5) 告警用 vpp_sdk_laguard_register_alert_cb() + poll()。
+ *
+ * 动作互斥：DROP / FORWARD_TO_CPU / COPY_TO_CPU 至多一个，
+ * 违反时 SDK 直接返回 -EINVAL，不会把非法配置发到 VPP。
+ * ================================================================== */
+
+/* 攻击检测点：与 laguard.api 的 laguard_attack 逐值一致（追加式演进）。 */
+typedef enum {
+	VPP_SDK_LAGUARD_ATTACK_LAND = 0,
+	VPP_SDK_LAGUARD_ATTACK_LAND_V6 = 1,
+	VPP_SDK_LAGUARD_ATTACK_LAND_PORT = 2,
+	VPP_SDK_LAGUARD_ATTACK_PING_OF_DEATH = 3,
+	VPP_SDK_LAGUARD_ATTACK_PING_OF_DEATH_V6 = 4,
+	VPP_SDK_LAGUARD_ATTACK_JUMBO_OPTION = 5,
+	VPP_SDK_LAGUARD_ATTACK_OVERSIZE = 6,
+	VPP_SDK_LAGUARD_ATTACK_TRAILING_BYTES = 7,
+	VPP_SDK_LAGUARD_ATTACK_SMURF_BROADCAST = 8,
+	VPP_SDK_LAGUARD_ATTACK_SMURF_255 = 9,
+	VPP_SDK_LAGUARD_ATTACK_FRAGGLE_BROADCAST = 10,
+	VPP_SDK_LAGUARD_ATTACK_FRAGGLE_MCAST = 11,
+	VPP_SDK_LAGUARD_ATTACK_SMURF_ECHO6 = 12,
+	VPP_SDK_LAGUARD_ATTACK_UDP_PORT_ZERO = 13,
+	VPP_SDK_LAGUARD_ATTACK_TEARDROP = 14,
+	VPP_SDK_LAGUARD_ATTACK_TEARDROP_V6 = 15,
+	VPP_SDK_LAGUARD_ATTACK_FRAG_DUPLICATE = 16,
+	VPP_SDK_LAGUARD_ATTACK_FRAG_ZERO_LEN = 17,
+	VPP_SDK_LAGUARD_ATTACK_FRAG_TOO_LONG = 18,
+	VPP_SDK_LAGUARD_ATTACK_FRAG_ALIGN = 19,
+	VPP_SDK_LAGUARD_ATTACK_ATOMIC_FRAG = 20,
+	VPP_SDK_LAGUARD_ATTACK_FRAG_HOLE = 21,
+	VPP_SDK_LAGUARD_ATTACK_FRAG_HDR_RSV = 22,
+	VPP_SDK_LAGUARD_ATTACK_ICMP_REFLECT = 23,
+	VPP_SDK_LAGUARD_ATTACK_ICMP_AMP_LIMIT = 24,
+	VPP_SDK_LAGUARD_ATTACK_ICMP_ERR_MALFORMED = 25,
+	VPP_SDK_LAGUARD_ATTACK_IPPROTO_RESERVED = 26,
+	VPP_SDK_LAGUARD_ATTACK_MAX /* 27；不是合法配置值 */
+} vpp_sdk_laguard_attack_t;
+
+/* 命中动作位：与 laguard.api 的 laguard_action 一致。 */
+#define VPP_SDK_LAGUARD_ACTION_NONE            0x0000u
+#define VPP_SDK_LAGUARD_ACTION_DROP            0x0001u
+#define VPP_SDK_LAGUARD_ACTION_FORWARD_TO_CPU  0x0002u
+#define VPP_SDK_LAGUARD_ACTION_COPY_TO_CPU     0x0004u
+#define VPP_SDK_LAGUARD_ACTION_ALERT           0x0008u
+#define VPP_SDK_LAGUARD_ACTION_ALL             0x000fu
+
+/* 去向类动作掩码：三者互斥。 */
+#define VPP_SDK_LAGUARD_ACTION_DISPOSITION_MASK                              \
+	(VPP_SDK_LAGUARD_ACTION_DROP | VPP_SDK_LAGUARD_ACTION_FORWARD_TO_CPU \
+	 | VPP_SDK_LAGUARD_ACTION_COPY_TO_CPU)
+
+/* set_global 的 which_mask 位。 */
+#define VPP_SDK_LAGUARD_GF_GROUP_TIMEOUT   0x0001u
+#define VPP_SDK_LAGUARD_GF_TOMBSTONE_TTL   0x0002u
+#define VPP_SDK_LAGUARD_GF_EXPIRE_INTERVAL 0x0004u
+#define VPP_SDK_LAGUARD_GF_MAX_GROUPS      0x0008u
+#define VPP_SDK_LAGUARD_GF_MAX_FRAG        0x0010u
+#define VPP_SDK_LAGUARD_GF_MTU_LIMIT       0x0020u
+#define VPP_SDK_LAGUARD_GF_FRAGGLE_PORT    0x0040u
+#define VPP_SDK_LAGUARD_GF_LOG_LEVEL       0x0100u
+
+/* 日志级别。 */
+#define VPP_SDK_LAGUARD_LOG_ERROR 0
+#define VPP_SDK_LAGUARD_LOG_WARN  1
+#define VPP_SDK_LAGUARD_LOG_INFO  2
+#define VPP_SDK_LAGUARD_LOG_DEBUG 3
+
+/* 出厂默认值（与插件一致，供上层预填表单）。 */
+#define VPP_SDK_LAGUARD_DEF_GROUP_TIMEOUT_MS   200u
+#define VPP_SDK_LAGUARD_DEF_TOMBSTONE_TTL_MS   2000u
+#define VPP_SDK_LAGUARD_DEF_EXPIRE_INTERVAL_MS 50u
+#define VPP_SDK_LAGUARD_DEF_MAX_GROUPS         2048u
+#define VPP_SDK_LAGUARD_DEF_MAX_FRAG_PER_GROUP 32u
+#define VPP_SDK_LAGUARD_DEF_MTU_LIMIT          9000u
+#define VPP_SDK_LAGUARD_MAX_FRAGGLE_PORTS      32u
+
+/* 一条检测点规则。 */
+struct vpp_sdk_laguard_rule {
+	uint8_t attack;	  /* vpp_sdk_laguard_attack_t */
+	uint8_t enabled;  /* 0/1 */
+	uint16_t actions; /* VPP_SDK_LAGUARD_ACTION_* */
+};
+
+/* 单条统计。 */
+struct vpp_sdk_laguard_stat {
+	uint32_t sw_if_index;
+	uint8_t attack;
+	uint8_t enabled;
+	uint16_t actions;
+	uint64_t packets;
+};
+
+/* 全局参数（get/set 共用）。 */
+struct vpp_sdk_laguard_global {
+	uint32_t group_timeout_ms;
+	uint32_t tombstone_ttl_ms;
+	uint32_t expire_interval_ms;
+	uint32_t max_groups;
+	uint32_t max_frag_per_group;
+	uint32_t mtu_limit;
+	uint32_t n_fraggle_ports;
+	uint32_t fraggle_ports[VPP_SDK_LAGUARD_MAX_FRAGGLE_PORTS];
+	uint32_t icmp_amp_window_ms; /* 一期只读 */
+	uint32_t icmp_amp_limit;     /* 一期只读 */
+	uint8_t log_level;
+	uint32_t punt_reason[4]; /* 只读：ip4-drop/ip4-copy/ip6-drop/ip6-copy */
+};
+
+/* 组表使用量。 */
+struct vpp_sdk_laguard_group_stats {
+	uint32_t groups_active;
+	uint32_t groups_blocked;
+	uint32_t groups_tombstone;
+	uint32_t groups_evicted;
+	uint64_t total_fragments;
+	uint32_t max_groups;
+	uint32_t max_frag_per_group;
+};
+
+/* 告警事件（SDK 内部拷贝，回调返回后失效）。 */
+struct vpp_sdk_laguard_alert {
+	uint32_t sw_if_index;
+	uint8_t attack;
+	uint8_t af;
+	uint8_t action_taken;
+	uint8_t proto;
+	uint8_t src_addr[16];
+	uint8_t dst_addr[16];
+	uint16_t src_port;
+	uint16_t dst_port;
+	uint32_t pkt_len;
+	uint64_t ts_ms;
+};
+
+typedef void (*vpp_sdk_lag_alert_cb_t)(
+	const struct vpp_sdk_laguard_alert *alert, void *arg);
+
+/* ---- 能力 ---- */
+
+/* laguard 插件是否可用（连接成功且消息能力检查通过）。 */
+bool vpp_sdk_laguard_available(void);
+
+/* 某攻击是否受当前插件支持（一期 ICMP_AMP_LIMIT 为 false）。 */
+bool vpp_sdk_laguard_attack_supported(int attack);
+
+/* ---- 按攻击使能 / 设动作 ---- */
+
+/**
+ * 使能/去使能某接口某攻击（只改 enabled）。ifname 非空时忽略 sw_if_index。
+ * @return 0 / -ENODEV / -EINVAL / -ENOSYS / VPP_SDK_ERR
+ */
+int vpp_sdk_laguard_attack_enable_disable(const char *ifname,
+					  uint32_t sw_if_index, int attack,
+					  int enable);
+
+/**
+ * 设定某接口某攻击的动作（只改 actions）。
+ * @param actions VPP_SDK_LAGUARD_ACTION_*；0 = 只计数
+ * @return 0 / -ENODEV / -EINVAL（动作互斥）/ -ENOSYS / VPP_SDK_ERR
+ */
+int vpp_sdk_laguard_attack_set_action(const char *ifname,
+				      uint32_t sw_if_index, int attack,
+				      uint16_t actions);
+
+/* 读取某接口某攻击配置。 */
+int vpp_sdk_laguard_attack_get(const char *ifname, uint32_t sw_if_index,
+			       int attack, struct vpp_sdk_laguard_rule *rule);
+
+/* 读取某接口全部 27 项配置（rules 按 attack 索引）。 */
+int vpp_sdk_laguard_attack_dump(const char *ifname, uint32_t sw_if_index,
+				struct vpp_sdk_laguard_rule *rules, size_t *n);
+
+/* ---- 整接口下发 / 读回 ---- */
+
+int vpp_sdk_laguard_interface_set(const char *ifname, uint32_t sw_if_index,
+				  const uint8_t *enabled,
+				  const uint16_t *actions);
+int vpp_sdk_laguard_interface_get(const char *ifname, uint32_t sw_if_index,
+				  uint32_t *enable_mask, uint16_t *actions);
+
+/* ---- 全局批量 ---- */
+
+/**
+ * 对所有已存在接口使能/去使能某攻击；all_interfaces=1 时作用全部接口。
+ */
+int vpp_sdk_laguard_attack_enable_all(int attack, int enable,
+				      const char *ifname,
+				      uint32_t sw_if_index,
+				      int all_interfaces);
+
+/* 对所有已存在接口设定某攻击动作。 */
+int vpp_sdk_laguard_attack_set_action_all(int attack, uint16_t actions,
+					  const char *ifname,
+					  uint32_t sw_if_index,
+					  int all_interfaces);
+
+/* ---- 默认策略（单一来源在 SDK） ---- */
+
+int vpp_sdk_laguard_set_defaults(const uint8_t *enabled,
+				 const uint16_t *actions);
+
+/* 接口首次出现时套用默认策略；override=1 强制覆盖。 */
+int vpp_sdk_laguard_interface_ensure(const char *ifname,
+				     uint32_t sw_if_index, int override);
+
+/* ---- 统计 / 运维 / 全局参数 ---- */
+
+int vpp_sdk_laguard_get_stats(uint32_t sw_if_index, int attack,
+			      struct vpp_sdk_laguard_stat *stats, size_t *n);
+int vpp_sdk_laguard_get_group_stats(struct vpp_sdk_laguard_group_stats *out);
+int vpp_sdk_laguard_flush_groups(uint32_t sw_if_index, uint8_t af);
+int vpp_sdk_laguard_get_global(struct vpp_sdk_laguard_global *cfg);
+int vpp_sdk_laguard_set_global(const struct vpp_sdk_laguard_global *cfg,
+			       uint32_t which_mask, int port_op, uint32_t port);
+
+/* ---- 告警 ---- */
+
+int vpp_sdk_laguard_register_alert_cb(vpp_sdk_lag_alert_cb_t cb, void *arg);
+int vpp_sdk_laguard_poll(uint32_t timeout_ms);
+
+/* ---- 工具 ---- */
+
+const char *vpp_sdk_laguard_attack_name(int attack);
+int vpp_sdk_laguard_attack_from_name(const char *name);
+const char *vpp_sdk_laguard_action_str(uint16_t actions, char *buf,
+				       size_t n);
+
+/*
+ * 动作分类（与插件 laguard_action_classify 等价）。
+ *
+ * 返回值：
+ *   0 = DROP，1 = FORWARD_TO_CPU，2 = COPY_TO_CPU，3 = 只转发/仅告警；
+ *   <0 = 非法（未知位，或多于一个去向动作）。
+ *
+ * 用途：上层在提交配置前自检，避免把非法动作发到 VPP。
+ */
+int vpp_sdk_laguard_action_classify(uint16_t actions);
+
 /* 最近一次错误字符串（内部静态缓冲区，不需要释放）。 */
 const char *vpp_sdk_last_error(void);
 

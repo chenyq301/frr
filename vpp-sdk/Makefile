@@ -41,7 +41,7 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 # 客户端库顺序：先 vapiclient，再它的依赖。
 LDLIBS    = -lvapiclient -lvppinfra
 
-SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_util.c
+SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_util.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
 
@@ -50,6 +50,7 @@ LIB  = libvppsdk.so
 #   test_vlan_mock 用 mock_vpp_sdk.c 替换真实后端，验证 VLAN 状态机。
 TEST_UTIL = tests/test_util
 TEST_VLAN = tests/test_vlan_mock
+TEST_LAGUARD = tests/test_laguard_mock
 
 all: $(LIB)
 
@@ -66,11 +67,20 @@ $(TEST_VLAN): tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
 		tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
 		src/vpp_sdk_vlan.c src/vpp_sdk_util.c
 
-test: $(TEST_UTIL) $(TEST_VLAN)
+# laguard 单元测试：只链接业务层 + mock，不依赖 VPP 运行时。
+$(TEST_LAGUARD): tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
+		 src/vpp_sdk_laguard.c src/vpp_sdk_util.c \
+		 src/vpp_sdk_internal.h src/vpp_sdk_util.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) $(INCLUDES) -Isrc -DVAPI_EMIT_TYPES_ONLY -o $@ \
+		tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
+		src/vpp_sdk_laguard.c src/vpp_sdk_util.c
+
+test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD)
 	./$(TEST_UTIL)
 	./$(TEST_VLAN)
+	./$(TEST_LAGUARD)
 
 clean:
-	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN)
+	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD)
 
 .PHONY: all clean test

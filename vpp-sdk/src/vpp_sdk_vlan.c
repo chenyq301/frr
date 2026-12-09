@@ -810,6 +810,22 @@ int vpp_sdk_reconcile(void)
 		return rv;
 	}
 
+	/*
+	 * laguard 重放：放在 VLAN 部分之后。
+	 *
+	 * 注意：
+	 *   - 失败不阻断 VLAN 对账，只记录第一个错误；
+	 *   - 插件未加载时返回 -ENOSYS，属正常情况，静默忽略；
+	 *   - 顺序由 vpp_sdk_laguard_reconcile 内部保证
+	 *     （global -> 每接口 interface_set -> 告警订阅）。
+	 */
+	{
+		int lag_rv = vpp_sdk_laguard_reconcile();
+
+		if (lag_rv && lag_rv != -ENOSYS && !first)
+			first = lag_rv;
+	}
+
 	for (int i = 0; i < vpp_sdk_desired.nports; i++) {
 		struct vpp_sdk_port_cfg *cfg = &vpp_sdk_desired.ports[i];
 		struct vpp_port *p;
