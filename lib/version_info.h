@@ -19,7 +19,21 @@
 extern "C" {
 #endif
 
+/*
+ * 产品信息文件。
+ *
+ * 运行时的 /etc/frr/port-mapping.json 由安装清单按板型生成：
+ *   - VPP 版型     -> hsai/port-mapping.json（hardware_model=docker-vpp）
+ *   - 非 VPP 版型  -> xnt_app/hsai/port-mapping.json
+ * 若环境没有安装文件（例如只拷了二进制），回退到板型模板：
+ *   -DHSL_PORT_MAP_TPL_VPP 时读取 /usr/share/frr/hsai/port-mapping.json。
+ */
 #define FRR_VERSION_INFO_FILE "/etc/frr/port-mapping.json"
+#ifdef HSL_PORT_MAP_TPL_VPP
+#define FRR_VERSION_INFO_TPL "/usr/share/frr/hsai/port-mapping.json"
+#else
+#define FRR_VERSION_INFO_TPL "/usr/share/frr/xnt_app/hsai/port-mapping.json"
+#endif
 #define FRR_VERSION_INFO_ENV "FRR_VERSION_INFO_FILE"
 #define FRR_VERSION_INFO_COMPANY_DEFAULT "国信蓝盾"
 #define FRR_VERSION_INFO_SOFTWARE_VERSION_DEFAULT "0.1"

@@ -16,10 +16,56 @@
 #include "hsai/hsai_log.h"
 
 /*
- * 只有 VPP 构建（-DHSL_USE_VPP_SDK）才需要 vpp_sdk.h 和函数实现；
- * 普通 FRR 构建会编译成空翻译单元，不依赖 vpp-sdk 头文件。
+ * 只有 VPP 构建（-DHSL_USE_VPP_SDK）才需要 vpp_sdk.h 和完整实现；
+ * 普通 FRR 构建（build_frr.sh 默认没有 --with-vpp-sdk）也要提供
+ * hsai_vpp_* 符号，统一返回 -ENODEV，让 hsai.c 的 NOTSUP 映射
+ * 正常工作，否则 zebra 链接会报 undefined reference。
  */
-#ifdef HSL_USE_VPP_SDK
+#ifndef HSL_USE_VPP_SDK
+
+#include <errno.h>
+
+int hsai_vpp_ready(void)
+{
+	return -ENODEV;
+}
+
+int hsai_vpp_vlan_create(uint16_t vlan)
+{
+	(void)vlan;
+	return -ENODEV;
+}
+
+int hsai_vpp_vlan_delete(uint16_t vlan)
+{
+	(void)vlan;
+	return -ENODEV;
+}
+
+int hsai_vpp_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
+			     uint16_t access_vlan, uint16_t native_vlan,
+			     const uint8_t *allow_map)
+{
+	(void)ifindex;
+	(void)enabled;
+	(void)trunk;
+	(void)access_vlan;
+	(void)native_vlan;
+	(void)allow_map;
+	return -ENODEV;
+}
+
+int hsai_vpp_vlan_probe(uint16_t vlan, bool *exists, bool *owned)
+{
+	(void)vlan;
+	if (exists)
+		*exists = false;
+	if (owned)
+		*owned = false;
+	return -ENODEV;
+}
+
+#else /* HSL_USE_VPP_SDK */
 #include "vpp_sdk.h"
 
 #include <errno.h>

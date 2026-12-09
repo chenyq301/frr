@@ -22,13 +22,57 @@
 #define HSL_PORT_MAP_PATH_LEN 256
 #define HSL_PORT_MAP_DEFAULT_FILE "/etc/frr/port-mapping.json"
 
+/*
+ * 板型 FLAG：port-mapping.json 的编译期默认路径。
+ *
+ * 改动背景：
+ *   - 原先候选列表只有 xnt_app/hsai/port-mapping.json（v26.06 vendor 参考树）；
+ *   - VPP 版型（docker-vpp）的端口映射模板放在 src/hsai/port-mapping.json，
+ *     与 HSL/HSAI 的 VPP 后端同目录维护；
+ *   - 两种板型的 port-mapping schema 完全一致，只靠 hardware_model
+ *     区分（"docker" vs "docker-vpp"），因此 HSL 行为不变。
+ *
+ * 优先级：
+ *   1) 环境变量 HSL_PORT_MAPPING_FILE（测试/现场覆盖）；
+ *   2) /etc/frr/port-mapping.json（安装后由 manifest 复制，最高）；
+ *   3) 编译期 FLAG 指定的模板：
+ *        -DHSL_PORT_MAP_TPL_VPP    → src/hsai/port-mapping.json
+ *        -DHSL_PORT_MAP_TPL_VENDOR → xnt_app/hsai/port-mapping.json（默认）
+ *   4) 其余运行时候选路径（安装树/源码树/固件）。
+ *
+ * 注意：候选列表顺序即“板型判断”的结果；构建侧（zebra/subdir.am）
+ * 通过 --enable-vpp-sdk 或 HSL_USE_VPP_SDK 打开 VPP 板型 FLAG。
+ */
+#ifdef HSL_PORT_MAP_TPL_VPP
+#define HSL_PORT_MAP_TPL_PATH \
+	"/usr/share/frr/hsai/port-mapping.json"
+#else
+#define HSL_PORT_MAP_TPL_PATH \
+	"/usr/share/frr/xnt_app/hsai/port-mapping.json"
+#endif
+
 static const char *hsl_port_map_candidates[] = {
+	HSL_PORT_MAP_TPL_PATH,                    /* 编译期板型模板 */
+#ifdef HSL_PORT_MAP_TPL_VPP
+	"/fw" HSL_PORT_MAP_TPL_PATH,              /* 只读固件层 */
+	"hsai/port-mapping.json",                 /* 源码树直接运行 */
+#endif
 	"/usr/share/frr/xnt_app/hsai/port-mapping.json",
 	"/fw/usr/share/frr/xnt_app/hsai/port-mapping.json",
 	"/src/xnt_app/hsai/port-mapping.json",
 	"xnt_app/hsai/port-mapping.json",
 	NULL,
 };
+
+/* 编译期选择的板型（用于日志和 show 命令）。 */
+const char *hsl_port_map_board(void)
+{
+#ifdef HSL_PORT_MAP_TPL_VPP
+	return "vpp";
+#else
+	return "vendor";
+#endif
+}
 
 static char loaded_path[HSL_PORT_MAP_PATH_LEN];
 static unsigned int loaded_count;
@@ -220,6 +264,39 @@ int hsl_port_map_load(const char *path)
 					switch_mode = HSL_SWITCH_MODE_LINUX;
 			}
 		}
+
+	/*
+	 * 板型校验（只告警，不阻断）：
+	 *   - 用编译期 FLAG 选中的 port-mapping 时，hardware_model 应
+	 *     与板型匹配（VPP 板型期望 docker-vpp）；
+	 *   - 现场手工替换文件导致不一致时打印告警，便于定位。
+	 */
+	{
+		char *hw_key = strstr(buf, "\"hardware_model\"");
+		char *hw_colon;
+		char *hw_start;
+		char *hw_end;
+
+		if (hw_key && (hw_colon = strchr(hw_key, ':')) != NULL &&
+		    (hw_start = strchr(hw_colon, '"')) != NULL) {
+			hw_start++;
+			hw_end = strchr(hw_start, '"');
+			if (hw_end && (size_t)(hw_end - hw_start) < 32) {
+				char model[32] = {0};
+
+				memcpy(model, hw_start,
+				       (size_t)(hw_end - hw_start));
+#ifdef HSL_PORT_MAP_TPL_VPP
+				if (strcmp(model, "docker-vpp") != 0)
+					HSL_LOG(HSL_DBG_IF, "PORT-MAP: %s "
+						"hardware_model=%s, expected "
+						"docker-vpp", path, model);
+#else
+				(void)model;
+#endif
+			}
+		}
+	}
 	}
 
 	p = buf;
@@ -344,5 +421,9 @@ int hsl_port_map_load_default(void)
 		HSL_LOG(HSL_DBG_ERROR,
 			"PORT-MAP: load %s failed: %s", path,
 			hsl_status_str(ret));
+	else
+		HSL_LOG(HSL_DBG_API | HSL_DBG_IF | HSL_DBG_LAG,
+			"PORT-MAP: board=%s path=%s ports=%u", hsl_port_map_board(),
+			path, loaded_count);
 	return ret;
 }

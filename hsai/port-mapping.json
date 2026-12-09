@@ -1,0 +1,44 @@
+{
+    "company": "国信蓝盾",
+    "software_version": "0.1",
+    "hardware_model": "docker-vpp",
+    "switch_mode": "linux",
+    "ports": [
+        {
+            "logic_port": "0x0001",
+            "ifindex": 1,
+            "name": "p1",
+            "type": "PHY"
+        },
+        {
+            "logic_port": "0x0000",
+            "ifindex": 2,
+            "name": "p2",
+            "type": "PHY"
+        },
+        {
+            "logic_port": "0x0003",
+            "ifindex": 3,
+            "name": "p3",
+            "type": "PHY"
+        },
+        {
+            "logic_port": "0x0002",
+            "ifindex": 4,
+            "name": "p4",
+            "type": "PHY"
+        },
+        {
+            "logic_port": "0x0004",
+            "ifindex": 5,
+            "name": "p5",
+            "type": "PHY"
+        },
+        {
+            "logic_port": "0x0005",
+            "ifindex": 6,
+            "name": "p6",
+            "type": "PHY"
+        }
+    ]
+}

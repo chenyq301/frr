@@ -48,6 +48,14 @@ int hsl_port_map_load(const char *path);
 int hsl_port_map_load_default(void);
 const char *hsl_port_map_default_path(void);
 const char *hsl_port_map_loaded_path(void);
+
+/*
+ * 编译期板型标识：由 HSL_PORT_MAP_TPL_VPP 宏决定。
+ *   "vpp"    -> src/hsai/port-mapping.json（hardware_model=docker-vpp）
+ *   "vendor" -> xnt_app/hsai/port-mapping.json（hardware_model=docker）
+ * 供日志/诊断使用，不参与配置决策。
+ */
+const char *hsl_port_map_board(void);
 unsigned int hsl_port_map_count(void);
 
 #endif /* HSL_PORT_MAP_H */

@@ -41,7 +41,8 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 # 客户端库顺序：先 vapiclient，再它的依赖。
 LDLIBS    = -lvapiclient -lvppinfra
 
-SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_util.c
+SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_util.c \
+       src/vpp_sdk_portmap.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
 
@@ -51,11 +52,12 @@ LIB  = libvppsdk.so
 TEST_UTIL = tests/test_util
 TEST_VLAN = tests/test_vlan_mock
 TEST_LAGUARD = tests/test_laguard_mock
+TEST_PORTMAP = tests/test_portmap
 
 all: $(LIB)
 
 $(LIB): $(SRCS)
-	$(CC) $(CFLAGS) $(INCLUDES) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(TEST_UTIL): tests/test_util.c src/vpp_sdk_util.c src/vpp_sdk_util.h
 	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ tests/test_util.c src/vpp_sdk_util.c
@@ -63,24 +65,39 @@ $(TEST_UTIL): tests/test_util.c src/vpp_sdk_util.c src/vpp_sdk_util.h
 $(TEST_VLAN): tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
 	      src/vpp_sdk_vlan.c src/vpp_sdk_util.c \
 	      src/vpp_sdk_internal.h src/vpp_sdk_util.h
-	$(CC) $(CFLAGS) $(INCLUDES) -Isrc -DVAPI_EMIT_TYPES_ONLY -o $@ \
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc \
+		-DVAPI_EMIT_TYPES_ONLY -o $@ \
 		tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
 		src/vpp_sdk_vlan.c src/vpp_sdk_util.c
 
 # laguard 单元测试：只链接业务层 + mock，不依赖 VPP 运行时。
+# 注意：laguard.api.vapi.h 是 VPP 源码生成的插件头，可能不在安装树中，
+# 需要 VPP_SDK_EXTRA_INCLUDES 指向 build-vpp-native/vpp/CMakeFiles/vpp-api。
 $(TEST_LAGUARD): tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 		 src/vpp_sdk_laguard.c src/vpp_sdk_util.c \
 		 src/vpp_sdk_internal.h src/vpp_sdk_util.h include/vpp_sdk.h
-	$(CC) $(CFLAGS) $(INCLUDES) -Isrc -DVAPI_EMIT_TYPES_ONLY -o $@ \
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc \
+		-DVAPI_EMIT_TYPES_ONLY -o $@ \
 		tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 		src/vpp_sdk_laguard.c src/vpp_sdk_util.c
 
-test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD)
+# 端口映射单元测试：只链接 portmap + util + 桩，不依赖 VPP 运行时。
+# portmap.c 用 -DVPP_SDK_PORTMAP_UNIT_TEST 编译，改用 tests/ 下的
+# 同构结构体定义，从而不需要 vapi/vlib 头文件。
+$(TEST_PORTMAP): tests/test_portmap.c src/vpp_sdk_portmap.c src/vpp_sdk_util.c \
+		 tests/vpp_sdk_portmap_testcfg.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Itests \
+		-DVPP_SDK_PORTMAP_UNIT_TEST -o $@ \
+		tests/test_portmap.c src/vpp_sdk_portmap.c src/vpp_sdk_util.c
+
+test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP)
 	./$(TEST_UTIL)
 	./$(TEST_VLAN)
 	./$(TEST_LAGUARD)
+	./$(TEST_PORTMAP)
 
 clean:
-	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD)
+	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) \
+		$(TEST_PORTMAP)
 
 .PHONY: all clean test

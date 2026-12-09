@@ -150,9 +150,14 @@ void zebra_hal_lib_init(void)
 	hsl_lag_init();
 	hsl_if_init();
 	hsl_mirror_init();
-	/* Physical port set is fixed at startup: load the SDK logic_port <-> ifindex
-	 * mapping from xnt_app/hsai/port-mapping.json.  After this point only AGG
-	 * and SVI interfaces may be created/deleted dynamically.
+	/*
+	 * 物理端口集合在启动时固定：加载 SDK logic_port <-> ifindex 映射。
+	 *
+	 * 文件路径由板型 FLAG 决定（见 hsl_port_map.c）：
+	 *   - VPP 版型（HSL_PORT_MAP_TPL_VPP）：src/hsai/port-mapping.json，
+	 *     安装为 /etc/frr/port-mapping.json，hardware_model=docker-vpp；
+	 *   - 非 VPP 版型：xnt_app/hsai/port-mapping.json。
+	 * 启动后只允许 AGG 和 SVI 接口动态创建/删除。
 	 */
 	(void)hsl_port_map_load_default();
 	hsl_packet_set_switch_mode(hsl_port_map_switch_mode() ==

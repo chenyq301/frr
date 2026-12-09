@@ -43,6 +43,10 @@ zebra_zebra_CPPFLAGS = $(AM_CPPFLAGS)
 if HAVE_VPP_SDK
 VPP_SDK_LIB = /vpp-sdk-lib
 zebra_zebra_CPPFLAGS += -I$(top_srcdir)/vpp-sdk/include -DHSL_USE_VPP_SDK
+# 板型 FLAG：VPP 版型的端口映射模板是 src/hsai/port-mapping.json
+# （hardware_model=docker-vpp），HSL 端口映射加载器据此选择模板路径。
+# 非 VPP 构建不定义该宏，继续使用 xnt_app/hsai/port-mapping.json。
+zebra_zebra_CPPFLAGS += -DHSL_PORT_MAP_TPL_VPP
 zebra_zebra_LDFLAGS = -Wl,--allow-shlib-undefined
 zebra_zebra_LDADD += -L$(VPP_SDK_LIB) -lvppsdk
 endif
@@ -366,11 +370,28 @@ zebra_zebra_dplane_dpdk_la_CFLAGS = $(DPDK_CFLAGS)
 zebra_zebra_dplane_dpdk_la_LIBADD  = $(DPDK_LIBS)
 
 # xnt_app / xnt_tl_doc are the vendor HSAI reference sources and docs.
-# The port-mapping.json is packaged as /etc/frr/port-mapping.json and is the
-# single runtime source for the fixed physical port set.
+#
+# port-mapping.json 按板型打包：
+#   - VPP 版型（--with-vpp-sdk）：installsrc/hsai/port-mapping.json
+#     安装为 /etc/frr/port-mapping.json，hardware_model=docker-vpp；
+#   - 非 VPP 版型：installsrc/xnt_app/hsai/port-mapping.json，
+#     hardware_model=docker。
+# 两者同时作为 HSL 端口映射的编译期候选模板（见 hsl_port_map.c 的
+# HSL_PORT_MAP_TPL_* FLAG）。
 frrportmapdir = $(sysconfdir)/frr
-dist_frrportmap_DATA = \
-	xnt_app/hsai/port-mapping.json
+hsaitpldir = $(datadir)/frr/hsai
+xntapptpldir = $(datadir)/frr/xnt_app/hsai
+
+# 两种板型模板都分发，便于现场按 hardware_model 切换。
+dist_frrportmap_DATA =
+if HAVE_VPP_SDK
+dist_frrportmap_DATA += hsai/port-mapping.json
+else
+dist_frrportmap_DATA += xnt_app/hsai/port-mapping.json
+endif
+
+dist_hsaitpl_DATA = hsai/port-mapping.json
+dist_xntapptpl_DATA = xnt_app/hsai/port-mapping.json
 
 # Interfaces used internally by the switch/packet dataplane or by test labs.
 # They remain in the kernel but must not become zebra interfaces.
@@ -379,5 +400,6 @@ dist_zebra_ignore_DATA = \
 	zebra/zebra-ignore.json
 
 EXTRA_DIST += \
+	hsai/port-mapping.json \
 	xnt_app \
 	xnt_tl_doc

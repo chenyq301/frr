@@ -27,6 +27,11 @@
 #define VPP_SDK_PORT_MAP_TEXT_DEFAULT "/etc/frr/vpp-port-map.conf"
 
 /*
+ * note: 静态端口清单来自 /etc/frr/port-mapping.json（与 HSL 共用），
+ * 上面的 vpp-port-map.* 只用于指定 VPP 侧名字（可选的第二层映射）。
+ */
+
+/*
  * vapi/vapi.h：
  *   - 定义 vapi_ctx_t / vapi_error_e / VAPI_OK / VAPI_MODE_BLOCKING；
  *   - 声明 vapi_ctx_alloc/free、vapi_connect/disconnect、vapi_send/recv、
@@ -107,6 +112,47 @@ struct vpp_sdk {
 
 	struct vpp_port ports[VPP_SDK_MAX_PORTS];
 	int nports;
+
+	/*
+	 * 下一次 tun / TAP 事件回调时重新 dump 端口。
+	 *
+	 * 只有 VPP 新出现/消失 tun、TAP 时才使用；linux-cp 插件会为
+	 * 每个 tap（tun0 等）触发产生事件，此时需要把新的 sw_if_index
+	 * 补进端口映射，否则 HSL 拿不到 linux-cp 接口的 VPP 索引。
+	 */
+	bool need_reload_ports;
+};
+
+/*
+ * 端口映射表项（见 vpp_sdk_portmap.c）。
+ *
+ * 数据来源：/etc/frr/port-mapping.json（与 HSL 共用同一份文件）。
+ *   linux_name    : Linux 接口名，zebra/HSL 视角；
+ *   linux_ifindex : Linux ifindex（name 存在时以 name 解析结果为准）；
+ *   logic_port    : 转发面 gport（HSAI logic_port），仅透传/日志用；
+ *   vpp_name      : 绑定到的 VPP 接口名，由 sw_interface_dump 结果填充；
+ *   sw_if_index   : 绑定到的 VPP 顶层接口索引，0 表示尚未就绪；
+ *   bound         : 是否已完成一次成功绑定；
+ *   link_up       : 绑定时父接口 flags 的 IFF_UP 近似值。
+ *
+ * 生命周期与 struct vpp_sdk 分离：
+ *   - vpp_sdk_init() 会 memset(struct vpp_sdk)，但映射表保持；
+ *   - VPP 重启后只有 sw_if_index/vpp_name 需要重新绑定，
+ *     Linux 名与 logic_port 不变。
+ */
+struct vpp_sdk_portmap_entry {
+	char linux_name[IFNAMSIZ];
+	uint32_t linux_ifindex;
+	uint32_t logic_port;
+	char *vpp_name;		/* 堆分配，可为 NULL */
+	uint32_t sw_if_index;
+	bool bound;
+	bool link_up;
+};
+
+struct vpp_sdk_portmap {
+	struct vpp_sdk_portmap_entry entries[VPP_SDK_MAX_PORTS];
+	int count;
 };
 
 /*
@@ -194,6 +240,22 @@ void vpp_sdk_set_error(const char *fmt, ...)
 int vpp_sdk_reload_ports(void);
 /* 按 Linux 名或 VPP 名查找端口影子对象。 */
 struct vpp_port *vpp_sdk_find_port(const char *ifname);
+
+/*
+ * 以下函数由 vpp_sdk_portmap.c 实现（端口映射：port-mapping.json +
+ * iflink + sw_interface_dump 绑定）。具体语义见该文件头注释。
+ */
+int vpp_sdk_port_map_load(void);
+void vpp_sdk_port_map_reset(void);
+int vpp_sdk_port_map_bind(void);
+struct vpp_sdk_portmap_entry *vpp_sdk_port_map_find(const char *linux_name);
+uint32_t vpp_sdk_port_map_sw_if_index(const char *linux_name);
+const char *vpp_sdk_port_map_vpp_name(const char *linux_name);
+const char *vpp_sdk_port_map_linux_by_vpp_name(const char *vpp_name);
+int vpp_sdk_port_map_count(void);
+void vpp_sdk_port_map_dump(void);
+/* 按 sw_if_index 在 dump 表中反查端口（不检查占用）。 */
+struct vpp_port *vpp_sdk_port_find_by_index_locked(uint32_t sw_if_index);
 
 /*
  * 一次 binary API 请求/应答的完成上下文。

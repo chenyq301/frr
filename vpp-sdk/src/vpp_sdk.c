@@ -273,7 +273,9 @@ void vpp_sdk_warn(const char *fmt, ...)
 	va_list ap;
 
 	va_start(ap, fmt);
-	vpp_sdk_vlog(VPP_SDK_LOG_WARN, fmt, ap);
+	/* WARN 级别值（1）小于 INFO（2），按原逻辑会被滤掉；
+	 * 非致命告警改用 INFO 槽位输出，保证默认级别可见。 */
+	vpp_sdk_vlog(VPP_SDK_LOG_INFO, fmt, ap);
 	va_end(ap);
 }
 
@@ -1472,172 +1474,16 @@ static void port_free(struct vpp_port *p)
 }
 
 /*
- * 端口映射文件。
+ * 端口映射已整体迁到 vpp_sdk_portmap.c：
+ *   - 静态端口清单来自 /etc/frr/port-mapping.json（与 HSL 共用）；
+ *   - 可选的 /etc/frr/vpp-port-map.json 只用来指定 VPP 侧名字；
+ *   - sw_interface_dump 之后由 vpp_sdk_port_map_bind() 完成配对。
  *
- * 背景：默认假设 VPP 名是 "host-<linux>"（af_packet）。真实部署里
- * 可能使用其它命名（例如 dpdk 口、bond、长名字），靠字符串截断
- * 和硬编码前缀会映射错误。
- *
- * 格式（VPP_SDK_PORT_MAP 或 /etc/frr/vpp-port-map.json）：
- *   {"ports":[
- *     {"ifname":"to-h1","vpp_name":"host-to-h1"},
- *     {"ifname":"uplink1","vpp_name":"GigabitEthernet0/8/0"}
- *   ]}
- * 同时兼容行式文本：
- *   # linux名   VPP名
- *   to-h1       host-to-h1
- *
- * 解析失败的条目会告警并跳过；文件不存在时回退默认命名规则。
+ * 这里保留一个薄包装，保持原有调用点不变。
  */
-struct vpp_sdk_port_map_entry {
-	char linux_name[IFNAMSIZ];
-	char vpp_name[64];
-};
-
-static struct vpp_sdk_port_map_entry vpp_sdk_port_map[VPP_SDK_MAX_PORTS];
-static int vpp_sdk_port_map_count;
-static bool vpp_sdk_port_map_loaded;
-
-/* 添加一条端口映射（忽略重复/表满）。 */
-static void port_map_add(const char *linux_name, const char *vpp_name)
-{
-	if (vpp_sdk_port_map_count >= VPP_SDK_MAX_PORTS) {
-		vpp_sdk_warn("port map: too many entries");
-		return;
-	}
-	snprintf(vpp_sdk_port_map[vpp_sdk_port_map_count].linux_name,
-		 sizeof(vpp_sdk_port_map[0].linux_name), "%s", linux_name);
-	snprintf(vpp_sdk_port_map[vpp_sdk_port_map_count].vpp_name,
-		 sizeof(vpp_sdk_port_map[0].vpp_name), "%s", vpp_name);
-	vpp_sdk_port_map_count++;
-}
-
-/* 读取整个映射文件；失败返回 NULL。 */
-static char *port_map_read_file(const char *path, size_t *len)
-{
-	FILE *fp;
-	long size;
-	char *buf;
-	size_t n;
-
-	fp = fopen(path, "r");
-	if (!fp)
-		return NULL;
-	if (fseek(fp, 0, SEEK_END) != 0 || (size = ftell(fp)) < 0 ||
-	    size > (1024 * 1024)) {
-		fclose(fp);
-		return NULL;
-	}
-	if (fseek(fp, 0, SEEK_SET) != 0) {
-		fclose(fp);
-		return NULL;
-	}
-	buf = malloc((size_t)size + 1);
-	if (!buf) {
-		fclose(fp);
-		return NULL;
-	}
-	n = fread(buf, 1, (size_t)size, fp);
-	fclose(fp);
-	buf[n] = '\0';
-	if (len)
-		*len = n;
-	return buf;
-}
-
-/*
- * 读取端口映射文件（JSON 优先，兼容行式文本）。
- *
- * JSON schema：
- *   {"ports":[{"ifname":"to-h1","vpp_name":"host-to-h1"}, ...]}
- * 行式文本：
- *   to-h1 host-to-h1
- *
- * 路径选择：VPP_SDK_PORT_MAP 环境变量 > /etc/frr/vpp-port-map.json >
- * /etc/frr/vpp-port-map.conf。只读一次。
- */
-static void vpp_sdk_port_map_load(void)
-{
-	const char *env = getenv("VPP_SDK_PORT_MAP");
-	const char *path = NULL;
-	char *buf;
-	size_t len = 0;
-
-	if (vpp_sdk_port_map_loaded)
-		return;
-	vpp_sdk_port_map_loaded = true;
-
-	if (env && env[0])
-		path = env;
-	else if (access(VPP_SDK_PORT_MAP_DEFAULT, F_OK) == 0)
-		path = VPP_SDK_PORT_MAP_DEFAULT;
-	else if (access(VPP_SDK_PORT_MAP_TEXT_DEFAULT, F_OK) == 0)
-		path = VPP_SDK_PORT_MAP_TEXT_DEFAULT;
-	else
-		return;
-
-	buf = port_map_read_file(path, &len);
-	if (!buf) {
-		if (env && env[0])
-			vpp_sdk_warn("port map %s not readable: %s", path,
-				     strerror(errno));
-		return;
-	}
-
-	const char *p = buf;
-	while (*p && isspace((unsigned char)*p))
-		p++;
-
-	if (*p == '{' || *p == '[') {
-		for (int i = 0;; i++) {
-			char linux_name[IFNAMSIZ] = "";
-			char vpp_name[64] = "";
-			int rc = vpp_sdk_port_map_parse_json(
-				buf, i, linux_name, sizeof(linux_name),
-				vpp_name, sizeof(vpp_name));
-
-			if (rc == 0)
-				break;
-			if (rc < 0) {
-				vpp_sdk_warn("port map %s: invalid JSON entry",
-					     path);
-				break;
-			}
-			port_map_add(linux_name, vpp_name);
-		}
-	} else {
-		char *save = NULL, *line;
-
-		for (line = strtok_r(buf, "\n", &save); line;
-		     line = strtok_r(NULL, "\n", &save)) {
-			char linux_name[IFNAMSIZ] = "";
-			char vpp_name[64] = "";
-			int rc = vpp_sdk_port_map_parse(
-				line, linux_name, sizeof(linux_name),
-				vpp_name, sizeof(vpp_name));
-
-			if (rc == 0)
-				continue;
-			if (rc < 0) {
-				vpp_sdk_warn("port map %s: ignore invalid line",
-					     path);
-				continue;
-			}
-			port_map_add(linux_name, vpp_name);
-		}
-	}
-
-	free(buf);
-	vpp_sdk_log("port map %s: %d entries", path, vpp_sdk_port_map_count);
-}
-
-/* 按 VPP 名查映射的 Linux 名；未配置返回 NULL。 */
 static const char *vpp_sdk_port_map_linux(const char *vpp_name)
 {
-	for (int i = 0; i < vpp_sdk_port_map_count; i++)
-		if (!strcmp(vpp_sdk_port_map[i].vpp_name, vpp_name))
-			return vpp_sdk_port_map[i].linux_name;
-	return NULL;
+	return vpp_sdk_port_map_linux_by_vpp_name(vpp_name);
 }
 
 /*
@@ -1693,6 +1539,21 @@ static struct vpp_port *port_add(const char *vpp_name, uint32_t sw_if_index,
 	p->sw_if_index = sw_if_index;
 	p->parent_mtu = mtu;
 	p->parent_flags = flags;
+	/*
+	 * 端口已纳入 vpp_sdk.ports；如果它来自静态映射，把 Linux 名
+	 * 同步回映射表，避免两套名字（p1 / host-p1）不一致。
+	 */
+	{
+		struct vpp_sdk_portmap_entry *e = vpp_sdk_port_map_find(name);
+
+		if (e && e->sw_if_index != sw_if_index) {
+			e->sw_if_index = sw_if_index;
+			if (!e->vpp_name)
+				e->vpp_name = strdup(vpp_name);
+			e->bound = true;
+		}
+	}
+
 	/* 按 VLAN 最大值分配，简化按 vid 的直接索引；4095 个元素/端口。 */
 	p->tagged_subif = calloc(VPP_SDK_VLAN_MAX + 1,
 				 sizeof(*p->tagged_subif));
@@ -1753,8 +1614,19 @@ static vapi_error_e sw_if_dump_cb(struct vapi_ctx_s *ctx, void *arg,
 		name[64] = '\0';
 		/* mtu[0] 是 L3 MTU，flags 含 ADMIN_UP/LINK_UP 状态。 */
 		if (port_add(name, reply->sw_if_index, reply->mtu[0],
-			     reply->flags))
+			     reply->flags)) {
 			dump->count++;
+			/*
+			 * af_packet / linux-cp 动态创建的接口（host-*、
+			 * tun*、tap*）不来自静态 port-mapping.json，
+			 * 记录一次“需要重新 dump”，让下一次事件回调
+			 * 把它们纳入端口映射（见 vpp_sdk_init_once）。
+			 */
+			if (!strncmp(name, "host-", 5) ||
+			    !strncmp(name, "tun", 3) ||
+			    !strncmp(name, "tap", 3))
+				vpp_sdk.need_reload_ports = true;
+		}
 	}
 
 	if (is_last)
@@ -1806,7 +1678,18 @@ static int vpp_sdk_reload_ports_locked(void)
 		vpp_sdk_send_failed((int)rv, "sw_interface_dump");
 		return VPP_SDK_ERR;
 	}
-	return vpp_sdk_wait(&dump.call);
+	rv = vpp_sdk_wait(&dump.call);
+	if (rv != 0)
+		return rv;
+
+	/*
+	 * dump 只说明“VPP 里有什么”；静态端口清单（port-mapping.json）
+	 * 才说明“应该有哪些”。这里把两者配对，把 VPP 名/sw_if_index
+	 * 写回映射表，未就绪的条目保持 sw_if_index=0 并告警。
+	 */
+	(void)vpp_sdk_port_map_bind();
+	vpp_sdk.need_reload_ports = false;
+	return 0;
 }
 
 /* 公共入口：加锁后重新 dump 端口。 */
@@ -1820,12 +1703,36 @@ int vpp_sdk_reload_ports(void)
 	return rv;
 }
 
-/* 按 Linux 名或 VPP 名查找端口；找不到返回 NULL。 */
+/* 按 sw_if_index 在 dump 表中反查端口（不加锁，调用方持锁）。 */
+struct vpp_port *vpp_sdk_port_find_by_index_locked(uint32_t sw_if_index)
+{
+	for (int i = 0; i < vpp_sdk.nports; i++)
+		if (vpp_sdk.ports[i].sw_if_index == sw_if_index)
+			return &vpp_sdk.ports[i];
+	return NULL;
+}
+
+/*
+ * 按 Linux 名或 VPP 名查找端口；找不到返回 NULL。
+ *
+ * 查找顺序：
+ *   1) 若 ifname 是静态映射里的 Linux 名（port-mapping.json），
+ *      先用绑定得到的 sw_if_index 反查 dump 表，避免 VPP 侧改名
+ *      导致名字对不上；
+ *   2) 再按 dump 表里的 Linux 名/VPP 名精确匹配。
+ */
 static struct vpp_port *vpp_sdk_find_port_locked(const char *ifname)
 {
-	for (int i = 0; i < vpp_sdk.nports; i++) {
-		struct vpp_port *p = &vpp_sdk.ports[i];
+	uint32_t idx = vpp_sdk_port_map_sw_if_index(ifname);
+	struct vpp_port *p;
 
+	if (idx) {
+		p = vpp_sdk_port_find_by_index_locked(idx);
+		if (p)
+			return p;
+	}
+	for (int i = 0; i < vpp_sdk.nports; i++) {
+		p = &vpp_sdk.ports[i];
 		if (!strcmp(p->name, ifname) || !strcmp(p->vpp_name, ifname))
 			return p;
 	}
@@ -1856,6 +1763,51 @@ int vpp_sdk_if_name_by_index(uint32_t sw_if_index, char *buf, size_t len)
 	vpp_sdk_unlock();
 	return rv;
 }
+
+/*
+ * 公共入口：接口是否已映射到 VPP。
+ *
+ * 判定顺序：
+ *   1) 端口映射表（port-mapping.json）里绑定成功；
+ *   2) 或 dump 表里已有同名端口（dump-only 模式）。
+ */
+bool vpp_sdk_port_mapped(const char *ifname)
+{
+	bool ok;
+
+	if (!ifname || !ifname[0])
+		return false;
+	vpp_sdk_lock();
+	ok = vpp_sdk_port_map_sw_if_index(ifname) != 0 ||
+	     vpp_sdk_find_port_locked(ifname) != NULL;
+	vpp_sdk_unlock();
+	return ok;
+}
+
+/*
+ * 公共入口：强制重新 dump 端口映射。
+ *
+ * 使用场景：VPP 新增 af_packet / linux-cp tap / bond 接口后，
+ * 上层无法感知 VPP 的接口变化，需要显式触发重建。
+ * 注意：重建会清空 vpp_sdk.ports 上的影子成员关系（BD 归属），
+ * 期望配置（vpp_sdk_desired）不受影响，之后的 apply/reconcile 会重建。
+ */
+int vpp_sdk_ports_resync(void)
+{
+	int rv;
+
+	vpp_sdk_lock();
+	if (!vpp_sdk.ready) {
+		vpp_sdk_unlock();
+		return VPP_SDK_ERR;
+	}
+	rv = vpp_sdk_reload_ports_locked();
+	vpp_sdk_unlock();
+	return rv;
+}
+
+/* 静态声明，避免使用处与定义顺序耦合。 */
+static int vpp_sdk_reload_ports_locked(void);
 
 /* 公共入口：加锁查找端口。 */
 struct vpp_port *vpp_sdk_find_port(const char *ifname)
@@ -2137,6 +2089,17 @@ static int vpp_sdk_init_once_locked(void)
 	time_t now;
 	int rv;
 
+	/*
+	 * 已连接但端口集合变化（af_packet / linux-cp tap 新增）：
+	 * 先重新 dump 再对账，保证 HSL 后续能查到新接口的 sw_if_index。
+	 */
+	if (vpp_sdk.ready && vpp_sdk.need_reload_ports &&
+	    !vpp_sdk.need_reconcile) {
+		if (vpp_sdk_reload_ports_locked() != 0)
+			vpp_sdk_set_error("reload ports failed: %s",
+					  vpp_sdk_last_error());
+	}
+
 	if (vpp_sdk.ready && !vpp_sdk.need_reconcile)
 		return 0;
 
@@ -2246,9 +2209,14 @@ static void vpp_sdk_fini_locked(void)
 	/* 显式 fini 表示进程退出：清空期望配置，避免下次 init 误 reconcile。 */
 	vpp_sdk_desired_clear();
 
-	/* 允许下一次 init 重新读取端口映射文件。 */
-	vpp_sdk_port_map_loaded = false;
-	vpp_sdk_port_map_count = 0;
+	/*
+	 * 允许下一次 init 重新读取端口映射文件。
+	 *
+	 * 注意：这里不释放 vpp_sdk_portmap 的堆内存（vpp_name 是 strdup），
+	 * 避免进程退出时顺序不确定导致析构器访问已释放的全局表；
+	 * 下一次 vpp_sdk_port_map_load() 会先 reset 再重新分配。
+	 */
+	vpp_sdk_port_map_reset();
 }
 
 /* 公共入口：加锁后释放连接与影子状态。 */
@@ -2266,6 +2234,8 @@ void vpp_sdk_fini(void)
 /* 打印端口影子状态：端口名、sw_if_index、untagged/tagged 成员。 */
 void vpp_sdk_dump(void)
 {
+	/* 先打印静态映射（port-mapping.json）与 VPP 接口的绑定关系。 */
+	vpp_sdk_port_map_dump();
 	vpp_sdk_log("ports: %d", vpp_sdk.nports);
 	for (int i = 0; i < vpp_sdk.nports; i++) {
 		struct vpp_port *p = &vpp_sdk.ports[i];

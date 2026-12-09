@@ -349,6 +349,34 @@ bool vpp_sdk_laguard_available(void);
  */
 int vpp_sdk_if_name_by_index(uint32_t sw_if_index, char *buf, size_t len);
 
+/**
+ * 某个 Linux 接口当前是否已经映射到 VPP 接口。
+ *
+ * 端口映射数据来源：
+ *   - /etc/frr/port-mapping.json（与 HSL 共用，Linux 名 + ifindex + logic_port）；
+ *   - 可选的 /etc/frr/vpp-port-map.json（显式指定 VPP 名）；
+ *   - sw_interface_dump（VPP 当前已存在的顶层接口）。
+ *
+ * @param ifname Linux 接口名（如 "to-h1" 或 "p1"）。
+ * @return true 已映射；false 未映射（VPP 尚未创建对应接口，或名字不对）。
+ *
+ * 注意：该函数返回 false 时 vpp_sdk_port_apply 会返回 -ENODEV，
+ * 上层应把它当作“VPP 侧端口未就绪”，而不是“端口不存在”。
+ */
+bool vpp_sdk_port_mapped(const char *ifname);
+
+/**
+ * 强制重新执行 sw_interface_dump 并重建端口映射。
+ *
+ * 用途：VPP 侧新增/删除 af_packet、linux-cp tap、bond 等接口后，
+ * 由调用方（测试脚本或上层事件回调）显式触发。SDK 在 dump 中发现
+ * host- / tun / tap 前缀的接口时也会置位，在下一次 vpp_sdk_init_once()
+ * 时自动重建。
+ *
+ * @return 0 成功；VPP_SDK_ERR 传输层失败或未连接。
+ */
+int vpp_sdk_ports_resync(void);
+
 /* 某攻击是否受当前插件支持（一期 ICMP_AMP_LIMIT 为 false）。 */
 bool vpp_sdk_laguard_attack_supported(int attack);
 

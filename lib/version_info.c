@@ -8,17 +8,33 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "json.h"
 #include "log.h"
 #include "version_info.h"
 
+/*
+ * 选择产品信息文件：
+ *   1) FRR_VERSION_INFO_FILE 环境变量；
+ *   2) /etc/frr/port-mapping.json（安装后按板型生成）；
+ *   3) 板型模板 /usr/share/frr[/xnt_app]/hsai/port-mapping.json。
+ *
+ * 这样在只有共享库、没有安装配置的实验容器里，show version 也能
+ * 显示正确的 hardware_model（VPP 版型为 docker-vpp）。
+ */
 static const char *frr_version_info_path(void)
 {
 	const char *env = getenv(FRR_VERSION_INFO_ENV);
 
 	if (env && env[0])
 		return env;
+
+	if (access(FRR_VERSION_INFO_FILE, R_OK) == 0)
+		return FRR_VERSION_INFO_FILE;
+
+	if (access(FRR_VERSION_INFO_TPL, R_OK) == 0)
+		return FRR_VERSION_INFO_TPL;
 
 	return FRR_VERSION_INFO_FILE;
 }

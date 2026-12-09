@@ -19,8 +19,16 @@
 #include <stdio.h>
 #include <string.h>
 
-/* SDK 只用于 VPP 后端；板卡后端用 HSAI_LAGUARD_ASIC 切换。 */
-#ifndef HSAI_LAGUARD_ASIC
+/*
+ * SDK 只用于 VPP 后端；板卡后端用 HSAI_LAGUARD_ASIC 切换。
+ *
+ * 另外必须与 zebra 的链接方式一致：只有 --with-vpp-sdk 构建
+ * （HSL_USE_VPP_SDK 且 CPPFLAGS 带 -Ivpp-sdk/include）才能包含
+ * vpp_sdk.h。普通 FRR 构建（build_frr.sh 默认）没有 vpp-sdk 头
+ * 和 libvppsdk，强制包含会导致 "vpp_sdk.h: No such file"。
+ * 无 SDK 时降级为“laguard 不可用”，其余 HSAI 功能不受影响。
+ */
+#if !defined(HSAI_LAGUARD_ASIC) && defined(HSL_USE_VPP_SDK)
 #include "vpp_sdk.h"
 #include "hsai_vpp_vlan.h"	/* hsai_vpp_ready(): 懒连接 VPP SDK */
 #define LAG_BACKEND_VPP 1
