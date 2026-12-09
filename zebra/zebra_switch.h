@@ -149,6 +149,16 @@ void zebra_switch_vlan_members_update_vlans(const uint8_t *changed);
 
 bool zebra_switch_svi_parse(const char *ifname, uint16_t *vlan_id);
 bool zebra_switch_svi_name(uint16_t vlan_id, char *buf, size_t len);
+/*
+ * 校验 VLAN 在数据面（VPP/CTC）的归属。
+ *
+ * 用于 NB validate 阶段：外部 BD（bd_tag 不匹配）直接拒绝配置，
+ * 避免 APPLY 阶段失败但配置仍被提交。
+ *
+ * 返回 0 或 NB_ERR_VALIDATION/NB_ERR_RESOURCE。
+ */
+int zebra_switch_vlan_validate_owner(uint16_t vlan_id, char *errmsg,
+				     size_t errmsg_len);
 bool zebra_switch_svi_exists(uint16_t vlan_id);
 struct interface *zebra_switch_interface_lookup(const char *ifname);
 
@@ -161,8 +171,8 @@ int zebra_switch_hal_port_apply(const struct interface *ifp,
 				const struct zebra_switchport *cfg,
 				enum zebra_switch_hal_port_op op,
 				uint16_t vlan_id);
-void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
-				 uint16_t vlan_id);
+int zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
+				uint16_t vlan_id);
 void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,
 				const struct interface *ifp, uint16_t vlan_id,
 				const char *members);

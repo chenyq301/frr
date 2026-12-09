@@ -258,10 +258,29 @@ static int switchport_commit(struct interface *ifp,
 	return 0;
 }
 
+static bool switchport_has_user_ip(const struct interface *ifp)
+{
+	const struct connected *ifc;
+
+	if (!ifp)
+		return false;
+	for (ifc = if_connected_first(ifp->connected); ifc;
+	     ifc = if_connected_next(ifp->connected, ifc)) {
+		if (!ifc->address)
+			continue;
+		if (ifc->address->family == AF_INET6 &&
+		    IN6_IS_ADDR_LINKLOCAL(&ifc->address->u.prefix6))
+			continue;
+		return true;
+	}
+	return false;
+}
+
 int zebra_switchport_enable(struct interface *ifp, bool enable)
 {
 	struct zebra_switchport *cfg = switchport_of(ifp);
 	struct zebra_switchport newcfg;
+	bool has_ip = switchport_has_user_ip(ifp);
 
 	if (!cfg)
 		return -ENODEV;
@@ -270,6 +289,14 @@ int zebra_switchport_enable(struct interface *ifp, bool enable)
 
 	if (enable && zebra_mirror_is_dest(ifp))
 		return -EBUSY;
+
+	/*
+	 * L2/L3 互斥：接口上已经配置了 IP 地址时，不能再变成 switchport。
+	 * 物理口一旦成为二层口，它的地址必须由 SVI 承担；这里显式拒绝
+	 * 而不是静默保留地址，避免出现“既是 L2 口又有 L3 地址”的歧义。
+	 */
+	if (enable && has_ip)
+		return -EADDRINUSE;
 
 	if (enable == cfg->enabled)
 		return 0;
@@ -312,16 +339,24 @@ int zebra_switchport_set_mode(struct interface *ifp,
 		return -EINVAL;
 
 	if (cfg->mode == mode) {
-		/* Leaving trunk always clears trunk attributes. */
-		if (mode == ZEBRA_SWITCHPORT_MODE_ACCESS)
-			return zebra_switchport_clear_trunk(ifp);
-		return 0;
+		/* 再次执行相同 mode：保持语义一致，access/native 回到默认 1。
+		 * 这与 CLI 侧“switchport mode access/trunk 时把 access 和
+		 * native 都初始化为 1”的要求一致，避免 no switchport 后残留
+		 * 旧 VLAN 配置。 */
+		switchport_reset_trunk(cfg);
+		cfg->access_vlan = ZEBRA_SWITCH_VLAN_MIN;
+		return zebra_switchport_clear_trunk(ifp);
 	}
 
+	/*
+	 * 切换到 access/trunk：按需求把 access VLAN 与 native VLAN
+	 * 都重置为默认 VLAN 1（native_vlan 用 0 表示“未设置”，
+	 * 由 access VLAN 1 承担默认 PVID）。
+	 */
 	switchport_copy(&newcfg, cfg);
 	newcfg.mode = mode;
-	if (mode == ZEBRA_SWITCHPORT_MODE_ACCESS)
-		switchport_reset_trunk(&newcfg);
+	newcfg.access_vlan = ZEBRA_SWITCH_VLAN_MIN;
+	switchport_reset_trunk(&newcfg);
 
 	int ret = switchport_commit(ifp, &newcfg, ZEBRA_SWITCH_HAL_PORT_MODE, 0);
 
@@ -520,11 +555,44 @@ static int switchport_nb_error(char *errmsg, size_t errmsg_len,
 	return NB_ERR_VALIDATION;
 }
 
+/*
+ * 判断接口上是否存在“用户配置的”L3 地址。
+ *
+ * 只统计真正表示 L3 配置的地址：
+ *   - 忽略 IPv6 link-local（内核/自动生成，fe80::/10）；
+ *   - 忽略只有 ZEBRA_IFC_REAL、没有 ZEBRA_IFC_CONFIGURED 的地址
+ *     （那是内核自动地址，如 link-local）。
+ * 这样“删掉 IP 后立刻 switchport”不会因为残留的 link-local 被误拒。
+ */
+
 int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 	int ret;
+
+	/*
+	 * VALIDATE 阶段就拦住“已有 IP 的 L3 口转 L2”：
+	 * 若等到 APPLY 才返回错误，配置树可能已经写入，出现
+	 * “运行配置里有 switchport、数据面却没生效”的不一致。
+	 */
+	if (args->event == NB_EV_VALIDATE) {
+		/*
+		 * VALIDATE 阶段 entry 可能尚未建立（mgmtd 回放、接口首次
+		 * 出现），必须传 abort_if_not_found=false 并判空，
+		 * 否则会直接 abort 导致 zebra 启动崩溃。
+		 */
+		ifp = nb_running_get_entry(args->dnode, NULL, false);
+		if (!ifp)
+			return NB_OK;
+		if (switchport_has_user_ip(ifp))
+			return switchport_nb_error(
+				args->errmsg, args->errmsg_len,
+				"%s: remove all IP addresses before enabling "
+				"switchport (convert the port to L2 first)",
+				ifp->name);
+		return NB_OK;
+	}
 
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
@@ -534,6 +602,12 @@ int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 		return NB_OK;
 
 	ret = zebra_switchport_enable(ifp, true);
+	if (ret == -EADDRINUSE)
+		return switchport_nb_error(
+			args->errmsg, args->errmsg_len,
+			"%s: remove all IP addresses before enabling switchport "
+			"(convert the port to L2 first)",
+			ifp->name);
 	if (ret)
 		return switchport_nb_error(args->errmsg, args->errmsg_len,
 					   "Failed to enable switchport: %s",
@@ -607,6 +681,10 @@ int lib_interface_zebra_switchport_access_vlan_modify(
 	uint16_t vlan_id;
 	int ret;
 
+	vlan_id = yang_dnode_get_uint16(args->dnode, NULL);
+	if (args->event == NB_EV_VALIDATE)
+		return zebra_switch_vlan_validate_owner(
+			vlan_id, args->errmsg, args->errmsg_len);
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
@@ -614,7 +692,6 @@ int lib_interface_zebra_switchport_access_vlan_modify(
 	if (!ifp)
 		return NB_OK;
 
-	vlan_id = yang_dnode_get_uint16(args->dnode, NULL);
 	ret = zebra_switchport_set_access_vlan(ifp, vlan_id);
 	if (ret)
 		return switchport_nb_error(args->errmsg, args->errmsg_len,
@@ -675,6 +752,10 @@ int lib_interface_zebra_switchport_trunk_native_vlan_modify(
 	uint16_t vlan_id;
 	int ret;
 
+	vlan_id = yang_dnode_get_uint16(args->dnode, NULL);
+	if (args->event == NB_EV_VALIDATE)
+		return zebra_switch_vlan_validate_owner(
+			vlan_id, args->errmsg, args->errmsg_len);
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
@@ -682,7 +763,6 @@ int lib_interface_zebra_switchport_trunk_native_vlan_modify(
 	if (!ifp)
 		return NB_OK;
 
-	vlan_id = yang_dnode_get_uint16(args->dnode, NULL);
 	ret = zebra_switchport_set_trunk_native_vlan(ifp, vlan_id, true);
 	if (ret)
 		return switchport_nb_error(args->errmsg, args->errmsg_len,
@@ -717,6 +797,10 @@ int lib_interface_zebra_switchport_trunk_allow_vlan_create(
 	uint16_t vlan_id;
 	int ret;
 
+	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
+	if (args->event == NB_EV_VALIDATE)
+		return zebra_switch_vlan_validate_owner(
+			vlan_id, args->errmsg, args->errmsg_len);
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
@@ -724,7 +808,6 @@ int lib_interface_zebra_switchport_trunk_allow_vlan_create(
 	if (!ifp)
 		return NB_OK;
 
-	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
 	ret = zebra_switchport_set_trunk_allow(ifp, vlan_id, true);
 	if (ret)
 		return switchport_nb_error(args->errmsg, args->errmsg_len,

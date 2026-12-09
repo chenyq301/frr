@@ -32,11 +32,16 @@
  */
 #include "vpp_sdk_internal.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
@@ -74,35 +79,216 @@ DEFINE_VAPI_MSG_IDS_L2_API_JSON;
 /* SDK 单例：保存 vapi 上下文、端口影子状态和最近错误。 */
 struct vpp_sdk vpp_sdk;
 
-/* 懒初始化状态：0=未尝试，1=成功，-1=失败。 */
-static int vpp_sdk_init_state;
-/* 最近一次尝试连接的时间，用于失败后 5 秒退避。 */
-static time_t vpp_sdk_last_try;
+/* 期望配置：重连对账使用，不随 vpp_sdk_init 清零。 */
+struct vpp_sdk_desired vpp_sdk_desired;
+
+/* 重连退避：下次允许尝试的时间与当前退避秒数。 */
+static time_t vpp_sdk_next_try;
+static unsigned vpp_sdk_backoff = 1;
 
 /*
- * 输出 SDK 日志。
+ * 粗粒度递归锁。
  *
- * 当前直接写 stderr 并 flush，方便：
- *   - docker logs <container> 看到；
- *   - 测试脚本把 zebra 的 stderr 重定向到 zebra.out。
- * 后续如果需要统一日志，可在这里替换成 FRR zlog，不影响调用点。
+ * 使用 pthread_once 初始化递归互斥锁，避免依赖 GNU 静态初始化宏。
+ * 公共 API 都通过 vpp_sdk_lock()/vpp_sdk_unlock() 串行化；
+ * 内部函数重复加锁是安全的。
  */
+static pthread_mutex_t vpp_sdk_mutex;
+static pthread_once_t vpp_sdk_mutex_once = PTHREAD_ONCE_INIT;
+
+static void vpp_sdk_mutex_init(void)
+{
+	pthread_mutexattr_t attr;
+
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&vpp_sdk_mutex, &attr);
+	pthread_mutexattr_destroy(&attr);
+}
+
+void vpp_sdk_lock(void)
+{
+	pthread_once(&vpp_sdk_mutex_once, vpp_sdk_mutex_init);
+	pthread_mutex_lock(&vpp_sdk_mutex);
+}
+
+void vpp_sdk_unlock(void)
+{
+	pthread_mutex_unlock(&vpp_sdk_mutex);
+}
+
+/* 清空期望配置。 */
+void vpp_sdk_desired_clear(void)
+{
+	memset(&vpp_sdk_desired, 0, sizeof(vpp_sdk_desired));
+}
+
+/* 是否已有需要 reconcile 的期望状态。 */
+bool vpp_sdk_desired_has_state(void)
+{
+	for (int i = 0; i < vpp_sdk_desired.nports; i++)
+		if (vpp_sdk_desired.ports[i].used)
+			return true;
+	for (size_t i = 0; i < sizeof(vpp_sdk_desired.vlans); i++)
+		if (vpp_sdk_desired.vlans[i])
+			return true;
+	return false;
+}
+
+/* 按 Linux 名查找期望端口配置；不存在返回 NULL。 */
+struct vpp_sdk_port_cfg *vpp_sdk_desired_find(const char *name)
+{
+	for (int i = 0; i < vpp_sdk_desired.nports; i++)
+		if (vpp_sdk_desired.ports[i].used &&
+		    !strcmp(vpp_sdk_desired.ports[i].name, name))
+			return &vpp_sdk_desired.ports[i];
+	return NULL;
+}
+
+/* 分配（或复用）一个期望端口配置表项；表满返回 NULL。 */
+struct vpp_sdk_port_cfg *vpp_sdk_desired_alloc(const char *name)
+{
+	struct vpp_sdk_port_cfg *cfg = vpp_sdk_desired_find(name);
+
+	if (cfg)
+		return cfg;
+	/* 优先复用已标记未使用的表项，避免表项只增不减。 */
+	for (int i = 0; i < vpp_sdk_desired.nports; i++) {
+		if (!vpp_sdk_desired.ports[i].used) {
+			cfg = &vpp_sdk_desired.ports[i];
+			memset(cfg, 0, sizeof(*cfg));
+			cfg->used = true;
+			snprintf(cfg->name, sizeof(cfg->name), "%s", name);
+			return cfg;
+		}
+	}
+	if (vpp_sdk_desired.nports >= VPP_SDK_MAX_PORTS)
+		return NULL;
+	cfg = &vpp_sdk_desired.ports[vpp_sdk_desired.nports++];
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->used = true;
+	snprintf(cfg->name, sizeof(cfg->name), "%s", name);
+	return cfg;
+}
+
+/*
+ * 日志级别：默认 INFO。
+ *
+ * VPP_SDK_LOG_LEVEL 取值：error / warn / info / debug（大小写不敏感）。
+ * 日志直接写 stderr 并 flush，保持 docker logs / zebra.out 可采集。
+ */
+static enum vpp_sdk_log_level vpp_sdk_level = VPP_SDK_LOG_INFO;
+static bool vpp_sdk_level_ready;
+
+/* 错误文本用线程局部缓冲区：避免多线程共享 last_error。 */
+static __thread char vpp_sdk_tls_error[256];
+
+/* 日志级别名称，与 enum vpp_sdk_log_level 一一对应。 */
+static const char *const vpp_sdk_level_names[] = {
+	"ERROR", "WARN", "INFO", "DEBUG",
+};
+
+/* 解析 VPP_SDK_LOG_LEVEL；只解析一次。 */
+static void vpp_sdk_log_init(void)
+{
+	const char *v;
+
+	if (vpp_sdk_level_ready)
+		return;
+	vpp_sdk_level_ready = true;
+
+	v = getenv("VPP_SDK_LOG_LEVEL");
+	if (!v || !v[0])
+		return;
+	if (!strcasecmp(v, "error"))
+		vpp_sdk_level = VPP_SDK_LOG_ERROR;
+	else if (!strcasecmp(v, "warn") || !strcasecmp(v, "warning"))
+		vpp_sdk_level = VPP_SDK_LOG_WARN;
+	else if (!strcasecmp(v, "info"))
+		vpp_sdk_level = VPP_SDK_LOG_INFO;
+	else if (!strcasecmp(v, "debug"))
+		vpp_sdk_level = VPP_SDK_LOG_DEBUG;
+}
+
+/*
+ * 环境变量是否为“真”。
+ *
+ * 支持 1/true/yes/on（大小写不敏感）；空、0、false、no、off 都视为假。
+ * 用于 VPP_SDK_DISABLE 等布尔开关，避免“只要设置就生效”的歧义。
+ */
+bool vpp_sdk_env_truthy(const char *name)
+{
+	const char *v = getenv(name);
+
+	if (!v || !v[0])
+		return false;
+	return !strcmp(v, "1") || !strcasecmp(v, "true") ||
+	       !strcasecmp(v, "yes") || !strcasecmp(v, "on");
+}
+
+/* 输出一条已经格式化好的日志：级别 + 时间戳 + 消息。 */
+static void vpp_sdk_print(enum vpp_sdk_log_level level, const char *msg)
+{
+	struct timespec ts;
+	struct tm tm;
+	char stamp[32];
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	localtime_r(&ts.tv_sec, &tm);
+	snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d.%03ld",
+		 tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000);
+	fprintf(stderr, "[vpp-sdk][%s %s] %s\n", vpp_sdk_level_names[level],
+		stamp, msg);
+	fflush(stderr);
+}
+
+/* 统一日志输出：低于当前级别的直接丢弃。 */
+static void vpp_sdk_vlog(enum vpp_sdk_log_level level, const char *fmt,
+			 va_list ap)
+{
+	char msg[512];
+
+	vpp_sdk_log_init();
+	if (level > vpp_sdk_level)
+		return;
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	vpp_sdk_print(level, msg);
+}
+
+/* info 级日志。 */
 void vpp_sdk_log(const char *fmt, ...)
 {
 	va_list ap;
 
-	fprintf(stderr, "[vpp-sdk] ");
 	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
+	vpp_sdk_vlog(VPP_SDK_LOG_INFO, fmt, ap);
 	va_end(ap);
-	fprintf(stderr, "\n");
-	fflush(stderr);
+}
+
+/* 非致命告警。 */
+void vpp_sdk_warn(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vpp_sdk_vlog(VPP_SDK_LOG_WARN, fmt, ap);
+	va_end(ap);
+}
+
+/* debug 级日志；默认 INFO 级别下不输出。 */
+void vpp_sdk_dbg(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vpp_sdk_vlog(VPP_SDK_LOG_DEBUG, fmt, ap);
+	va_end(ap);
 }
 
 /*
  * 记录并输出错误。
  *
- * last_error 是一个固定大小的静态缓冲区，供 vpp_sdk_last_error() 返回；
+ * 错误文本保存在线程局部缓冲区，供 vpp_sdk_last_error() 返回；
  * 不用动态分配，避免错误路径再引入内存分配失败。
  */
 void vpp_sdk_set_error(const char *fmt, ...)
@@ -110,54 +296,132 @@ void vpp_sdk_set_error(const char *fmt, ...)
 	va_list ap;
 
 	va_start(ap, fmt);
-	vsnprintf(vpp_sdk.last_error, sizeof(vpp_sdk.last_error), fmt, ap);
+	vsnprintf(vpp_sdk_tls_error, sizeof(vpp_sdk_tls_error), fmt, ap);
 	va_end(ap);
-	vpp_sdk_log("%s", vpp_sdk.last_error);
+	vpp_sdk_log_init();
+	/* 错误不受 VPP_SDK_LOG_LEVEL 抑制，始终输出。 */
+	vpp_sdk_print(VPP_SDK_LOG_ERROR, vpp_sdk_tls_error);
 }
 
-/* 返回最近错误；没有错误时返回 "no error"。 */
+/* 返回当前线程最近错误；没有错误时返回 "no error"。 */
 const char *vpp_sdk_last_error(void)
 {
-	return vpp_sdk.last_error[0] ? vpp_sdk.last_error : "no error";
+	return vpp_sdk_tls_error[0] ? vpp_sdk_tls_error : "no error";
 }
 
 /* 是否已经完成 connect + 端口 dump。 */
 bool vpp_sdk_is_ready(void)
 {
-	return vpp_sdk.ready && vpp_sdk.ctx;
+	bool ready;
+
+	vpp_sdk_lock();
+	ready = vpp_sdk.ready && vpp_sdk.ctx && !vpp_sdk.need_reconnect;
+	vpp_sdk_unlock();
+	return ready;
+}
+
+/* 标记连接丢失：后续 init_once 会重连并对账。 */
+static void vpp_sdk_mark_lost(void)
+{
+	if (!vpp_sdk.ready && vpp_sdk.need_reconnect)
+		return;
+	vpp_sdk_warn("VPP connection lost; will reconnect and reconcile");
+	vpp_sdk.ready = false;
+	vpp_sdk.need_reconnect = true;
+}
+
+/*
+ * 发送请求失败的处理。
+ *
+ * VAPI_EAGAIN 表示请求表暂时满，不是断线；其它错误（ECONNRESET、
+ * ENOTSOCK 等）按连接丢失处理，由 init_once 重连并 reconcile。
+ */
+static void vpp_sdk_send_failed(int rv, const char *what)
+{
+	vpp_sdk_set_error("send %s failed: %d", what, rv);
+	if (rv != VAPI_EAGAIN)
+		vpp_sdk_mark_lost();
 }
 
 /* ------------------------------------------------------------------ */
 /* vapi helpers                                                       */
 /* ------------------------------------------------------------------ */
 
+/* 单调时钟毫秒，用于请求超时；不依赖系统时间回拨。 */
+static uint64_t vpp_sdk_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 /*
- * VPP binary API：vapi_wait()
+ * 请求等待上限：5 秒。
+ *
+ * 说明：zebra 主线程不能被 VPP 卡死；5 秒足够覆盖正常请求，
+ * 超时后返回 -ETIMEDOUT，由上层决定重试或标记对象 STALE。
+ */
+#define VPP_SDK_WAIT_TIMEOUT_MS 5000u
+
+/*
+ * 非阻塞轮询间隔：5 毫秒。
+ *
+ * 说明：不用 vapi 自带的 timedwait 做长等待，原因见 vpp_sdk_wait()。
+ */
+#define VPP_SDK_POLL_INTERVAL_NS (5u * 1000u * 1000u)
+
+/*
+ * VPP binary API：vapi_dispatch_one_timedwait()
  *
  * 功能：
- *   等待并分发一条来自 VPP 的消息。它是 libvapiclient 的传输层函数，
- *   不针对某个具体 API；收到应答后由 vapi 内部按 context 找到对应
- *   回调并调用。
+ *   等待并分发一条来自 VPP 的消息。
+ *   它是 libvapiclient 的传输层函数，不针对某个具体 API；
+ *   收到应答后由 vapi 内部按 context 找到对应回调并调用。
  *
  * 使用方法：
- *   - 在 blocking 模式下，vapi_wait() 会阻塞到有消息可处理；
- *   - 本函数循环调用，直到回调把 call->done 置 true；
+ *   - 本 SDK 使用 VAPI_MODE_NONBLOCKING 连接；
+ *   - vpp_sdk_wait() 循环调用本函数，直到回调把 call->done 置 true；
  *   - 回调里保存的 reply->retval 才是 VPP 业务返回值。
  *
  * 注意事项：
+ *   - wait_time 的单位是 **秒**（内部按 double 秒计算），不是毫秒；
+ *     传 100 会等 100 秒，这是必须避免的坑；
+ *   - 传 0 表示立即返回 VAPI_EAGAIN（无消息时），本 SDK 用 0 +
+ *     自己纳秒睡眠实现 5 秒总超时，既不忙等也不误解释单位；
+ *   - 只有 nonblocking 模式下 wait_time 才生效；blocking 模式会忽略它
+ *     并无限等待（这是本次 P0 改为 nonblocking 的原因）；
  *   - vapi 不是线程安全的，必须由唯一 I/O 线程/调用上下文串行调用；
- *   - 当前没有超时；如果 VPP 卡死，这里会一直阻塞。生产版本应增加
- *     超时/取消机制；
  *   - dump 请求的最后一条 control_ping_reply 会以 reply==NULL 回调，
  *     回调必须判空（本文件的 dump 回调都做了判断）。
  */
 int vpp_sdk_wait(struct vpp_call_ctx *call)
 {
-	while (!call->done) {
-		vapi_error_e rv = vapi_wait(vpp_sdk.ctx);
+	uint64_t deadline = vpp_sdk_now_ms() + VPP_SDK_WAIT_TIMEOUT_MS;
 
+	while (!call->done) {
+		vapi_error_e rv =
+			vapi_dispatch_one_timedwait(vpp_sdk.ctx, 0);
+
+		if (rv == VAPI_EAGAIN) {
+			if (vpp_sdk_now_ms() >= deadline) {
+				vpp_sdk_set_error(
+					"VPP request timeout after %u ms",
+					VPP_SDK_WAIT_TIMEOUT_MS);
+				return -ETIMEDOUT;
+			}
+			/* 短暂睡眠，避免非阻塞轮询占满 CPU。 */
+			struct timespec ts = {0, VPP_SDK_POLL_INTERVAL_NS};
+
+			nanosleep(&ts, NULL);
+			continue;
+		}
 		if (rv != VAPI_OK) {
-			vpp_sdk_set_error("vapi_wait failed: %d", (int)rv);
+			vpp_sdk_set_error(
+				"vapi_dispatch_one_timedwait failed: %d",
+				(int)rv);
+			/* 传输层错误通常意味着 socket 断开。 */
+			vpp_sdk_mark_lost();
 			return VPP_SDK_ERR;
 		}
 	}
@@ -218,6 +482,101 @@ static vapi_error_e create_subif_cb(struct vapi_ctx_s *ctx, void *arg,
 	} else {
 		call->retval = VPP_SDK_ERR;
 	}
+	call->done = true;
+	vpp_sdk_log("create_subif reply: retval=%d sw_if_index=%u",
+		    call->retval, call->sw_if_index);
+	return VAPI_OK;
+}
+
+/*
+ * VPP binary API：delete_subif 的应答回调
+ *
+ * 请求：delete_subif { sw_if_index }
+ * 应答：delete_subif_reply { i32 retval; }
+ *
+ * 注意：删除子接口前应先把它移出 bridge domain（set_l2_bridge disable）；
+ * 否则 VPP 可能因为仍有 BD 引用而拒绝。
+ */
+static vapi_error_e delete_subif_cb(struct vapi_ctx_s *ctx, void *arg,
+				    vapi_error_e rv, bool is_last,
+				    vapi_payload_delete_subif_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx;
+	(void)is_last;
+	call->retval = (rv == VAPI_OK) ? reply->retval : VPP_SDK_ERR;
+	call->done = true;
+	return VAPI_OK;
+}
+
+/*
+ * VPP binary API：delete_subif
+ *
+ * 功能：
+ *   删除一个子接口（VLAN/tagged 子接口），释放 VPP 接口资源。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply）。
+ *
+ * 请求字段：
+ *   sw_if_index : 要删除的子接口索引（不是父接口）。
+ *
+ * 应答：
+ *   delete_subif_reply { retval }。
+ *
+ * 使用方法：
+ *   vapi_alloc_delete_subif(ctx) -> payload.sw_if_index ->
+ *   vapi_delete_subif(ctx, msg, cb, arg) -> vpp_sdk_wait()。
+ *
+ * 注意事项：
+ *   - 删除前先 set_l2_bridge(disable)，避免 BD 成员引用；
+ *   - 索引已被回收时返回 -2，索引存在但不是子接口时返回 -98；
+ *     调用方（delete_subif_safe）按幂等处理并清零影子；
+ *   - 删除后必须清零影子状态，避免后续误用旧索引。
+ */
+int vpp_sdk_delete_subif(uint32_t sw_if_index)
+{
+	struct vpp_call_ctx call = {0};
+	vapi_msg_delete_subif *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_delete_subif(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc delete_subif failed");
+		return VPP_SDK_ERR;
+	}
+
+	msg->payload.sw_if_index = sw_if_index;
+
+	rv = vapi_delete_subif(vpp_sdk.ctx, msg, delete_subif_cb, &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "delete_subif");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：sw_interface_set_pvid 的应答回调
+ *
+ * 请求：sw_interface_set_pvid { sw_if_index, pvid_sw_if_index, pvid_vid }
+ * 应答：sw_interface_set_pvid_reply { i32 retval; }
+ *
+ * 注意：只有 retval；非 0 表示配置失败（非法接口/非以太网/vid 越界）。
+ */
+static vapi_error_e set_pvid_cb(struct vapi_ctx_s *ctx, void *arg,
+				vapi_error_e rv, bool is_last,
+				vapi_payload_sw_interface_set_pvid_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx;
+	(void)is_last;
+	call->retval = (rv == VAPI_OK) ? reply->retval : VPP_SDK_ERR;
 	call->done = true;
 	return VAPI_OK;
 }
@@ -288,6 +647,149 @@ static vapi_error_e set_mtu_cb(struct vapi_ctx_s *ctx, void *arg,
 	return VAPI_OK;
 }
 
+/* BD 归属查询的私有上下文。 */
+struct bd_lookup_ctx {
+	struct vpp_call_ctx call;
+	uint16_t vid;		/* 要查找的 BD/VLAN */
+	bool found;		/* 是否找到该 BD */
+	bool owned;		/* bd_tag 是否等于本 SDK 的 "hsai:bd:<vid>" */
+	char tag[65];		/* 实际 bd_tag，调试用 */
+};
+
+/*
+ * VPP binary API：bridge_domain_dump 的应答回调（查询 BD 归属）
+ *
+ * 请求：bridge_domain_dump { bd_id=vid, sw_if_index=~0 }
+ * 应答：bridge_domain_details { bd_id, ..., bd_tag[64], ... }，
+ *       最后以 control_ping_reply 结束（reply==NULL, is_last=true）。
+ *
+ * 注意事项：
+ *   - bd_tag 是 64 字节定长数组，不保证 NUL 结尾，必须复制后补 0；
+ *   - 只比较完整标签 "hsai:bd:<vid>"，前缀相同但编号不同也算外部 BD。
+ */
+static vapi_error_e bd_lookup_cb(struct vapi_ctx_s *ctx, void *arg,
+				 vapi_error_e rv, bool is_last,
+				 vapi_payload_bridge_domain_details *reply)
+{
+	struct bd_lookup_ctx *lookup = arg;
+	char expect[32];
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		lookup->call.retval = VPP_SDK_ERR;
+		lookup->call.done = true;
+		return VAPI_OK;
+	}
+
+	if (reply && reply->bd_id == lookup->vid) {
+		lookup->found = true;
+		memcpy(lookup->tag, reply->bd_tag, 64);
+		lookup->tag[64] = '\0';
+		snprintf(expect, sizeof(expect), "hsai:bd:%u", lookup->vid);
+		lookup->owned = (strncmp(lookup->tag, expect, 64) == 0);
+		vpp_sdk_dbg("bd dump: id=%u tag=\"%s\" owned=%d",
+			    reply->bd_id, lookup->tag, lookup->owned);
+	}
+
+	if (is_last)
+		lookup->call.done = true;
+	return VAPI_OK;
+}
+
+/*
+ * VPP binary API：bridge_domain_dump（查询单个 BD 是否由本 SDK 创建）
+ *
+ * 功能：
+ *   遍历 VPP 的 bridge domain，找到 bd_id == vid 的条目，并检查
+ *   bd_tag 是否等于 "hsai:bd:<vid>"。
+ *
+ * 使用方法：
+ *   vapi_alloc_bridge_domain_dump(ctx) -> payload.bd_id = vid ->
+ *   payload.sw_if_index = ~0 ->
+ *   vapi_bridge_domain_dump(ctx, msg, cb, arg) -> vpp_sdk_wait()。
+ *
+ * 注意事项：
+ *   - VPP handler 里 bd_id==0 直接 return；bd_id==vid 查单个，
+ *     bd_id==~0 才 dump 所有 BD；
+ *   - sw_if_index 过滤当前未实现，必须填 ~0，否则 handler 直接 return；
+ *   - 由回调按 vid 过滤；
+ *   - 找不到时 *found=false，不算错误；
+ *   - 该函数用于“BD 已存在（-119）”和“删除 BD 之前”的归属判断；
+ *   - dump 依赖 control_ping 结束，回调必须处理 is_last。
+ */
+static int vpp_sdk_bd_lookup(uint16_t vid, bool *found, bool *owned,
+			     char *tag, size_t tag_len)
+{
+	struct bd_lookup_ctx lookup = { .vid = vid };
+	vapi_msg_bridge_domain_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_bridge_domain_dump(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc bridge_domain_dump failed");
+		return VPP_SDK_ERR;
+	}
+	/* bd_id==vid 查询单个 BD；0 会被 VPP handler 直接忽略，
+	 * ~0 表示 dump 所有。sw_if_index 过滤未实现，必须填 ~0。 */
+	msg->payload.bd_id = vid;
+	msg->payload.sw_if_index = ~0U;
+
+	rv = vapi_bridge_domain_dump(vpp_sdk.ctx, msg, bd_lookup_cb, &lookup);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "bridge_domain_dump");
+		return VPP_SDK_ERR;
+	}
+	vpp_sdk_dbg("bd dump send ok (vlan %u)", vid);
+	if (!lookup.call.done) {
+		int wrv = vpp_sdk_wait(&lookup.call);
+
+		vpp_sdk_dbg("bd dump wait rv=%d found=%d owned=%d", wrv,
+			    lookup.found, lookup.owned);
+		if (wrv < 0)
+			return wrv;
+	}
+
+	if (found)
+		*found = lookup.found;
+	if (owned)
+		*owned = lookup.owned;
+	if (tag && tag_len)
+		snprintf(tag, tag_len, "%s", lookup.tag);
+	return 0;
+}
+
+/*
+ * 查询 VLAN 对应 BD 是否存在及归属（公共入口）。
+ *
+ * 使用方法：上层在 NB validate 阶段调用，提前发现外部 BD；
+ * 与 vpp_sdk_bd_add_del 的 -119 分支使用同一份 bd_tag 校验逻辑。
+ *
+ * 注意：
+ *   - 未连接 VPP 返回 VPP_SDK_ERR（上层可据此跳过校验）；
+ *   - exists=false 时 owned 无意义。
+ */
+int vpp_sdk_vlan_probe(uint16_t vid, bool *exists, bool *owned)
+{
+	bool found = false, is_owned = false;
+	char tag[65] = "";
+	int rv;
+
+	if (!exists || !owned)
+		return -EINVAL;
+
+	vpp_sdk_lock();
+	rv = vpp_sdk_bd_lookup(vid, &found, &is_owned, tag, sizeof(tag));
+	if (rv == 0) {
+		*exists = found;
+		*owned = is_owned;
+	}
+	vpp_sdk_unlock();
+	return rv;
+}
+
 /*
  * VPP binary API：bridge_domain_add_del_v2
  *
@@ -321,8 +823,11 @@ static vapi_error_e set_mtu_cb(struct vapi_ctx_s *ctx, void *arg,
  *   用 vpp_sdk_wait() 等回调完成。
  *
  * 注意事项：
- *   - BD 已存在时返回 VNET_API_ERROR_BD_ALREADY_EXISTS(-119)，
- *     本 SDK 在 ensure_bd() 中把它当作成功（幂等）；
+ *   - BD 已存在时返回 VNET_API_ERROR_BD_ALREADY_EXISTS(-119)；
+ *     本函数会 dump 校验 bd_tag：
+ *       * 标签等于 "hsai:bd:<vid>"：本 SDK 的对象，返回 0（幂等）；
+ *       * 标签不匹配：外部/其他客户端对象，返回 -EEXIST，拒绝接管；
+ *   - 删除前同样校验 bd_tag，不匹配返回 -EACCES，避免误删外部 BD；
  *   - VPP 不支持跨消息事务，创建失败后需要调用方回滚/对账；
  *   - `_v2` 比老 `bridge_domain_add_del` 多了 bd_tag，便于识别
  *     本 SDK 创建的对象；旧 VPP 没有该消息时要降级处理；
@@ -332,10 +837,32 @@ int vpp_sdk_bd_add_del(uint16_t vid, bool add)
 {
 	struct vpp_call_ctx call = {0};
 	vapi_msg_bridge_domain_add_del_v2 *msg;
-	vapi_error_e rv;
+	int rv;
 
 	if (!vpp_sdk_is_ready())
 		return VPP_SDK_ERR;
+
+	/*
+	 * 删除前先确认 BD 属于本 SDK：
+	 *   - 不存在：直接返回 0（幂等）；
+	 *   - 存在但 bd_tag 不是 "hsai:bd:<vid>"：拒绝删除。
+	 */
+	if (!add) {
+		bool found = false, owned = false;
+		char tag[65] = "";
+
+		if (vpp_sdk_bd_lookup(vid, &found, &owned, tag, sizeof(tag)))
+			return VPP_SDK_ERR;
+		if (!found)
+			return 0;
+		if (!owned) {
+			vpp_sdk_set_error(
+				"vlan %u: refuse to delete bridge domain "
+				"owned by others (bd_tag=\"%s\")",
+				vid, tag);
+			return VPP_ERR_NOT_OWNER;
+		}
+	}
 
 	/* vapi_alloc_* 是生成代码提供的按消息大小分配函数；
 	 * 它同时填好 header 的 _vl_msg_id/client_index/context 等字段。 */
@@ -361,15 +888,41 @@ int vpp_sdk_bd_add_del(uint16_t vid, bool add)
 
 	/* 生成函数内部会做 hton、vapi_send、注册应答回调；
 	 * 在 blocking 模式下它可能已经 dispatch 了一部分消息。 */
+	/*
+	 * 功能：发送 BD 创建/删除请求，回调保存 reply->retval。
+	 * 注意：VAPI_OK 只代表传输成功；-119 等业务码要结合 bd_tag
+	 *       归属校验处理。
+	 */
 	rv = vapi_bridge_domain_add_del_v2(vpp_sdk.ctx, msg, bd_add_del_cb,
 					   &call);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send bridge_domain_add_del_v2 failed: %d",
-				  (int)rv);
+		vpp_sdk_send_failed((int)rv, "bridge_domain_add_del_v2");
 		return VPP_SDK_ERR;
 	}
 	/* 等待 reply 回调把 done 置 true。 */
-	return vpp_sdk_wait(&call);
+	rv = vpp_sdk_wait(&call);
+
+	/*
+	 * BD 已存在：确认是本 SDK 的对象才按幂等成功处理。
+	 * 不能无条件把 -119 当成功，否则会接管外部 BD。
+	 */
+	if (add && rv == VPP_ERR_BD_EXISTS) {
+		bool found = false, owned = false;
+		char tag[65] = "";
+
+		if (vpp_sdk_bd_lookup(vid, &found, &owned, tag, sizeof(tag)))
+			return VPP_SDK_ERR;
+		if (found && !owned) {
+			vpp_sdk_set_error(
+				"vlan %u: bridge domain exists but bd_tag "
+				"is not ours (bd_tag=\"%s\")",
+				vid, tag);
+			return VPP_ERR_EXISTS;
+		}
+		vpp_sdk_dbg("vlan %u: bridge domain already owned", vid);
+		return 0;
+	}
+	return rv;
 }
 
 /*
@@ -441,7 +994,7 @@ int vpp_sdk_create_subif(uint32_t parent_sw_if_index, uint32_t sub_id,
 
 	rv = vapi_create_subif(vpp_sdk.ctx, msg, create_subif_cb, &call);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send create_subif failed: %d", (int)rv);
+		vpp_sdk_send_failed((int)rv, "create_subif");
 		return VPP_SDK_ERR;
 	}
 	rv = vpp_sdk_wait(&call);
@@ -490,7 +1043,18 @@ static vapi_error_e subif_lookup_cb(struct vapi_ctx_s *ctx, void *arg,
 		return VAPI_OK;
 	}
 
-	if (reply && reply->sup_sw_if_index == lookup->parent &&
+	/*
+	 * 只匹配真正的子接口：
+	 *   - type 必须是 IF_API_TYPE_SUB，避免把父接口误认为子接口；
+	 *   - sw_if_index 不能等于父接口。
+	 *
+	 * 反例：父接口的 sup_sw_if_index == 自身，sub_id/outer 都为 0，
+	 * 在查找 sub_id=0 时会误命中父接口，进而把父接口索引写入影子
+	 * 状态，后续 delete_subif 收到 -98（INVALID_SUB_SW_IF_INDEX）。
+	 */
+	if (reply && reply->type == IF_API_TYPE_SUB &&
+	    reply->sw_if_index != lookup->parent &&
+	    reply->sup_sw_if_index == lookup->parent &&
 	    reply->sub_id == lookup->sub_id &&
 	    reply->sub_outer_vlan_id == lookup->outer_vlan_id)
 		lookup->found = reply->sw_if_index;
@@ -550,13 +1114,18 @@ int vpp_sdk_lookup_subif(uint32_t parent_sw_if_index, uint32_t sub_id,
 	rv = vapi_sw_interface_dump(vpp_sdk.ctx, msg, subif_lookup_cb,
 				    &lookup);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send sw_interface_dump failed: %d", (int)rv);
+		vpp_sdk_send_failed((int)rv, "sw_interface_dump");
 		return VPP_SDK_ERR;
 	}
-	/* blocking 模式下 vapi_sw_interface_dump 通常已经 dispatch 完；
-	 * 这里再兜底等待一次。 */
-	if (!lookup.call.done)
-		(void)vpp_sdk_wait(&lookup.call);
+	/* nonblocking 模式下 dump 只是把请求发出去；
+	 * 用 vpp_sdk_wait（5 秒超时）循环 dispatch，直到 control_ping
+	 * 结束 dump。超时/传输错误必须上抛，不能当成“未找到”。 */
+	if (!lookup.call.done) {
+		int wrv = vpp_sdk_wait(&lookup.call);
+
+		if (wrv < 0)
+			return wrv;
+	}
 
 	if (lookup.found) {
 		if (subif_sw_if_index)
@@ -564,6 +1133,96 @@ int vpp_sdk_lookup_subif(uint32_t parent_sw_if_index, uint32_t sub_id,
 		return 0;
 	}
 	return -ENOENT;
+}
+
+/* 按索引查询 MTU 的私有上下文。 */
+struct mtu_lookup_ctx {
+	struct vpp_call_ctx call;
+	uint32_t sw_if_index;
+	uint32_t mtu;
+	bool found;
+};
+
+/*
+ * VPP binary API：sw_interface_dump 的应答回调（查询单个接口 MTU）
+ *
+ * 请求：sw_interface_dump { name_filter_valid=false }
+ * 应答：sw_interface_details { sw_if_index, mtu[4], ... }，
+ *       以 control_ping_reply 结束（reply==NULL, is_last=true）。
+ *
+ * 注意：mtu[0] 是 L3 MTU；同样要处理最后一条空 reply。
+ */
+static vapi_error_e mtu_lookup_cb(struct vapi_ctx_s *ctx, void *arg,
+				  vapi_error_e rv, bool is_last,
+				  vapi_payload_sw_interface_details *reply)
+{
+	struct mtu_lookup_ctx *lookup = arg;
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		lookup->call.retval = VPP_SDK_ERR;
+		lookup->call.done = true;
+		return VAPI_OK;
+	}
+	if (reply && reply->sw_if_index == lookup->sw_if_index) {
+		lookup->found = true;
+		lookup->mtu = reply->mtu[0];
+	}
+	if (is_last)
+		lookup->call.done = true;
+	return VAPI_OK;
+}
+
+/*
+ * VPP binary API：sw_interface_dump（查询接口 L3 MTU）
+ *
+ * 功能：
+ *   枚举 VPP 接口，按 sw_if_index 找到目标接口并返回 mtu[0]。
+ *
+ * 使用方法：
+ *   vapi_alloc_sw_interface_dump(ctx, 0) ->
+ *   payload.name_filter_valid=false ->
+ *   vapi_sw_interface_dump(ctx, msg, cb, arg) -> vpp_sdk_wait()。
+ *
+ * 注意事项：
+ *   - 用于验证子接口 MTU 是否继承父接口（P2-3），也便于后续
+ *     reconcile 对账；
+ *   - 找不到返回 -ENOENT；dump 失败返回 VPP_SDK_ERR。
+ */
+int vpp_sdk_get_if_mtu(uint32_t sw_if_index, uint32_t *mtu)
+{
+	struct mtu_lookup_ctx lookup = { .sw_if_index = sw_if_index };
+	vapi_msg_sw_interface_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_sw_interface_dump(vpp_sdk.ctx, 0);
+	if (!msg) {
+		vpp_sdk_set_error("alloc sw_interface_dump failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.name_filter_valid = false;
+	msg->payload.name_filter.length = 0;
+
+	rv = vapi_sw_interface_dump(vpp_sdk.ctx, msg, mtu_lookup_cb, &lookup);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "sw_interface_dump");
+		return VPP_SDK_ERR;
+	}
+	if (!lookup.call.done) {
+		int wrv = vpp_sdk_wait(&lookup.call);
+
+		if (wrv < 0)
+			return wrv;
+	}
+
+	if (!lookup.found)
+		return -ENOENT;
+	if (mtu)
+		*mtu = lookup.mtu;
+	return 0;
 }
 
 /*
@@ -622,8 +1281,73 @@ int vpp_sdk_set_l2_bridge(uint32_t sw_if_index, uint16_t bd_id, bool enable)
 	rv = vapi_sw_interface_set_l2_bridge(vpp_sdk.ctx, msg, l2_bridge_cb,
 					     &call);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send sw_interface_set_l2_bridge failed: %d",
-				  (int)rv);
+		vpp_sdk_send_failed((int)rv, "sw_interface_set_l2_bridge");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：sw_interface_set_pvid
+ *
+ * 功能：
+ *   设置/清除端口的 PVID（Port VLAN ID），实现标准交换机
+ *   access / native VLAN 语义：
+ *     - 入向：无标签帧归类到 pvid_sw_if_index（通常是该端口的
+ *       untagged 子接口或父接口），进入 PVID 对应 VLAN 的 BD；
+ *     - 出向：目的接口物理口的 PVID 等于该 BD 对应 VLAN 时，
+ *       输出无标签帧。
+ *
+ * 消息方向：
+ *   client -> VPP（request），VPP -> client（reply）；
+ *   autoreply，没有 payload 应答，只看 retval。
+ *
+ * 请求 payload：
+ *   sw_if_index      : 物理（父）接口索引；
+ *   pvid_sw_if_index : 接收无标签帧的接口索引，~0 表示清除；
+ *   pvid_vid         : PVID 值，1..4094；0 表示清除。
+ *
+ * 应答：
+ *   retval : 0 成功；
+ *            -2  INVALID_SW_IF_INDEX；
+ *            -151 NON_ETHERNET；
+ *            -7  INVALID_VALUE（vid 越界）。
+ *
+ * 使用方法：
+ *   vapi_alloc_sw_interface_set_pvid(ctx) -> 填 payload
+ *   -> vapi_sw_interface_set_pvid(ctx, msg, cb, &call)
+ *   -> vpp_sdk_wait(&call)。
+ *
+ * 注意事项：
+ *   - 这是本项目为补齐 VPP 原生缺失的 native VLAN 语义新增的 API，
+ *     需要 VPP 26.10-pvid 及以上（用 vapi_is_msg_available 检查）；
+ *   - 清除时同时传 pvid_sw_if_index=~0、pvid_vid=0；
+ *   - 端口删除时 VPP 会自动清理 PVID，SDK 侧也要同步清零影子。
+ */
+int vpp_sdk_set_pvid(uint32_t sw_if_index, uint32_t pvid_sw_if_index,
+		     uint16_t pvid_vid)
+{
+	struct vpp_call_ctx call = {0};
+	vapi_msg_sw_interface_set_pvid *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+
+	msg = vapi_alloc_sw_interface_set_pvid(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("alloc sw_interface_set_pvid failed");
+		return VPP_SDK_ERR;
+	}
+
+	msg->payload.sw_if_index = sw_if_index;
+	msg->payload.pvid_sw_if_index = pvid_sw_if_index;
+	msg->payload.pvid_vid = pvid_vid;
+
+	rv = vapi_sw_interface_set_pvid(vpp_sdk.ctx, msg,
+					set_pvid_cb, &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int)rv, "sw_interface_set_pvid");
 		return VPP_SDK_ERR;
 	}
 	return vpp_sdk_wait(&call);
@@ -671,8 +1395,7 @@ int vpp_sdk_if_set_up(uint32_t sw_if_index)
 
 	rv = vapi_sw_interface_set_flags(vpp_sdk.ctx, msg, set_flags_cb, &call);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send sw_interface_set_flags failed: %d",
-				  (int)rv);
+		vpp_sdk_send_failed((int)rv, "sw_interface_set_flags");
 		return VPP_SDK_ERR;
 	}
 	return vpp_sdk_wait(&call);
@@ -722,8 +1445,7 @@ int vpp_sdk_if_set_mtu(uint32_t sw_if_index, uint32_t mtu)
 
 	rv = vapi_sw_interface_set_mtu(vpp_sdk.ctx, msg, set_mtu_cb, &call);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send sw_interface_set_mtu failed: %d",
-				  (int)rv);
+		vpp_sdk_send_failed((int)rv, "sw_interface_set_mtu");
 		return VPP_SDK_ERR;
 	}
 	return vpp_sdk_wait(&call);
@@ -742,6 +1464,175 @@ static void port_free(struct vpp_port *p)
 }
 
 /*
+ * 端口映射文件。
+ *
+ * 背景：默认假设 VPP 名是 "host-<linux>"（af_packet）。真实部署里
+ * 可能使用其它命名（例如 dpdk 口、bond、长名字），靠字符串截断
+ * 和硬编码前缀会映射错误。
+ *
+ * 格式（VPP_SDK_PORT_MAP 或 /etc/frr/vpp-port-map.json）：
+ *   {"ports":[
+ *     {"ifname":"to-h1","vpp_name":"host-to-h1"},
+ *     {"ifname":"uplink1","vpp_name":"GigabitEthernet0/8/0"}
+ *   ]}
+ * 同时兼容行式文本：
+ *   # linux名   VPP名
+ *   to-h1       host-to-h1
+ *
+ * 解析失败的条目会告警并跳过；文件不存在时回退默认命名规则。
+ */
+struct vpp_sdk_port_map_entry {
+	char linux_name[IFNAMSIZ];
+	char vpp_name[64];
+};
+
+static struct vpp_sdk_port_map_entry vpp_sdk_port_map[VPP_SDK_MAX_PORTS];
+static int vpp_sdk_port_map_count;
+static bool vpp_sdk_port_map_loaded;
+
+/* 添加一条端口映射（忽略重复/表满）。 */
+static void port_map_add(const char *linux_name, const char *vpp_name)
+{
+	if (vpp_sdk_port_map_count >= VPP_SDK_MAX_PORTS) {
+		vpp_sdk_warn("port map: too many entries");
+		return;
+	}
+	snprintf(vpp_sdk_port_map[vpp_sdk_port_map_count].linux_name,
+		 sizeof(vpp_sdk_port_map[0].linux_name), "%s", linux_name);
+	snprintf(vpp_sdk_port_map[vpp_sdk_port_map_count].vpp_name,
+		 sizeof(vpp_sdk_port_map[0].vpp_name), "%s", vpp_name);
+	vpp_sdk_port_map_count++;
+}
+
+/* 读取整个映射文件；失败返回 NULL。 */
+static char *port_map_read_file(const char *path, size_t *len)
+{
+	FILE *fp;
+	long size;
+	char *buf;
+	size_t n;
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return NULL;
+	if (fseek(fp, 0, SEEK_END) != 0 || (size = ftell(fp)) < 0 ||
+	    size > (1024 * 1024)) {
+		fclose(fp);
+		return NULL;
+	}
+	if (fseek(fp, 0, SEEK_SET) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	buf = malloc((size_t)size + 1);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	n = fread(buf, 1, (size_t)size, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	if (len)
+		*len = n;
+	return buf;
+}
+
+/*
+ * 读取端口映射文件（JSON 优先，兼容行式文本）。
+ *
+ * JSON schema：
+ *   {"ports":[{"ifname":"to-h1","vpp_name":"host-to-h1"}, ...]}
+ * 行式文本：
+ *   to-h1 host-to-h1
+ *
+ * 路径选择：VPP_SDK_PORT_MAP 环境变量 > /etc/frr/vpp-port-map.json >
+ * /etc/frr/vpp-port-map.conf。只读一次。
+ */
+static void vpp_sdk_port_map_load(void)
+{
+	const char *env = getenv("VPP_SDK_PORT_MAP");
+	const char *path = NULL;
+	char *buf;
+	size_t len = 0;
+
+	if (vpp_sdk_port_map_loaded)
+		return;
+	vpp_sdk_port_map_loaded = true;
+
+	if (env && env[0])
+		path = env;
+	else if (access(VPP_SDK_PORT_MAP_DEFAULT, F_OK) == 0)
+		path = VPP_SDK_PORT_MAP_DEFAULT;
+	else if (access(VPP_SDK_PORT_MAP_TEXT_DEFAULT, F_OK) == 0)
+		path = VPP_SDK_PORT_MAP_TEXT_DEFAULT;
+	else
+		return;
+
+	buf = port_map_read_file(path, &len);
+	if (!buf) {
+		if (env && env[0])
+			vpp_sdk_warn("port map %s not readable: %s", path,
+				     strerror(errno));
+		return;
+	}
+
+	const char *p = buf;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+
+	if (*p == '{' || *p == '[') {
+		for (int i = 0;; i++) {
+			char linux_name[IFNAMSIZ] = "";
+			char vpp_name[64] = "";
+			int rc = vpp_sdk_port_map_parse_json(
+				buf, i, linux_name, sizeof(linux_name),
+				vpp_name, sizeof(vpp_name));
+
+			if (rc == 0)
+				break;
+			if (rc < 0) {
+				vpp_sdk_warn("port map %s: invalid JSON entry",
+					     path);
+				break;
+			}
+			port_map_add(linux_name, vpp_name);
+		}
+	} else {
+		char *save = NULL, *line;
+
+		for (line = strtok_r(buf, "\n", &save); line;
+		     line = strtok_r(NULL, "\n", &save)) {
+			char linux_name[IFNAMSIZ] = "";
+			char vpp_name[64] = "";
+			int rc = vpp_sdk_port_map_parse(
+				line, linux_name, sizeof(linux_name),
+				vpp_name, sizeof(vpp_name));
+
+			if (rc == 0)
+				continue;
+			if (rc < 0) {
+				vpp_sdk_warn("port map %s: ignore invalid line",
+					     path);
+				continue;
+			}
+			port_map_add(linux_name, vpp_name);
+		}
+	}
+
+	free(buf);
+	vpp_sdk_log("port map %s: %d entries", path, vpp_sdk_port_map_count);
+}
+
+/* 按 VPP 名查映射的 Linux 名；未配置返回 NULL。 */
+static const char *vpp_sdk_port_map_linux(const char *vpp_name)
+{
+	for (int i = 0; i < vpp_sdk_port_map_count; i++)
+		if (!strcmp(vpp_sdk_port_map[i].vpp_name, vpp_name))
+			return vpp_sdk_port_map[i].linux_name;
+	return NULL;
+}
+
+/*
  * 把一个 VPP 顶层接口加入端口映射。
  *
  * 命名规则：
@@ -752,27 +1643,37 @@ static void port_free(struct vpp_port *p)
  * 注意：
  *   - local0 是 VPP 本地接口，不参与交换，直接跳过；
  *   - 每个端口分配两个按 VLAN 索引的数组，记录 tagged 子接口和 BD；
- *   - 如果同名端口已存在，只更新 sw_if_index（VPP 重启后可能变化）。
+ *   - 同时保存父接口 MTU/状态，供子接口 MTU 继承和 down 告警；
+ *   - 如果同名端口已存在，更新 sw_if_index/MTU/状态（VPP 重启后可能变化）。
  */
-static struct vpp_port *port_add(const char *vpp_name, uint32_t sw_if_index)
+static struct vpp_port *port_add(const char *vpp_name, uint32_t sw_if_index,
+				 uint32_t mtu, uint32_t flags)
 {
 	struct vpp_port *p;
-	const char *name = vpp_name;
+	/* 优先使用显式映射；没有映射再回退 "host-" 前缀规则。 */
+	const char *name = vpp_sdk_port_map_linux(vpp_name);
 
 	if (vpp_sdk.nports >= VPP_SDK_MAX_PORTS)
 		return NULL;
 	if (!strcmp(vpp_name, "local0"))
 		return NULL;
 
-	/* af_packet host interfaces are exposed by VPP as "host-<linux>". */
-	if (!strncmp(vpp_name, "host-", 5))
-		name = vpp_name + 5;
+	if (name) {
+		vpp_sdk_dbg("port map: %s -> %s", vpp_name, name);
+	} else {
+		name = vpp_name;
+		/* af_packet host 接口在 VPP 中叫 "host-<linux>"。 */
+		if (!strncmp(vpp_name, "host-", 5))
+			name = vpp_name + 5;
+	}
 
 	for (int i = 0; i < vpp_sdk.nports; i++) {
 		p = &vpp_sdk.ports[i];
 		if (!strcmp(p->vpp_name, vpp_name) ||
 		    !strcmp(p->name, name)) {
 			p->sw_if_index = sw_if_index;
+			p->parent_mtu = mtu;
+			p->parent_flags = flags;
 			return p;
 		}
 	}
@@ -782,6 +1683,8 @@ static struct vpp_port *port_add(const char *vpp_name, uint32_t sw_if_index)
 	snprintf(p->vpp_name, sizeof(p->vpp_name), "%.63s", vpp_name);
 	snprintf(p->name, sizeof(p->name), "%.15s", name);
 	p->sw_if_index = sw_if_index;
+	p->parent_mtu = mtu;
+	p->parent_flags = flags;
 	/* 按 VLAN 最大值分配，简化按 vid 的直接索引；4095 个元素/端口。 */
 	p->tagged_subif = calloc(VPP_SDK_VLAN_MAX + 1,
 				 sizeof(*p->tagged_subif));
@@ -840,7 +1743,9 @@ static vapi_error_e sw_if_dump_cb(struct vapi_ctx_s *ctx, void *arg,
 
 		memcpy(name, reply->interface_name, 64);
 		name[64] = '\0';
-		if (port_add(name, reply->sw_if_index))
+		/* mtu[0] 是 L3 MTU，flags 含 ADMIN_UP/LINK_UP 状态。 */
+		if (port_add(name, reply->sw_if_index, reply->mtu[0],
+			     reply->flags))
 			dump->count++;
 	}
 
@@ -867,11 +1772,14 @@ static vapi_error_e sw_if_dump_cb(struct vapi_ctx_s *ctx, void *arg,
  *   - VPP 重启后 sw_if_index 可能变化，必须重新 dump；
  *   - 子接口不在映射中，按需通过 lookup_subif 反查。
  */
-int vpp_sdk_reload_ports(void)
+static int vpp_sdk_reload_ports_locked(void)
 {
 	struct dump_ctx dump = {0};
 	vapi_msg_sw_interface_dump *msg;
 	vapi_error_e rv;
+
+	/* 每次 reload 前确保映射文件已读取（只读一次）。 */
+	vpp_sdk_port_map_load();
 
 	for (int i = 0; i < vpp_sdk.nports; i++)
 		port_free(&vpp_sdk.ports[i]);
@@ -887,14 +1795,25 @@ int vpp_sdk_reload_ports(void)
 
 	rv = vapi_sw_interface_dump(vpp_sdk.ctx, msg, sw_if_dump_cb, &dump);
 	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("send sw_interface_dump failed: %d", (int)rv);
+		vpp_sdk_send_failed((int)rv, "sw_interface_dump");
 		return VPP_SDK_ERR;
 	}
 	return vpp_sdk_wait(&dump.call);
 }
 
+/* 公共入口：加锁后重新 dump 端口。 */
+int vpp_sdk_reload_ports(void)
+{
+	int rv;
+
+	vpp_sdk_lock();
+	rv = vpp_sdk_reload_ports_locked();
+	vpp_sdk_unlock();
+	return rv;
+}
+
 /* 按 Linux 名或 VPP 名查找端口；找不到返回 NULL。 */
-struct vpp_port *vpp_sdk_find_port(const char *ifname)
+static struct vpp_port *vpp_sdk_find_port_locked(const char *ifname)
 {
 	for (int i = 0; i < vpp_sdk.nports; i++) {
 		struct vpp_port *p = &vpp_sdk.ports[i];
@@ -903,6 +1822,17 @@ struct vpp_port *vpp_sdk_find_port(const char *ifname)
 			return p;
 	}
 	return NULL;
+}
+
+/* 公共入口：加锁查找端口。 */
+struct vpp_port *vpp_sdk_find_port(const char *ifname)
+{
+	struct vpp_port *p;
+
+	vpp_sdk_lock();
+	p = vpp_sdk_find_port_locked(ifname);
+	vpp_sdk_unlock();
+	return p;
 }
 
 /* ------------------------------------------------------------------ */
@@ -919,34 +1849,42 @@ struct vpp_port *vpp_sdk_find_port(const char *ifname)
  *    使用：必须先分配，再 connect；失败返回非 VAPI_OK。
  *    注意：ctx 需要 vapi_ctx_free() 释放。
  *
- * 2) vapi_connect(ctx, name, socket_path, max_outstanding_requests,
- *                 response_queue_size, mode, handle_keepalives)
- *    功能：通过 AF_UNIX socket 连接 VPP API handler，拿共享内存 fd，
- *          分配 client_index，建立请求/应答队列。
+ * 2) vapi_connect_ex(ctx, name, path, max_outstanding_requests,
+ *                    response_queue_size, mode, handle_keepalives,
+ *                    use_uds)
+ *    功能：通过 AF_UNIX socket 连接 VPP API handler，协商消息 ID/CRC，
+ *          分配 client_index，并建立客户端请求表。
  *    参数：
  *      name                  : 客户端名，VPP 侧可见；
- *      socket_path           : /run/vpp/api.sock 或 vpp-api.sock；
+ *      path                  : /run/vpp/api.sock 或 vpp-api.sock；
  *      max_outstanding_requests : 未完成请求上限（本实现 64）；
  *      response_queue_size   : 应答队列大小（本实现 64）；
- *      mode                  : VAPI_MODE_BLOCKING；
+ *      mode                  : VAPI_MODE_NONBLOCKING（配合超时等待）；
  *      handle_keepalives     : true 自动回 memclnt_keepalive，避免被 VPP
- *                              踢掉。
+ *                              踢掉；
+ *      use_uds               : true 表示 socket-only：消息也走 socket，
+ *                              不映射共享内存。
  *    注意：
- *      - socket 只用于建链/控制，消息走共享内存队列；
- *      - 不要在 vapi_connect 失败后继续使用 ctx；
+ *      - 26.10 的 vapi_connect 第三参是 chroot_prefix，27.02 安装头
+ *        第三参是 socket_path；vapi_connect_ex 是两版本都支持的写法；
+ *      - use_uds=true 时 vapi_wait() 返回 VAPI_ENOTSUP，必须改用
+ *        vapi_dispatch_one_timedwait()（本次 P0 已改）；
+ *      - 不要在 connect 失败后继续使用 ctx；
  *      - 版本不匹配时 connect 可能成功，但后续消息会缺失，需要
  *        vapi_is_msg_available 检查。
  *
  * 3) vapi_is_msg_available(ctx, vapi_msg_id_t)
  *    功能：检查 VPP 是否认识某个消息（按消息名+CRC 注册）。
- *    使用：connect 后检查本模块依赖的 4 个消息。
+ *    使用：connect 后检查本模块依赖的 8 个消息：BD add/del、BD dump、
+ *          create/delete_subif、set_l2_bridge、set_flags、set_mtu、
+ *          sw_interface_dump。
  *    注意：这比只看 VPP 版本号更可靠，能发现插件/版本导致的缺消息。
  *
  * 4) vapi_disconnect() / vapi_ctx_free()
  *    功能：断开连接、释放上下文。
  *    注意：只释放客户端资源，不删除 VPP 中已创建的对象。
  */
-int vpp_sdk_init(const char *api_socket)
+static int vpp_sdk_init_locked(const char *api_socket)
 {
 	/*
 	 * VPP 的 API socket 路径随启动配置变化：
@@ -963,13 +1901,49 @@ int vpp_sdk_init(const char *api_socket)
 	};
 	const char *path = NULL;
 	const char *env;
+	char saved_socket[128] = "";
 	vapi_error_e rv;
 
 	if (vpp_sdk.ready)
 		return 0;
 
-	/* 显式禁用：非 VPP 回归环境继续走 Linux bridge。 */
-	if (getenv("VPP_SDK_DISABLE"))
+	/* 保存上一次连接路径，供断线重连使用（memset 会清掉 vpp_sdk）。 */
+	if (vpp_sdk.socket[0])
+		snprintf(saved_socket, sizeof(saved_socket), "%s",
+			 vpp_sdk.socket);
+
+	/*
+	 * 断线重连：旧 ctx 可能还持有已失效的 socket/请求表，
+	 * 先释放再重新分配。
+	 */
+	if (vpp_sdk.ctx) {
+		(void)vapi_disconnect(vpp_sdk.ctx);
+		vapi_ctx_free(vpp_sdk.ctx);
+		vpp_sdk.ctx = NULL;
+	}
+
+	/*
+	 * VPP 断线后，vapi 写 socket 可能触发 SIGPIPE。默认动作会
+	 * 直接杀死 zebra，因此客户端必须忽略 SIGPIPE，让 send 返回
+	 * EPIPE，由重连逻辑处理。
+	 *
+	 * 注意：这是进程级设置；FRR 本身通常也已忽略 SIGPIPE。
+	 */
+	static bool sigpipe_ignored;
+
+	if (!sigpipe_ignored) {
+		signal(SIGPIPE, SIG_IGN);
+		sigpipe_ignored = true;
+	}
+
+	/* 初始化日志级别；后续日志按 VPP_SDK_LOG_LEVEL 过滤。 */
+	vpp_sdk_log_init();
+	/* 新一轮初始化清空上一轮错误文本（线程局部）。 */
+	vpp_sdk_tls_error[0] = '\0';
+
+	/* 显式禁用：只有真值（1/true/yes/on）才禁用；
+	 * 设置为 0/false 时按正常流程连接。 */
+	if (vpp_sdk_env_truthy("VPP_SDK_DISABLE"))
 		return VPP_SDK_ERR;
 
 	env = getenv("VPP_SDK_API_SOCKET");
@@ -977,6 +1951,8 @@ int vpp_sdk_init(const char *api_socket)
 		path = api_socket;
 	else if (env)
 		path = env;
+	else if (saved_socket[0] && access(saved_socket, F_OK) == 0)
+		path = saved_socket;
 	else {
 		for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]);
 		     i++) {
@@ -1000,11 +1976,22 @@ int vpp_sdk_init(const char *api_socket)
 		return VPP_SDK_ERR;
 	}
 
-	/* 功能：vapi_connect 通过 AF_UNIX socket 建链、拿共享内存 fd、
-	 * 分配 client_index，并建立请求/应答队列。
-	 * 注意：handle_keepalives=true，否则空闲客户端可能被 VPP 断开。 */
-	rv = vapi_connect(vpp_sdk.ctx, "zebra-vpp-sdk", path, 64, 64,
-			  VAPI_MODE_BLOCKING, true);
+	/* 功能：vapi_connect_ex 通过 AF_UNIX socket 建链、协商消息
+	 * ID/CRC、分配 client_index，并建立客户端请求表。
+	 *
+	 * 为什么不用 vapi_connect：
+	 *   - 26.10 的 vapi_connect 第三参是 chroot_prefix，内部固定
+	 *     use_uds=false；
+	 *   - 27.02 安装头的 vapi_connect 第三参是 socket_path；
+	 *   - vapi_connect_ex(..., use_uds/use_socket_only=true) 在两个版本
+	 *     都表示“用 UDS 连接”，是本次 P0 的版本兼容做法。
+	 *
+	 * 注意：
+	 *   - 使用 VAPI_MODE_NONBLOCKING，配合 vapi_dispatch_one_timedwait
+	 *     实现 5 秒超时；
+	 *   - handle_keepalives=true，否则空闲客户端可能被 VPP 断开。 */
+	rv = vapi_connect_ex(vpp_sdk.ctx, "zebra-vpp-sdk", path, 64, 64,
+			     VAPI_MODE_NONBLOCKING, true, true);
 	if (rv != VAPI_OK) {
 		vpp_sdk_set_error("connect %s failed: %d", path, (int)rv);
 		vapi_ctx_free(vpp_sdk.ctx);
@@ -1020,9 +2007,16 @@ int vpp_sdk_init(const char *api_socket)
 	 */
 	if (!vapi_is_msg_available(vpp_sdk.ctx,
 				   vapi_msg_id_bridge_domain_add_del_v2) ||
+	    !vapi_is_msg_available(vpp_sdk.ctx,
+				   vapi_msg_id_bridge_domain_dump) ||
 	    !vapi_is_msg_available(vpp_sdk.ctx, vapi_msg_id_create_subif) ||
+	    !vapi_is_msg_available(vpp_sdk.ctx, vapi_msg_id_delete_subif) ||
 	    !vapi_is_msg_available(vpp_sdk.ctx,
 				   vapi_msg_id_sw_interface_set_l2_bridge) ||
+	    !vapi_is_msg_available(vpp_sdk.ctx,
+				   vapi_msg_id_sw_interface_set_flags) ||
+	    !vapi_is_msg_available(vpp_sdk.ctx,
+				   vapi_msg_id_sw_interface_set_mtu) ||
 	    !vapi_is_msg_available(vpp_sdk.ctx,
 				   vapi_msg_id_sw_interface_dump)) {
 		vpp_sdk_set_error("VPP API messages missing (version mismatch?)");
@@ -1032,6 +2026,19 @@ int vpp_sdk_init(const char *api_socket)
 		vpp_sdk.ctx = NULL;
 		return VPP_SDK_ERR;
 	}
+
+	/*
+	 * 可选能力：PVID（sw_interface_set_pvid）。
+	 * 这是本项目为补齐 native VLAN 语义新增的 API，旧版 VPP 没有。
+	 * 缺失时不阻断初始化，只是 native VLAN 场景不可用；
+	 * vpp_sdk_set_pvid() 会返回 VPP_SDK_ERR 并给出明确错误。
+	 */
+	vpp_sdk.has_pvid =
+		vapi_is_msg_available(vpp_sdk.ctx,
+				      vapi_msg_id_sw_interface_set_pvid);
+	if (!vpp_sdk.has_pvid)
+		vpp_sdk_log("VPP lacks sw_interface_set_pvid; "
+			    "native-vlan (PVID) support disabled");
 
 	/* 建立端口映射；失败则清理连接。
 	 * 注意：vapi_disconnect/vapi_ctx_free 只释放客户端资源。 */
@@ -1049,30 +2056,103 @@ int vpp_sdk_init(const char *api_socket)
 	return 0;
 }
 
+/* 公共入口：加锁后执行实际连接逻辑。 */
+int vpp_sdk_init(const char *api_socket)
+{
+	int rv;
+
+	vpp_sdk_lock();
+	rv = vpp_sdk_init_locked(api_socket);
+	vpp_sdk_unlock();
+	return rv;
+}
+
 /*
- * 懒初始化：失败后 5 秒内不重试，避免每个接口事件都尝试连接。
+ * 懒初始化：失败后按指数退避重试，避免每个接口事件都尝试连接。
  *
  * 使用场景：zebra 比 VPP 先启动，或 VPP 正在重启；等 VPP API socket
  * 出现后，下一次配置事件会自动连上。
  */
-int vpp_sdk_init_once(void)
+/* 失败后指数退避：1/2/4/8/16/30 秒。 */
+static void vpp_sdk_schedule_retry(void)
+{
+	vpp_sdk_next_try = time(NULL) + (time_t)vpp_sdk_backoff;
+	if (vpp_sdk_backoff < 16)
+		vpp_sdk_backoff *= 2;
+	else
+		vpp_sdk_backoff = 30;
+}
+
+/* 成功后重置退避。 */
+static void vpp_sdk_reset_retry(void)
+{
+	vpp_sdk_next_try = 0;
+	vpp_sdk_backoff = 1;
+}
+
+static int vpp_sdk_init_once_locked(void)
 {
 	time_t now;
+	int rv;
 
-	if (vpp_sdk.ready)
+	if (vpp_sdk.ready && !vpp_sdk.need_reconcile)
 		return 0;
 
 	now = time(NULL);
-	if (vpp_sdk_init_state < 0 && now - vpp_sdk_last_try < 5)
+	if (now < vpp_sdk_next_try)
 		return VPP_SDK_ERR;
 
-	vpp_sdk_last_try = now;
-	if (vpp_sdk_init(NULL) == 0) {
-		vpp_sdk_init_state = 1;
-		return 0;
+	/* 已连接但需要对账：重连后/上次对账失败。 */
+	if (vpp_sdk.ready) {
+		rv = vpp_sdk_reconcile();
+		if (rv == 0) {
+			vpp_sdk.need_reconcile = false;
+			vpp_sdk_reset_retry();
+			return 0;
+		}
+		vpp_sdk_set_error("reconcile failed: %d", rv);
+		vpp_sdk.need_reconcile = true;
+		vpp_sdk_schedule_retry();
+		return VPP_SDK_ERR;
 	}
-	vpp_sdk_init_state = -1;
-	return VPP_SDK_ERR;
+
+	/* 未连接：重新 connect + reload ports。 */
+	rv = vpp_sdk_init(NULL);
+	if (rv != 0) {
+		vpp_sdk_schedule_retry();
+		return VPP_SDK_ERR;
+	}
+
+	/*
+	 * 重连成功：如果存在期望配置，立即按期望重建 BD/子接口/成员。
+	 * 失败时保留 need_reconcile，下次 init_once 继续重试。
+	 */
+	if (vpp_sdk_desired_has_state()) {
+		rv = vpp_sdk_reconcile();
+		if (rv != 0) {
+			vpp_sdk_set_error("reconcile after reconnect failed: %d",
+					  rv);
+			vpp_sdk.need_reconcile = true;
+			vpp_sdk_schedule_retry();
+			return VPP_SDK_ERR;
+		}
+	}
+
+	vpp_sdk.need_reconnect = false;
+	vpp_sdk.need_reconcile = false;
+	vpp_sdk_reset_retry();
+	return 0;
+}
+
+/* 公共入口：加锁后执行懒初始化/重连。 */
+int vpp_sdk_init_once(void)
+{
+	int rv;
+
+	vpp_sdk_lock();
+	rv = vpp_sdk_init_once_locked();
+	vpp_sdk_unlock();
+	return rv;
 }
 
 /*
@@ -1081,22 +2161,57 @@ int vpp_sdk_init_once(void)
  * 注意：不删除 VPP 中已经创建的 BD/子接口；这些对象由 VPP 生命周期
  * 管理，SDK 退出不应破坏数据面。
  */
-void vpp_sdk_fini(void)
+static void vpp_sdk_fini_locked(void)
 {
 	if (!vpp_sdk.ctx)
 		return;
 
-	/* vapi_disconnect/vapi_ctx_free：释放客户端连接和上下文。
-	 * 注意：不会删除 VPP 中已创建的 BD/子接口。 */
+	/*
+	 * VPP binary API：vapi_disconnect() / vapi_ctx_free()
+	 *
+	 * 功能：
+	 *   断开与 VPP API handler 的 socket 连接，释放客户端上下文、
+	 *   请求表和消息缓冲区。
+	 *
+	 * 消息方向：
+	 *   本地客户端清理，不向 VPP 发送业务消息。
+	 *
+	 * 使用方法：
+	 *   进程退出或需要重连时调用；先 disconnect 再 ctx_free。
+	 *
+	 * 注意事项：
+	 *   - 只释放客户端资源，不会删除 VPP 中已创建的 BD/子接口；
+	 *   - 调用后 vpp_sdk.ctx 立即置 NULL，不能再发送请求。
+	 */
 	if (vpp_sdk.ready)
 		vapi_disconnect(vpp_sdk.ctx);
 	vapi_ctx_free(vpp_sdk.ctx);
 	vpp_sdk.ctx = NULL;
 	vpp_sdk.ready = false;
+	vpp_sdk.need_reconnect = false;
+	vpp_sdk.need_reconcile = false;
+	vpp_sdk_next_try = 0;
+	vpp_sdk_backoff = 1;
+	vpp_sdk_tls_error[0] = '\0';
 
 	for (int i = 0; i < vpp_sdk.nports; i++)
 		port_free(&vpp_sdk.ports[i]);
 	vpp_sdk.nports = 0;
+
+	/* 显式 fini 表示进程退出：清空期望配置，避免下次 init 误 reconcile。 */
+	vpp_sdk_desired_clear();
+
+	/* 允许下一次 init 重新读取端口映射文件。 */
+	vpp_sdk_port_map_loaded = false;
+	vpp_sdk_port_map_count = 0;
+}
+
+/* 公共入口：加锁后释放连接与影子状态。 */
+void vpp_sdk_fini(void)
+{
+	vpp_sdk_lock();
+	vpp_sdk_fini_locked();
+	vpp_sdk_unlock();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1115,10 +2230,10 @@ void vpp_sdk_dump(void)
 			if (p->tagged_bd[v])
 				ntagged++;
 
-		vpp_sdk_log("  %s -> %s sw_if_index=%u untagged_subif=%u "
+		vpp_sdk_log("  %s -> %s sw_if_index=%u "
 			    "untagged_bd=%u tagged_members=%d",
 			    p->name, p->vpp_name, p->sw_if_index,
-			    p->untagged_subif, p->untagged_bd, ntagged);
+			    p->untagged_bd, ntagged);
 		for (uint16_t v = VPP_SDK_VLAN_MIN; v <= VPP_SDK_VLAN_MAX; v++)
 			if (p->tagged_bd[v])
 				vpp_sdk_log("    tagged vid=%u subif=%u bd=%u",

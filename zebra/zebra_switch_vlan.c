@@ -15,9 +15,47 @@
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_hal_if.h"
 #include "zebra/zebra_switch.h"
+#include "hsl/hsl_vlan.h"
 
 static bitfield_t zebra_switch_vlans;
 static bool zebra_switch_vlans_inited;
+
+/*
+ * 查询数据面 VLAN 归属。
+ *
+ * 说明：
+ *   - 没有可用后端（host 模拟）时返回 HSL_ERR_NOTSUP，跳过校验；
+ *   - BD 不存在时允许创建；
+ *   - BD 存在但不是本 SDK 打的 tag：拒绝，避免接管外部对象。
+ */
+int zebra_switch_vlan_validate_owner(uint16_t vlan_id, char *errmsg,
+				     size_t errmsg_len)
+{
+	bool exists = false, owned = false;
+	int ret;
+
+	if (vlan_id < ZEBRA_SWITCH_VLAN_MIN ||
+	    vlan_id > ZEBRA_SWITCH_VLAN_MAX)
+		return NB_ERR_VALIDATION;
+
+	ret = hsl_vlan_probe(vlan_id, &exists, &owned);
+	if (ret == HSL_ERR_NOTSUP)
+		return 0;
+	if (ret == HSL_ERR_INVAL)
+		return 0;
+	if (ret != HSL_OK) {
+		snprintf(errmsg, errmsg_len,
+			 "Failed to query VLAN %u dataplane state", vlan_id);
+		return NB_ERR_RESOURCE;
+	}
+	if (exists && !owned) {
+		snprintf(errmsg, errmsg_len,
+			 "VLAN %u exists in the dataplane but is not owned by FRR; refuse to modify it",
+			 vlan_id);
+		return NB_ERR_VALIDATION;
+	}
+	return 0;
+}
 
 void zebra_switch_vlan_init(void)
 {
@@ -69,9 +107,14 @@ int zebra_switch_vlan_add(uint16_t vlan_id)
 	if (bf_test_index(zebra_switch_vlans, vlan_id))
 		return 0;
 
-	bf_set_bit(zebra_switch_vlans, vlan_id);
-	zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_CREATE, vlan_id);
+	/* P1-1：先下发 HAL，成功后再更新本地状态。 */
+	int ret = zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_CREATE,
+					      vlan_id);
 
+	if (ret)
+		return ret;
+
+	bf_set_bit(zebra_switch_vlans, vlan_id);
 	return 0;
 }
 
@@ -86,11 +129,14 @@ int zebra_switch_vlan_del(uint16_t vlan_id)
 	if (zebra_fdb_vlan_in_use(vlan_id))
 		return -EBUSY;
 
+	int ret = zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_DELETE,
+					      vlan_id);
+
+	if (ret)
+		return ret;
+
 	zebra_fdb_flush_vlan(vlan_id);
-
 	bf_release_index(zebra_switch_vlans, vlan_id);
-	zebra_switch_hal_vlan_apply(ZEBRA_SWITCH_HAL_VLAN_DELETE, vlan_id);
-
 	return 0;
 }
 
@@ -250,13 +296,29 @@ void zebra_switch_vlan_members_update_vlans(const uint8_t *changed)
 
 int zebra_switch_vlan_create(struct nb_cb_create_args *args)
 {
-	uint16_t vlan_id;
+	uint16_t vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
+	int vret;
 
+	if (args->event == NB_EV_VALIDATE) {
+		vret = zebra_switch_vlan_validate_owner(
+			vlan_id, args->errmsg, args->errmsg_len);
+		if (vret)
+			return vret;
+		return NB_OK;
+	}
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
-	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
-	(void)zebra_switch_vlan_add(vlan_id);
+	{
+		int ret = zebra_switch_vlan_add(vlan_id);
+
+		if (ret) {
+			snprintf(args->errmsg, args->errmsg_len,
+				 "Failed to add VLAN %u: %s", vlan_id,
+				 strerror(-ret));
+			return NB_ERR_RESOURCE;
+		}
+	}
 
 	return NB_OK;
 }
@@ -268,12 +330,19 @@ int zebra_switch_vlan_destroy(struct nb_cb_destroy_args *args)
 	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
 
 	if (args->event == NB_EV_VALIDATE) {
+		int vret;
+
 		if (vlan_id == ZEBRA_SWITCH_VLAN_MIN) {
 			snprintf(args->errmsg, args->errmsg_len,
 				 "VLAN %u is the default VLAN and cannot be deleted",
 				 vlan_id);
 			return NB_ERR_VALIDATION;
 		}
+
+		vret = zebra_switch_vlan_validate_owner(
+			vlan_id, args->errmsg, args->errmsg_len);
+		if (vret)
+			return vret;
 
 		if (zebra_switch_svi_exists(vlan_id)) {
 			char ifname[IFNAMSIZ];

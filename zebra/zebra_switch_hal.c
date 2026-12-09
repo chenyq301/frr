@@ -27,7 +27,7 @@
 #include "zebra/debug.h"
 #include "zebra/kernel_netlink.h"
 #include "hsl/hsl_lag.h"
-#include "vpp_sdk.h"
+#include "hsl/hsl_vlan.h"
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_ns.h"
@@ -660,6 +660,27 @@ static void switch_hal_port_sync_vlans(struct switch_hal_port_vlan *p,
 	p->pvid = pvid;
 }
 
+/*
+ * 把 HSL 状态码映射为 errno，供 NB/CLI 返回错误给 vtysh。
+ *
+ * 说明：
+ *   - HSL_ERR_NOTSUP 表示没有后端，由调用方决定是否回退 Linux bridge；
+ *   - HSL_ERR_INVAL 是参数错误；
+ *   - 其它（HSL_ERR_SDK）统一映射为 -EIO。
+ */
+static int zebra_switch_hal_errno(int rv)
+{
+	switch (rv) {
+	case HSL_ERR_INVAL:
+		return -EINVAL;
+	case HSL_ERR_NOTSUP:
+		return -EOPNOTSUPP;
+	case HSL_ERR_SDK:
+	default:
+		return -EIO;
+	}
+}
+
 int zebra_switch_hal_port_apply(const struct interface *ifp,
 				const struct zebra_switchport *cfg,
 				enum zebra_switch_hal_port_op op,
@@ -667,32 +688,36 @@ int zebra_switch_hal_port_apply(const struct interface *ifp,
 {
 	char vlans[512];
 	struct switch_hal_port_vlan *p;
+	uint8_t allow[HSL_VLAN_ALLOW_BYTES] = {0};
+	bool trunk;
+	int rv;
 
 	if (!ifp || !cfg)
 		return -1;
 
-	if (vpp_sdk_init_once() == 0 &&
-	    (cfg->enabled || vpp_sdk_port_exists(ifp->name))) {
-		uint8_t allow[VPP_SDK_ALLOW_MAP_BYTES] = {0};
-		bool trunk = cfg->mode == ZEBRA_SWITCHPORT_MODE_TRUNK;
-		int rv;
-
-		if (cfg->enabled && trunk && bf_is_inited(cfg->trunk_allow)) {
-			for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
-			     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++)
-				if (bf_test_index(cfg->trunk_allow, vid))
-					allow[vid / 8] |= 1u << (vid % 8);
-		}
-
-		rv = vpp_sdk_port_apply(ifp->name, cfg->enabled, trunk,
-					cfg->access_vlan, cfg->native_vlan,
-					allow);
-		if (rv)
-			zlog_warn("vpp-sdk: port %s apply failed: %s",
-				  ifp->name, vpp_sdk_last_error());
-		return 0;
+	/*
+	 * 架构约束：zebra hal 只能调用 HSL，不允许直接调用 HSAI/VPP SDK。
+	 * HSL VLAN 层再调用 HSAI 边界，由 HSAI 后端选择 VPP/CTC。
+	 */
+	trunk = cfg->mode == ZEBRA_SWITCHPORT_MODE_TRUNK;
+	if (cfg->enabled && trunk && bf_is_inited(cfg->trunk_allow)) {
+		for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
+		     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++)
+			if (bf_test_index(cfg->trunk_allow, vid))
+				allow[vid / 8] |= 1u << (vid % 8);
 	}
 
+	rv = hsl_vlan_port_apply(ifp->ifindex, cfg->enabled, trunk,
+				 cfg->access_vlan, cfg->native_vlan, allow);
+	if (rv == HSL_OK)
+		return 0;
+	if (rv != HSL_ERR_NOTSUP) {
+		zlog_warn("hsl_vlan_port_apply(%s) failed: %d", ifp->name, rv);
+		/* P1-1：不能把 SDK 失败吞成成功，必须让 NB/CLI 报错。 */
+		return zebra_switch_hal_errno(rv);
+	}
+
+	/* HSL 没有可用后端（host 模拟/VPP 未就绪）：回退 Linux bridge。 */
 	zebra_switchport_vlans_string(cfg, vlans, sizeof(vlans));
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_PORT, "op=%s if=%s ifindex=%u vrf=%s vlan=%u enabled=%s mode=%s access-vlan=%u native-vlan=%u allow=%s",
 		   switch_hal_port_op_name(op), ifp->name, ifp->ifindex,
@@ -710,26 +735,34 @@ int zebra_switch_hal_port_apply(const struct interface *ifp,
 	return 0;
 }
 
-void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
-				 uint16_t vlan_id)
+int zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
+				uint16_t vlan_id)
 {
+	int rv;
+
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_VLAN, "op=%s vlan=%u", switch_hal_vlan_op_name(op),
 		   vlan_id);
 
-	if (vpp_sdk_init_once() == 0) {
-		bool add = op == ZEBRA_SWITCH_HAL_VLAN_CREATE;
-		int rv = add ? vpp_sdk_vlan_create(vlan_id)
-			     : vpp_sdk_vlan_delete(vlan_id);
-
-		if (rv)
-			zlog_warn("vpp-sdk: vlan %u %s failed: %s", vlan_id,
-				  add ? "create" : "delete",
-				  vpp_sdk_last_error());
-		return;
+	/*
+	 * 架构约束：只调用 HSL VLAN API。HSL 再调用 HSAI 边界，
+	 * HSAI 后端（VPP/CTC）负责真正的 SDK 操作。
+	 */
+	rv = (op == ZEBRA_SWITCH_HAL_VLAN_CREATE) ? hsl_vlan_create(vlan_id)
+						  : hsl_vlan_delete(vlan_id);
+	if (rv == HSL_OK)
+		return 0;
+	if (rv != HSL_ERR_NOTSUP) {
+		zlog_warn("hsl_vlan_%s(%u) failed: %d",
+			  op == ZEBRA_SWITCH_HAL_VLAN_CREATE ? "create" :
+							       "delete",
+			  vlan_id, rv);
+		/* P1-1：把失败返回给调用方，避免 VLAN 状态“假成功”。 */
+		return zebra_switch_hal_errno(rv);
 	}
 
+	/* HSL 没有可用后端：回退 Linux bridge。 */
 	if (!switch_hal_bridge_ready())
-		return;
+		return 0;
 
 	if (op == ZEBRA_SWITCH_HAL_VLAN_CREATE)
 		(void)switch_hal_vlan(if_nametoindex(SWITCH_HSL_BRIDGE),
@@ -746,6 +779,7 @@ void zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
 			p->map[vlan_id / 8] &= ~(1u << (vlan_id % 8));
 		}
 	}
+	return 0;
 }
 
 void zebra_switch_hal_svi_apply(enum zebra_switch_hal_svi_op op,

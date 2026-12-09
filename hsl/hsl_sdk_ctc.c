@@ -22,8 +22,16 @@
  */
 
 #include "hsl_sdk_ctc.h"
+#include "hsl_vlan.h"
 
+#include <errno.h>
 #include <stdarg.h>
+
+/*
+ * 通用 HSAI 接口：后端无关。hsl 只依赖这一层，
+ * 具体后端（VPP/CTC）在 hsai/ 内部选择。
+ */
+#include "hsai/hsai.h"
 
 #ifdef HSL_USE_REAL_CTC
 /*
@@ -269,6 +277,105 @@ int hsl_sdk_ctc_if_svi_delete(uint16_t vlan)
 		return HSL_ERR_SDK;
 #endif
 	return HSL_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * VLAN / switchport boundary
+ *
+ * 调用链：
+ *   hsl_vlan.c -> hsl_sdk_ctc_vlan_*（本段）
+ *     -> hsai_vpp_vlan_*（VPP 后端，HSL_USE_VPP_SDK）
+ *     -> hsai_vlan_* / hsai_if_*（真实 HSAI/CTC 后端）
+ *
+ * 注意：本文件只做 HSAI 边界/分发，不直接包含 vapi 头；vpp-sdk 的
+ * vapi 细节在 libvppsdk 内部。
+ * ------------------------------------------------------------------------- */
+
+int hsl_sdk_ctc_vlan_create(uint16_t vlan)
+{
+	/* 走通用 HSAI 接口，具体后端（VPP/CTC）由 hsai/ 内部选择。 */
+	HSL_HSAI_LOG(HSL_HSAI_DBG_IF | HSL_HSAI_DBG_COMMON,
+		     "HSAI-%s hsai_vlan_create vlan=%u", hsai_backend_name(),
+		     vlan);
+	switch (hsai_vlan_create(vlan)) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	case HSAI_STATUS_EXIST:
+		return HSL_ERR_EXIST;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
+int hsl_sdk_ctc_vlan_delete(uint16_t vlan)
+{
+	HSL_HSAI_LOG(HSL_HSAI_DBG_IF | HSL_HSAI_DBG_COMMON,
+		     "HSAI-%s hsai_vlan_delete vlan=%u", hsai_backend_name(),
+		     vlan);
+	switch (hsai_vlan_delete(vlan)) {
+	case HSAI_STATUS_OK:
+	case HSAI_STATUS_NOT_EXIST:	/* 幂等删 */
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
+int hsl_sdk_ctc_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
+				uint16_t access_vlan, uint16_t native_vlan,
+				const uint8_t *allow_map)
+{
+	int ret;
+
+	/*
+	 * 通用 HSAI 入口：端口 switchport 状态下发。
+	 * 后端（VPP/CTC）由 hsai/ 内部选择；hsl 不感知具体硬件。
+	 */
+	HSL_HSAI_LOG(HSL_HSAI_DBG_IF | HSL_HSAI_DBG_COMMON,
+		     "HSAI-%s hsai_vlan_port_apply ifindex=%u enabled=%d "
+		     "trunk=%d access=%u native=%u",
+		     hsai_backend_name(), ifindex, enabled, trunk, access_vlan,
+		     native_vlan);
+	ret = hsai_vlan_port_apply(ifindex, enabled, trunk, access_vlan,
+				   native_vlan, allow_map);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	case HSAI_STATUS_EXIST:
+		return HSL_ERR_EXIST;
+	default:
+		HSL_HSAI_LOG(HSL_HSAI_DBG_COMMON | HSL_HSAI_DBG_IF,
+			     "hsai_vlan_port_apply ifindex=%u failed: %d",
+			     ifindex, ret);
+		return HSL_ERR_SDK;
+	}
+}
+
+int hsl_sdk_ctc_vlan_probe(uint16_t vlan, bool *exists, bool *owned)
+{
+	int ret;
+
+	ret = hsai_vlan_probe(vlan, exists, owned);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
 
 /* -------------------------------------------------------------------------

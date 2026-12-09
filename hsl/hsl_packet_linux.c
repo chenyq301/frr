@@ -121,12 +121,19 @@ void hsl_packet_linux_set_kernel_tx_ifindex(uint32_t ifindex)
  * here and sent out through the HSL AF_PACKET socket on the configured member
  * port.  The caller (zebra packet broker) registers an event for
  * hsl_packet_linux_kernel_fd() and calls this function when it is readable.
+ *
+ * 重要（D001 修复）：
+ *   - 本函数**必须**把 TAP fd 读空再返回，否则 epoll 会持续报告可读，
+ *     zebra 主循环将 100% CPU 空转；
+ *   - 当 kernel_tx_ifindex == 0（没有 LACP 成员）时，仍然要读取并丢弃
+ *     这些帧，只跳过转发，不能提前 return。
  */
 void hsl_packet_linux_kernel_read(void)
 {
 	uint8_t buf[HSL_PACKET_MAX_FRAME];
+	bool forward = (kernel_fd >= 0 && kernel_tx_ifindex != 0);
 
-	if (kernel_fd < 0 || !kernel_tx_ifindex)
+	if (kernel_fd < 0)
 		return;
 
 	for (;;) {
@@ -144,6 +151,9 @@ void hsl_packet_linux_kernel_read(void)
 		}
 		if (!n)
 			break;
+		/* 没有可选成员时只排空、不转发。 */
+		if (!forward)
+			continue;
 		if (n < 14)
 			continue;
 		(void)hsl_packet_linux_send(kernel_tx_ifindex, 0, buf,

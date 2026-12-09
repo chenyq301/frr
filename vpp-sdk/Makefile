@@ -7,41 +7,70 @@
 #     vapi/vapi.h 还会包含 <vppinfra/types.h>、<vlibapi/api_types.h>、
 #     <svm/queue.h>，这些都在 include/ 下。
 #   - 本库只链接 VPP 的客户端库：
-#       libvapiclient（vapi_* 传输层）
-#       libvlibapi / libsvm / libvppinfra（libvapiclient 的依赖）
+#       libvapiclient（vapi_* 传输层）+ libvppinfra（基础类型/工具）
+#     libvlibapi/libsvm 由 libvapiclient 的 DT_NEEDED 带入，无需重复链接。
 #     不链接 libvlib/libvnet（那是 VPP 进程内插件用的）。
 #
 # 典型用法（在 vpp-build:24.04 容器内，安装树挂到 /vpp）：
 #   make VPP_ROOT=/vpp
+#   make VPP_ROOT=/vpp test
 VPP_ROOT ?= /vpp
 CC       ?= cc
 
 # -fPIC：生成位置无关代码，供 zebra 动态加载；
 # -Wall/-Wextra：保持与 VPP/FRR 代码相近的告警级别；
 # -Wno-unused-parameter：vapi 回调里有未使用的 ctx/is_last 参数。
-CFLAGS   ?= -O2 -g -fPIC -Wall -Wextra -Wno-unused-parameter
+CFLAGS   ?= -O2 -g -fPIC -Wall -Wextra -Wno-unused-parameter -pthread
 INCLUDES  = -Iinclude -I$(VPP_ROOT)/include
+
+# 运行时 rpath：默认测试容器的 VPP 安装路径；打包时可用
+# VPP_LIB_DIR=/usr/lib/x86_64-linux-gnu 覆盖，避免写死 /opt/vpp。
+VPP_LIB_DIR ?= /opt/vpp/lib/x86_64-linux-gnu
+
+# SONAME 带主版本，允许后续 ABI 升级时并存。
+SONAME    = libvppsdk.so.1
 
 # -shared：生成 libvppsdk.so；
 # -rpath-link：链接时解析 libvapiclient 的间接依赖；
-# -rpath：运行时在测试容器中从 /opt/vpp/lib/... 找 VPP 库。
-LDFLAGS   = -shared -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
+# -rpath：运行时在测试容器中从 VPP_LIB_DIR 找 VPP 库。
+LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
             -Wl,-rpath-link,$(VPP_ROOT)/lib/x86_64-linux-gnu \
-            -Wl,-rpath,/opt/vpp/lib/x86_64-linux-gnu
+            -Wl,-soname,$(SONAME) \
+            -Wl,-rpath,$(VPP_LIB_DIR)
 
 # 客户端库顺序：先 vapiclient，再它的依赖。
-LDLIBS    = -lvapiclient -lvlibapi -lsvm -lvppinfra
+LDLIBS    = -lvapiclient -lvppinfra
 
-SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c
+SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_util.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
+
+# 单元测试：
+#   test_util 只链接纯逻辑，不需要 VPP 运行时；
+#   test_vlan_mock 用 mock_vpp_sdk.c 替换真实后端，验证 VLAN 状态机。
+TEST_UTIL = tests/test_util
+TEST_VLAN = tests/test_vlan_mock
 
 all: $(LIB)
 
 $(LIB): $(SRCS)
 	$(CC) $(CFLAGS) $(INCLUDES) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-clean:
-	rm -f $(LIB) $(OBJS)
+$(TEST_UTIL): tests/test_util.c src/vpp_sdk_util.c src/vpp_sdk_util.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ tests/test_util.c src/vpp_sdk_util.c
 
-.PHONY: all clean
+$(TEST_VLAN): tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
+	      src/vpp_sdk_vlan.c src/vpp_sdk_util.c \
+	      src/vpp_sdk_internal.h src/vpp_sdk_util.h
+	$(CC) $(CFLAGS) $(INCLUDES) -Isrc -DVAPI_EMIT_TYPES_ONLY -o $@ \
+		tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
+		src/vpp_sdk_vlan.c src/vpp_sdk_util.c
+
+test: $(TEST_UTIL) $(TEST_VLAN)
+	./$(TEST_UTIL)
+	./$(TEST_VLAN)
+
+clean:
+	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN)
+
+.PHONY: all clean test

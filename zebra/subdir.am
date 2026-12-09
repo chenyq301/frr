@@ -33,12 +33,16 @@ endif
 
 zebra_zebra_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
 
+# 基础 CPPFLAGS 必须在条件块之前定义，否则非 VPP 构建时
+# automake 会把 zebra_zebra_CPPFLAGS 生成为空，导致找不到 zebra.h。
+zebra_zebra_CPPFLAGS = $(AM_CPPFLAGS)
+
 # VPP SDK backend: linked into zebra like libhsl.
 # The build wrapper mounts the directory containing libvppsdk.so here.
 # Enabled only with --with-vpp-sdk, so normal FRR builds are unaffected.
 if HAVE_VPP_SDK
 VPP_SDK_LIB = /vpp-sdk-lib
-zebra_zebra_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/vpp-sdk/include
+zebra_zebra_CPPFLAGS += -I$(top_srcdir)/vpp-sdk/include -DHSL_USE_VPP_SDK
 zebra_zebra_LDFLAGS = -Wl,--allow-shlib-undefined
 zebra_zebra_LDADD += -L$(VPP_SDK_LIB) -lvppsdk
 endif
@@ -147,6 +151,9 @@ zebra_zebra_SOURCES = \
 	hsl/hsl_qos.c \
 	hsl/hsl_lag.c \
 	hsl/hsl_if.c \
+	hsl/hsl_vlan.c \
+	hsai/hsai.c \
+	hsai/hsai_vpp_vlan.c \
 	hsl/hsl_mirror.c \
 	hsl/hsl_route.c \
 	hsl/hsl_packet.c \
@@ -236,6 +243,10 @@ nobase_pkginclude_HEADERS += \
 	hsl/hsl_qos.h \
 	hsl/hsl_lag.h \
 	hsl/hsl_if.h \
+	hsl/hsl_vlan.h \
+	hsai/hsai.h \
+	hsai/hsai_log.h \
+	hsai/hsai_vpp_vlan.h \
 	hsl/hsl_mirror.h \
 	hsl/hsl_route.h \
 	hsl/hsl_packet.h \

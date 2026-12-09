@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * HSAI 后端无关接口（VPP / CTC 共用）。
+ *
+ * 分层：
+ *
+ *   zebra hal
+ *     -> hsl/*（通用行为层，不感知具体硬件后端）
+ *        -> hsai/hsai.h（本文件：后端无关的 HSAI 接口）
+ *           -> hsai_vpp_*（VPP 后端，默认启用）
+ *           -> hsai_ctc_*（CTC 后端，后续在 hsai/ 下独立整理）
+ *
+ * 设计原则：
+ *   - hsl/ 只包含本头，不包含 vpp_sdk.h，也不包含任何厂商头文件；
+ *   - 后端选择在 hsai/ 内部完成（当前默认 VPP）；
+ *   - 返回值统一使用 HSAI_STATUS_*，与 HSL 状态码可一一映射；
+ *   - 所有参数使用与后端无关的中性类型（vlan_id / ifindex / 位图）。
+ *
+ * 接口语义约定：
+ *   - 所有接口幂等：重复创建/重复删除不报错；
+ *   - 参数非法返回 HSAI_STATUS_INVALID；
+ *   - 后端不可用（如 VPP 未运行）返回 HSAI_STATUS_NOTSUP，
+ *     由HSL 决定是否回退 Linux bridge；
+ *   - 任何接口都不允许阻塞超过 SDK 的超时（当前 5s）。
+ */
+
+#ifndef HSAI_H
+#define HSAI_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* 统一返回码，与 hsl_status 一一对应。 */
+enum hsai_status {
+	HSAI_STATUS_OK = 0,
+	HSAI_STATUS_INVALID = 1,	/* 参数非法 */
+	HSAI_STATUS_EXIST = 2,		/* 对象冲突（如 VLAN 已被占用） */
+	HSAI_STATUS_NOT_EXIST = 3,	/* 对象不存在 */
+	HSAI_STATUS_NOTSUP = 4,		/* 后端不支持 / 不可用 */
+	HSAI_STATUS_SDK = 5,		/* 后端下发失败 */
+};
+
+/* VLAN 位图（trunk allowed）字节数，512 = 4096 bit。 */
+#define HSAI_VLAN_BITMAP_BYTES 512
+
+/* 后端标识，供 show/日志使用。 */
+const char *hsai_backend_name(void);
+/* 后端是否可用（如 VPP API socket 存在且握手成功）。 */
+bool hsai_backend_available(void);
+
+/* ---- VLAN ---- */
+int hsai_vlan_create(uint16_t vlan);
+int hsai_vlan_delete(uint16_t vlan);
+
+/*
+ * 应用端口 switchport 状态。
+ *
+ * enabled : true=L2 switchport，false=回到 L3（清 VLAN 配置）
+ * trunk   : true=trunk，false=access
+ * access_vlan : access 模式 PVID（1..4094）
+ * native_vlan : trunk native VLAN，0 表示无
+ * allow_map   : length = HSAI_VLAN_BITMAP_BYTES 的位图，可为 NULL
+ *
+ * 注意：enabled=false 时后端应清除该端口所有 VLAN 状态
+ *（access/native/子接口），与“物理口变 L3 口”语义一致。
+ */
+int hsai_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
+			 uint16_t access_vlan, uint16_t native_vlan,
+			 const uint8_t *allow_map);
+
+/* 查询 VLAN 是否存在及是否由本系统创建。 */
+int hsai_vlan_probe(uint16_t vlan, bool *exists, bool *owned);
+
+#endif /* HSAI_H */

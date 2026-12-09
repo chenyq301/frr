@@ -9,7 +9,8 @@
  * 线程模型：
  *   - 当前实现默认“单调用上下文”：调用方（zebra 主线程）串行调用；
  *   - 不要在多个线程里并发调用同一个 vpp_sdk 实例；
- *   - 所有等待都走 vapi_wait，阻塞到对应应答/事件到达。
+ *   - 每次请求最多等待 5 秒（vapi_dispatch_one_timedwait + 单调时钟），
+ *     超时返回 -ETIMEDOUT，不会无限阻塞 zebra 主线程。
  *
  * 返回值约定：
  *   - 0 表示成功；
@@ -61,13 +62,21 @@ extern "C" {
  *
  * 内部动作：
  *   - vapi_ctx_alloc() 分配客户端上下文；
- *   - vapi_connect() 建立连接、拿共享内存 fd、分配 client_index；
- *   - vapi_is_msg_available() 检查本模块依赖的消息是否存在；
+ *   - vapi_connect_ex() 以 UDS/socket-only 方式建立连接、分配
+ *     client_index（v26.10/v27.02 语义一致）；
+ *   - vapi_is_msg_available() 检查本模块依赖的 8 条消息是否存在；
  *   - sw_interface_dump 枚举顶层接口，建立端口映射。
  *
  * 注意：
  *   - 该函数不初始化 VPP 核心（vlib/vnet）；VPP 必须已经运行；
- *   - 设置 VPP_SDK_DISABLE=1 可强制返回失败，让 zebra 回退 Linux bridge；
+ *   - 设置 VPP_SDK_DISABLE=1/true/yes/on 可强制返回失败，让 zebra
+ *     回退 Linux bridge；设置为 0/false 不生效；
+ *   - VPP_SDK_API_SOCKET 可指定 socket 路径；
+ *   - VPP_SDK_PORT_MAP 可指定端口映射文件；默认优先
+ *     /etc/frr/vpp-port-map.json，其次 .conf；支持 JSON
+ *     {"ports":[{"ifname":"to-h1","vpp_name":"host-to-h1"}]}
+ *     和行式文本，格式见 vpp_sdk_internal.h；
+ *   - VPP_SDK_LOG_LEVEL=error/warn/info/debug 控制日志级别；
  *   - 成功后可重复调用，直接返回 0。
  *
  * @return 0 成功，VPP_SDK_ERR 失败。
@@ -100,7 +109,9 @@ void vpp_sdk_fini(void);
  * 内部发送 bridge_domain_add_del_v2(is_add=true)，并打上 bd_tag
  * "hsai:bd:<vid>"，用于识别本 SDK 创建的对象。
  *
- * 幂等：BD 已存在（VNET_API_ERROR_BD_ALREADY_EXISTS=-119）视为成功。
+ * 幂等：BD 已存在时校验 bd_tag：
+ *   - 标签 "hsai:bd:<vid>" 匹配：视为成功；
+ *   - 标签不匹配（外部/其他客户端的 BD）：返回 -EEXIST，拒绝接管。
  *
  * @return 0 成功，负数为 VPP retval 或 VPP_SDK_ERR。
  */
@@ -112,9 +123,25 @@ int vpp_sdk_vlan_create(uint16_t vid);
  * 内部先移除本 SDK 记录的该 VLAN 成员关系，再发送
  * bridge_domain_add_del_v2(is_add=false)，避免 VPP 因仍有成员而拒绝删除。
  *
+ * 归属校验：删除前 dump 检查 bd_tag；不是 "hsai:bd:<vid>" 的 BD
+ * 返回 -EACCES，不删除外部对象。BD 不存在时按幂等成功返回 0。
+ *
  * @return 0 成功，负数为 VPP retval 或 VPP_SDK_ERR。
  */
 int vpp_sdk_vlan_delete(uint16_t vid);
+
+/**
+ * 查询 VLAN 对应的 bridge domain 是否存在、是否属于本 SDK。
+ *
+ * 用于上层在提交配置前做归属校验，避免“配置被接受但数据面失败”。
+ *
+ * @param vid     VLAN ID（1–4094）。
+ * @param exists  输出：BD 是否存在。
+ * @param owned   输出：存在时 bd_tag 是否为 "hsai:bd:<vid>"。
+ *
+ * @return 0 查询成功（exists/owned 有效）；VPP_SDK_ERR 未连接/查询失败。
+ */
+int vpp_sdk_vlan_probe(uint16_t vid, bool *exists, bool *owned);
 
 /**
  * 应用一个端口的完整 switchport 状态。

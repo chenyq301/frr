@@ -395,6 +395,25 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 			      uint16_t *l3if_id);
 int hsl_sdk_ctc_if_svi_delete(uint16_t vlan);
 
+/*
+ * VLAN / switchport SDK boundary.
+ *
+ * 这是 HSL 与 HSAI/VPP 后端之间的边界：
+ *   - VPP 构建：hsl_sdk_ctc_vlan_* -> hsai_vpp_vlan_* -> vpp_sdk_*；
+ *   - CTC 构建：hsl_sdk_ctc_vlan_* -> hsai_vlan_* / hsai_if_*；
+ *   - host 模拟：返回 HSL_ERR_NOTSUP，让 zebra hal 回退 Linux bridge。
+ */
+int hsl_sdk_ctc_vlan_create(uint16_t vlan);
+int hsl_sdk_ctc_vlan_delete(uint16_t vlan);
+int hsl_sdk_ctc_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
+				uint16_t access_vlan, uint16_t native_vlan,
+				const uint8_t *allow_map);
+/*
+ * 查询 VLAN 归属（NB validate 阶段使用）。
+ * 返回 HSL_OK/HSL_ERR_NOTSUP/HSL_ERR_SDK。
+ */
+int hsl_sdk_ctc_vlan_probe(uint16_t vlan, bool *exists, bool *owned);
+
 /* Host (ARP) / route (FIB) SDK boundary. */
 int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 			 uint16_t vlan, uint32_t gport, uint8_t subif,

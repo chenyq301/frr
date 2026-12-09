@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "../../vpp/code/vpp-26.10/src"
+		},
+		{
+			"path": "vpp-sdk"
+		}
+	],
+	"settings": {}
+}
