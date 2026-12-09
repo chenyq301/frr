@@ -38,6 +38,7 @@
 #include "zebra/zebra_dot1x.h"
 #include "zebra/zebra_lldp.h"
 #include "zebra/zebra_packet.h"
+#include "zebra/zebra_switch_laguard.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/zebra_router.h"

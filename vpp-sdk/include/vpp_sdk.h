@@ -338,6 +338,17 @@ typedef void (*vpp_sdk_lag_alert_cb_t)(
 /* laguard 插件是否可用（连接成功且消息能力检查通过）。 */
 bool vpp_sdk_laguard_available(void);
 
+/**
+ * 按 sw_if_index 反查接口名（zebra/Linux 视角的名字）。
+ *
+ * 用途：滞后告警事件只带 sw_if_index，上层需要 ifname 才能定位 zone。
+ * @param sw_if_index VPP 接口索引；
+ * @param buf        输出缓冲；
+ * @param len        缓冲长度。
+ * @return 0 找到；-ENODEV 未找到。
+ */
+int vpp_sdk_if_name_by_index(uint32_t sw_if_index, char *buf, size_t len);
+
 /* 某攻击是否受当前插件支持（一期 ICMP_AMP_LIMIT 为 false）。 */
 bool vpp_sdk_laguard_attack_supported(int attack);
 

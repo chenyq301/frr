@@ -25,6 +25,7 @@
 #include "lib/frrscript.h"
 
 #include "zebra/zebra_router.h"
+#include "zebra/zebra_switch_laguard.h"
 #include "zebra/zserv.h"
 #include "zebra/zebra_vrf.h"
 #include "zebra/zebra_mpls.h"
@@ -3856,6 +3857,8 @@ static int config_write_protocol(struct vty *vty)
 
 	zebra_arp_config_write(vty);
 
+	laguard_cli_config_write(vty);
+
 	if (!zebra_vxlan_get_accept_bgp_seq())
 		vty_out(vty, "no evpn accept-bgp-seq\n");
 
@@ -4447,4 +4450,10 @@ void zebra_vty_init(void)
 
 	install_element(VIEW_NODE, &zebra_show_routing_tables_summary_cmd);
 	zebra_arp_vty_init();
+
+	/* laguard：对象初始化 + CLI 安装。
+	 * 注意必须在 cmdvec 已就绪的 vty 初始化阶段执行，
+	 * 不能放在 zebra_if_init（早于 CLI 向量建立）。 */
+	zebra_laguard_init();
+	laguard_cli_init();
 }

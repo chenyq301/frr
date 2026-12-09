@@ -23,6 +23,7 @@
 
 #include "hsl_sdk_ctc.h"
 #include "hsl_vlan.h"
+#include "hsl_laguard.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -2884,4 +2885,98 @@ int hsl_sdk_ctc_mirror_source_get(uint8_t session_id, uint32_t port_index,
 		*present = sdk_mirror[session_id].source_present[port_index];
 	return HSL_OK;
 #endif
+}
+
+/* ================================================================== */
+/* laguard：HSL -> HSAI 边界                                           */
+/*                                                                     */
+/* 作用：                                                              */
+/*   1) 把 HSL 的攻击规则翻译成 hsai_laguard_rule_set()；              */
+/*   2) 把 HSAI 告警回调转交 HSL（hsl_laguard_alert_add）。            */
+/*                                                                     */
+/* 说明：                                                              */
+/*   - HSAI 头文件不依赖芯片 SDK，FRR 侧可直接编译；                   */
+/*   - 板卡构建时把 hsai_laguard.c 换成芯片实现即可，本层不用改。      */
+/* ================================================================== */
+
+#include "hsai/hsai_laguard.h"
+
+/*
+ * 单条规则下发。
+ *
+ * 参数：
+ *   ifname  : 接口名（SDK 以 ifname 定位 VPP 接口，最可靠）；
+ *   attack  : 0..26，与 SDK 攻击枚举同值；
+ *   enabled : 1 使能 / 0 去使能；
+ *   actions : HSL_LAGUARD_ACT_* 位图。
+ *
+ * 返回：HSL_OK / HSL_ERR_SDK / HSL_ERR_NOTSUP。
+ */
+int hsl_sdk_ctc_laguard_rule_set(const char *ifname, uint8_t attack,
+				 uint8_t enabled, uint16_t actions)
+{
+	int rv;
+
+	HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD,
+		     "laguard_rule_set if=%s atk=%u en=%u actions=0x%x",
+		     ifname, attack, enabled, actions);
+
+	rv = hsai_laguard_rule_set(ifname, attack, enabled, actions);
+	if (rv != HSAI_LAGUARD_OK) {
+		HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD,
+			     "laguard_rule_set failed rv=%d (atk=%u en=%u)",
+			     rv, attack, enabled);
+		return HSL_ERR_SDK;
+	}
+	return HSL_OK;
+}
+
+/*
+ * 初始化：注册告警回调并做插件能力检查。
+ */
+int hsl_sdk_ctc_laguard_init(void);
+
+static void hsl_sdk_ctc_laguard_alert_cb(const hsai_laguard_alert_t *a,
+					 void *arg)
+{
+	(void)arg;
+	if (!a)
+		return;
+
+	HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD,
+		     "laguard_alert if=%s atk=%u proto=%u len=%u",
+		     a->ifname, a->attack, a->proto, a->pkt_len);
+
+	/* 回调发生在 SDK 事件分发上下文，HSL 只入队，不做下发。 */
+	hsl_laguard_alert_add(a->ifname, a->attack, a->af,
+			      a->action_taken, a->proto, a->src, a->dst,
+			      a->src_port, a->dst_port, a->pkt_len, a->ts_ms);
+}
+
+int hsl_sdk_ctc_laguard_init(void)
+{
+	int rv;
+
+	rv = hsai_laguard_module_init();
+	HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD, "laguard_module_init rv=%d", rv);
+
+	if (hsai_laguard_available() != 0) {
+		HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD,
+			     "laguard plugin not available; laguard disabled");
+		return HSL_ERR_NOTSUP;
+	}
+
+	rv = hsai_laguard_alert_register(hsl_sdk_ctc_laguard_alert_cb, NULL);
+	HSL_HSAI_LOG(HSL_HSAI_DBG_LAGUARD, "laguard_alert_register rv=%d", rv);
+	return rv == HSAI_LAGUARD_OK ? HSL_OK : HSL_ERR_SDK;
+}
+
+/*
+ * 周期轮询：由 HSL 的定时器或 zebra 主循环调用，把 SDK 告警带进 HSL。
+ */
+void hsl_sdk_ctc_laguard_alert_poll(void)
+{
+	if (hsai_laguard_available() != 0)
+		return;
+	(void)hsai_laguard_alert_poll();
 }

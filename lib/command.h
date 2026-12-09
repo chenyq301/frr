@@ -185,6 +185,8 @@ enum node_type {
 	RPKI_VRF_NODE,  /* RPKI node for VRF */
 	PIM_NODE,		 /* PIM protocol mode */
 	PIM6_NODE,		 /* PIM protocol for IPv6 mode */
+	LAGUARD_PROFILE_NODE,	 /* laguard security profile node */
+	LAGUARD_ZONE_NODE,	 /* laguard security zone node */
 	NODE_TYPE_MAX, /* maximum */
 };
 /* clang-format on */

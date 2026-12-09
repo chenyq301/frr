@@ -55,6 +55,7 @@ enum hsl_debug_flag {
 	HSL_DBG_ROUTE = 1u << 11,
 	HSL_DBG_FDB = 1u << 12,
 	HSL_DBG_MIRROR = 1u << 13,
+	HSL_DBG_LAGUARD = 1u << 14,
 	HSL_DBG_ALL = 0xffffffffu,
 };
 
@@ -76,6 +77,7 @@ enum hsl_hsai_debug_flag {
 	HSL_HSAI_DBG_HOST = 1u << 7,
 	HSL_HSAI_DBG_FDB = 1u << 8,
 	HSL_HSAI_DBG_COMMON = 1u << 9,
+	HSL_HSAI_DBG_LAGUARD = 1u << 10,
 	HSL_HSAI_DBG_ALL = 0xffffffffu,
 };
 

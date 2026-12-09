@@ -94,6 +94,7 @@ enum zebra_hal_debug_module {
 	ZEBRA_HAL_DBG_PACKET = 1u << 15,
 	ZEBRA_HAL_DBG_POLICY = 1u << 16,
 	ZEBRA_HAL_DBG_IF = 1u << 17,
+	ZEBRA_HAL_DBG_LAGUARD = 1u << 18,
 	ZEBRA_HAL_DBG_ALL = 0xffffffffu,
 };
 

@@ -1380,6 +1380,27 @@ static struct cmd_node srv6_encap_node = {
 	.prompt = "%s(config-srv6-encap)# "
 };
 
+/*
+ * laguard CLI 视图节点（zebra 的 firewall profile/zone）。
+ *
+ * 说明：vtysh 侧的命令表由 frr.xref 从源码提取生成，生成代码只包含
+ * install_element_*，节点本身需要在 vtysh 里显式 install_node，
+ * 否则 install_LAGUARD_*_NODE 断言 node_id < vector_active(cmdvec) 失败。
+ */
+static struct cmd_node laguard_profile_node = {
+	.name = "LAGUARD_PROFILE",
+	.node = LAGUARD_PROFILE_NODE,
+	.parent_node = CONFIG_NODE,
+	.prompt = "%s(config-profile)# ",
+};
+
+static struct cmd_node laguard_zone_node = {
+	.name = "LAGUARD_ZONE",
+	.node = LAGUARD_ZONE_NODE,
+	.parent_node = CONFIG_NODE,
+	.prompt = "%s(config-zone)# ",
+};
+
 static struct cmd_node srv6_sid_formats_node = {
 	.name = "srv6-formats",
 	.node = SRV6_SID_FORMATS_NODE,
@@ -3164,6 +3185,41 @@ DEFUNSH(VTYSH_NH_GROUP,
 }
 
 DEFUNSH(VTYSH_INTERFACE, vtysh_exit_interface, vtysh_exit_interface_cmd, "exit",
+	"Exit current mode and down to previous mode\n")
+{
+	return vtysh_exit(vty);
+}
+
+/*
+ * laguard 视图进入命令（zebra 侧 firewall profile / zone）。
+ *
+ * 说明：vtysh 的视图切换必须在本地完成（vty->node），因此：
+ *   - zebra 侧入口命令用 DEFUN（不进入 xref 生成的 vtysh 命令表）；
+ *   - vtysh 侧只安装这里的本地版本，负责切节点并把命令转发给 zebra
+ *     （DEFUNSH 的 VTYSH_ZEBRA 位）。
+ * 若两边都进入 vtysh 命令表会出现同名命令（Ambiguous）。
+ */
+DEFUNSH(VTYSH_ZEBRA, vtysh_firewall_profile, vtysh_firewall_profile_cmd,
+	"firewall profile WORD$name",
+	"Firewall configuration\n"
+	"Security profile\n"
+	"Profile name\n")
+{
+	vty->node = LAGUARD_PROFILE_NODE;
+	return CMD_SUCCESS;
+}
+
+DEFUNSH(VTYSH_ZEBRA, vtysh_firewall_zone, vtysh_firewall_zone_cmd,
+	"firewall zone WORD$name",
+	"Firewall configuration\n"
+	"Security zone\n"
+	"Zone name\n")
+{
+	vty->node = LAGUARD_ZONE_NODE;
+	return CMD_SUCCESS;
+}
+
+DEFUNSH(VTYSH_ZEBRA, vtysh_exit_laguard, vtysh_exit_laguard_cmd, "exit",
 	"Exit current mode and down to previous mode\n")
 {
 	return vtysh_exit(vty);
@@ -5668,6 +5724,8 @@ void vtysh_init_vty(void)
 	install_node(&rpki_vrf_node);
 	install_node(&rmap_node);
 	install_node(&vty_node);
+	install_node(&laguard_profile_node);
+	install_node(&laguard_zone_node);
 	install_node(&srv6_node);
 	install_node(&srv6_sids_node);
 	install_node(&srv6_locs_node);
@@ -6053,6 +6111,20 @@ void vtysh_init_vty(void)
 	install_element(CONFIG_NODE, &vtysh_interface_vlan_cmd);
 	install_element(INTERFACE_NODE, &vtysh_end_all_cmd);
 	install_element(INTERFACE_NODE, &vtysh_exit_interface_cmd);
+	/*
+	 * 卸载 xref 生成的入口命令（只转发、不切节点），换成带本地节点
+	 * 切换的版本。
+	 *
+	 * 注意：本函数执行时 cmdvec 已存在，但 CONFIG_NODE 的命令仍处于
+	 * "延迟建树"状态时 uninstall 会直接返回；这里先把本节点的树固化
+	 * （只要有一条命令入图，graph_built 即为 true），再做卸载。
+	 */
+	/* 防火墙视图入口（zebra 侧入口命令为 DEFPY_NOSH，不会进入 vtysh
+	 * 命令表，因此这里只有一份，负责本地切节点并转发）。 */
+	install_element(CONFIG_NODE, &vtysh_firewall_profile_cmd);
+	install_element(CONFIG_NODE, &vtysh_firewall_zone_cmd);
+	install_element(LAGUARD_PROFILE_NODE, &vtysh_exit_laguard_cmd);
+	install_element(LAGUARD_ZONE_NODE, &vtysh_exit_laguard_cmd);
 	install_element(INTERFACE_NODE, &vtysh_quit_interface_cmd);
 
 	/* pimd */

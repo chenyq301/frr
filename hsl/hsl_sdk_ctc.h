@@ -726,6 +726,16 @@ int hsl_sdk_ctc_mirror_session_get(uint8_t session_id,
 int hsl_sdk_ctc_mirror_source_get(uint8_t session_id, uint32_t port_index,
 				  uint8_t *dir, bool *present);
 
+/* ---------------- laguard：HSL -> HSAI 边界 ---------------- */
+
+/* 初始化（注册告警回调 + 插件能力检查）；插件缺失返回 HSL_ERR_NOTSUP。 */
+int hsl_sdk_ctc_laguard_init(void);
+/* 单条规则下发：ifindex -> HSAI port_index 后调用 hsai_laguard_rule_set。 */
+int hsl_sdk_ctc_laguard_rule_set(const char *ifname, uint8_t attack,
+				 uint8_t enabled, uint16_t actions);
+/* 周期轮询 SDK 告警（由 HSL 定时器或 zebra 主循环调用）。 */
+void hsl_sdk_ctc_laguard_alert_poll(void);
+
 /* Failure injection used by the unit test. */
 void hsl_sdk_ctc_fail_clear(void);
 int hsl_sdk_ctc_fail_set(const char *api, int err);

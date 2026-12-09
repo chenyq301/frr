@@ -1832,6 +1832,31 @@ static struct vpp_port *vpp_sdk_find_port_locked(const char *ifname)
 	return NULL;
 }
 
+/*
+ * 公共入口：按 sw_if_index 反查 Linux 侧接口名。
+ *
+ * 说明：端口表由 sw_interface_dump 建立，name 是 zebra 使用的名字
+ * （af_packet 接口去掉 "host-" 前缀后的名字）。laguard 告警事件只带
+ * sw_if_index，HSL 需要 ifname 才能把告警归属到 zone。
+ */
+int vpp_sdk_if_name_by_index(uint32_t sw_if_index, char *buf, size_t len)
+{
+	int rv = -ENODEV;
+
+	if (!buf || len == 0)
+		return -EINVAL;
+	vpp_sdk_lock();
+	for (int i = 0; i < vpp_sdk.nports; i++) {
+		if (vpp_sdk.ports[i].sw_if_index == sw_if_index) {
+			snprintf(buf, len, "%s", vpp_sdk.ports[i].name);
+			rv = 0;
+			break;
+		}
+	}
+	vpp_sdk_unlock();
+	return rv;
+}
+
 /* 公共入口：加锁查找端口。 */
 struct vpp_port *vpp_sdk_find_port(const char *ifname)
 {
