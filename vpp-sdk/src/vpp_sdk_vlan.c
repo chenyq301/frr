@@ -835,6 +835,15 @@ int vpp_sdk_reconcile(void)
 			first = dd_rv;
 	}
 
+	/* scanguard：插件缺失返回 -ENOTSUP，属正常情况，不阻断 VLAN/laguard/ddosguard。
+	 * 调用时已持有 vpp_sdk_lock，业务层 reconcile 内部不再加锁。 */
+	{
+		int sg_rv = vpp_sdk_scanguard_reconcile();
+
+		if (sg_rv && sg_rv != -ENOTSUP && !first)
+			first = sg_rv;
+	}
+
 	for (int i = 0; i < vpp_sdk_desired.nports; i++) {
 		struct vpp_sdk_port_cfg *cfg = &vpp_sdk_desired.ports[i];
 		struct vpp_port *p;

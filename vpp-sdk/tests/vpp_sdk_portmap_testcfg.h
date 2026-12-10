@@ -19,6 +19,10 @@
 #include <stdint.h>
 #include <net/if.h>
 
+/* portmap.c 的单测分支不包含 vpp_sdk_internal.h，需在本地提供日志桩 */
+void vpp_sdk_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define vpp_sdk_dbg vpp_sdk_log
+
 /* 测试版结构体：与 src/vpp_sdk_internal.h 中定义保持字段一致。 */
 struct vpp_sdk_portmap_entry {
 	char linux_name[IFNAMSIZ];

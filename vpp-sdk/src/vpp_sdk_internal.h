@@ -244,6 +244,10 @@ void vpp_sdk_warn(const char *fmt, ...)
 /* debug 级：请求/应答细节，默认不输出。 */
 void vpp_sdk_dbg(const char *fmt, ...)
 	__attribute__((format(printf, 1, 2)));
+#ifdef VPP_SDK_PORTMAP_UNIT_TEST
+/* portmap 单测只链接 util.c，不链接定义 vpp_sdk_dbg 的 vpp_sdk.c */
+#define vpp_sdk_dbg vpp_sdk_log
+#endif
 /* 清空本线程错误文本（成功路径用）。 */
 void vpp_sdk_clear_error(void);
 
@@ -587,6 +591,8 @@ struct sg_if_shadow {
 	char ifname[IFNAMSIZ];
 	uint32_t sw_if_index;	/* 最近一次解析结果；告警名称解析用（不调用 VPP） */
 	struct vpp_sdk_scanguard_if_cfg cfg;
+	/* 检测点是否由 SDK 配置过；未配置的项重放时跳过（零值配置会被插件拒绝） */
+	bool attack_known[VPP_SDK_SG_ATTACK_MAX];
 	bool dirty;
 };
 
@@ -666,6 +672,8 @@ void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a);
 int vpp_sdk_scanguard_reconcile(void);
 /* 清空业务层全部状态（关闭 SDK 或单元测试复位） */
 void vpp_sdk_scanguard_fini(void);
+/* 业务层是否持有需要重放的状态（vpp_sdk 重连时使用） */
+bool vpp_sdk_scanguard_has_state(void);
 
 
 /* ==================================================================

@@ -2210,6 +2210,19 @@ module frr-zebra {
           "Link-detection for the interface.";
       }
 
+      leaf mtu {
+        type uint16 {
+          range "576..9000";
+        }
+        default "1500";
+        description
+          "Interface MTU. Applied to the dataplane through
+           HSAI (vpp_sdk_port_set_mtu) when configured.
+
+           Defaults to 1500 (the Linux/VPP port default). 'no mtu'
+           resets the port back to this value.";
+      }
+
       leaf enabled {
         type boolean;
         description

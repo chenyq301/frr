@@ -1101,6 +1101,123 @@ int vpp_sdk_scanguard_attack_from_name(const char *name);
 const char *vpp_sdk_scanguard_action_str(uint8_t actions, char *buf, size_t len);
 int vpp_sdk_scanguard_action_validate(int attack, uint8_t actions);
 
+/* ================================================================== */
+/* Stats：stat segment 读取（ACL/policer 计数）                        */
+/*                                                                    */
+/* 注意：本模块走共享内存（/run/vpp/stats.sock），不依赖 api.sock。    */
+/*       依赖 libvppapiclient，而不是 libvapiclient。                  */
+/* 设计：~/opencode/vpp-sdk/stats/01-方案设计.md v1.6                 */
+/* ================================================================== */
+
+typedef enum {
+	VPP_SDK_STAT_SCALAR = 0,	/* double，仅 packets 有意义 */
+	VPP_SDK_STAT_COUNTER,		/* 仅包数 */
+	VPP_SDK_STAT_COMBINED,		/* 包数 + 字节 */
+} vpp_sdk_stat_type_t;
+
+typedef struct {
+	vpp_sdk_stat_type_t type;
+	uint64_t packets;	/* 所有线程求和 */
+	uint64_t bytes;
+	uint32_t n_threads;
+	uint32_t n_elements;	/* 向量长度 */
+} vpp_sdk_stat_value_t;
+
+/* 生命周期。socket_path 为 NULL 时依次取
+ * $VPP_SDK_STATS_SOCKET、/run/vpp/stats.sock。 */
+int vpp_sdk_stats_init(const char *socket_path);
+void vpp_sdk_stats_fini(void);
+bool vpp_sdk_stats_is_ready(void);
+/* 强制重建目录缓存（VPP 重启后调用）。 */
+int vpp_sdk_stats_refresh(void);
+
+/* 读取。错误码：
+ *   -EINVAL 参数/正则非法；-ENOENT 名字不存在；-ENODEV 未初始化；
+ *   -ERANGE 元素下标越界；-EFAULT 内部目录索引非法（N-1 防护）；
+ *   -EPROTO 段布局版本不匹配；-EAGAIN 目录持续变化。 */
+int vpp_sdk_stats_get(const char *name, vpp_sdk_stat_value_t *out);
+int vpp_sdk_stats_get_index(const char *name, uint32_t index,
+			    vpp_sdk_stat_value_t *out);
+
+typedef void (*vpp_sdk_stats_cb)(const char *name, uint32_t index,
+				 const vpp_sdk_stat_value_t *v, void *arg);
+/*
+ * 按正则前缀遍历。
+ * 回调在持锁期间执行：不得回调本模块 API，且应保持在微秒级
+ * （O-1 结论）。回调返回非 0 提前终止。
+ */
+int vpp_sdk_stats_walk(const char *prefix, vpp_sdk_stats_cb cb, void *arg);
+/* 同上，额外返回被跳过的越界目录项数（P1-2）。 */
+int vpp_sdk_stats_walk_ex(const char *prefix, vpp_sdk_stats_cb cb, void *arg,
+			  uint32_t *skipped);
+
+/* ACL / policer 便捷封装 */
+int vpp_sdk_stats_acl_rule(uint32_t acl_index, uint32_t rule_idx,
+			   uint64_t *packets, uint64_t *bytes);
+int vpp_sdk_stats_policer(uint32_t policer_idx, uint64_t conform[2],
+			  uint64_t exceed[2], uint64_t violate[2]);
+
+/* ---- 计数开关（binary API，归 stats 模块，见设计 §4.2） ---- */
+int vpp_sdk_stats_enable_acl_counters(bool enable);
+
+/* ---- 快照与差值（见设计 §4.4） ---- */
+typedef struct {
+	uint32_t object_index;	/* ACL 索引或 policer 索引 */
+	uint32_t rule_idx;	/* 规则号；policer 为 0/1/2 */
+	uint32_t is_policer;	/* 0 = ACL，1 = policer（v1.6：消除索引空间歧义） */
+	uint64_t generation;	/* 配置内容指纹（64 位） */
+	uint32_t sdk_revision;	/* 经 SDK 的写入次数；0 = 未知 */
+	uint64_t packets;
+	uint64_t bytes;
+} vpp_sdk_counter_t;
+
+/*
+ * ACL 快照。
+ *   out == NULL        → 只返回所需条数（*n_out），返回 0
+ *   max_out < 所需条数  → 不写任何条目，*n_out = 所需条数，返回 -ENOSPC
+ * 返回：0 / -ENOTSUP（无法取指纹）/ -ENOENT / -ENOSPC / -EAGAIN
+ */
+int vpp_sdk_stats_acl_snapshot(uint32_t acl_index, vpp_sdk_counter_t *out,
+			       uint32_t max_out, uint32_t *n_out);
+
+int vpp_sdk_stats_policer_snapshot(uint32_t policer_idx,
+				   vpp_sdk_counter_t out[3],
+				   uint32_t *n_out);
+
+/*
+ * 求差（v1.6：allowlist 模型，默认 fail-closed）。
+ *
+ * allow_unsafe = false 时，只对"可证明无外部重置"的对象给差值：
+ *   ① 该对象在【写入白名单】中（唯一写入方为本 SDK 进程），且
+ *   ② before/after 的 sdk_revision 均非 0 且相等。
+ * 其余情况一律返回 -EPERM —— 因为 CLI/其他客户端以相同配置重建时，
+ * 配置指纹与 revision 都不变，SDK 侧【没有任何数据】能排除该重置。
+ * 这不是"能检测但没做"，而是"物理上不可观测"，故默认拒绝。
+ *
+ * 白名单由 vpp_sdk_stats_claim_exclusive_write() 声明，通常由 ACL/policer
+ * 模块在自己是唯一写入方时调用一次。
+ *
+ * delta 容量（P2-3）：delta 最多写入 n_after 项。调用方必须保证 capacity
+ *   >= n_after；本函数在 capacity 不足时返回 -ENOSPC 且不写入。
+ *
+ * 返回：0 / -EINVAL / -EPERM / -ENOSPC。
+ */
+int vpp_sdk_stats_delta(const vpp_sdk_counter_t *before, uint32_t n_before,
+			const vpp_sdk_counter_t *after, uint32_t n_after,
+			vpp_sdk_counter_t *delta, uint32_t capacity,
+			uint32_t *n_delta, bool allow_unsafe);
+
+/*
+ * 声明"本对象只由本 SDK 进程写入"（v1.6）。
+ * 仅在调用方确实能保证没有其他客户端改该对象时调用。
+ * is_policer=false 表示 ACL。
+ */
+int vpp_sdk_stats_claim_exclusive_write(bool is_policer, uint32_t index);
+
+/* 通知：对象已被本 SDK 写入（P1-1，供 ACL/policer 模块调用）。 */
+int vpp_sdk_stats_note_write(bool is_policer, uint32_t index);
+/* 返回 0 成功；-EINVAL 参数非法；-ENOSPC 记录表已满。 */
+
 #ifdef __cplusplus
 }
 #endif

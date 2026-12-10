@@ -59,6 +59,8 @@
 #include <vapi/vpe.api.vapi.h>
 #include <vapi/laguard.api.vapi.h>
 #include <vapi/ddosguard.api.vapi.h>
+#include <vapi/acl.api.vapi.h>
+#include <vapi/policer.api.vapi.h>
 
 /*
  * VPP binary API 消息 ID 定义。
@@ -87,6 +89,10 @@ DEFINE_VAPI_MSG_IDS_INTERFACE_API_JSON;
 DEFINE_VAPI_MSG_IDS_L2_API_JSON;
 DEFINE_VAPI_MSG_IDS_LAGUARD_API_JSON;
 DEFINE_VAPI_MSG_IDS_DDOSGUARD_API_JSON;
+/* ACL 插件：stats 模块的计数开关与指纹依赖 acl_stats_intf_counters_enable、acl_dump */
+DEFINE_VAPI_MSG_IDS_ACL_API_JSON;
+/* policer：stats 模块的 policer 指纹依赖 policer_dump_v2 */
+DEFINE_VAPI_MSG_IDS_POLICER_API_JSON;
 DEFINE_VAPI_MSG_IDS_VLIB_API_JSON;
 DEFINE_VAPI_MSG_IDS_MEMCLNT_API_JSON;
 
@@ -2153,7 +2159,7 @@ static int vpp_sdk_init_once_locked(void)
 	 * 重连成功：如果存在期望配置，立即按期望重建 BD/子接口/成员。
 	 * 失败时保留 need_reconcile，下次 init_once 继续重试。
 	 */
-	if (vpp_sdk_desired_has_state()) {
+	if (vpp_sdk_desired_has_state() || vpp_sdk_scanguard_has_state()) {
 		rv = vpp_sdk_reconcile();
 		if (rv != 0) {
 			vpp_sdk_set_error("reconcile after reconnect failed: %d",
@@ -3406,7 +3412,7 @@ int vpp_sdk_ddosguard_api_if_set(uint32_t sw_if_index, int enabled,
 	msg = vapi_alloc_ddosguard_if_set(vpp_sdk.ctx);
 	if (!msg)
 		return VPP_SDK_ERR;
-	msg->payload.sw_if_index = htonl(sw_if_index);
+	msg->payload.sw_if_index = sw_if_index;
 	msg->payload.enabled = enabled ? 1 : 0;
 	msg->payload.block_allowed = block_allowed ? 1 : 0;
 	rv = vapi_ddosguard_if_set(vpp_sdk.ctx, msg, dd_if_set_cb, &call);
@@ -3429,7 +3435,7 @@ int vpp_sdk_ddosguard_api_if_get(uint32_t sw_if_index,
 	msg = vapi_alloc_ddosguard_if_get(vpp_sdk.ctx);
 	if (!msg)
 		return VPP_SDK_ERR;
-	msg->payload.sw_if_index = htonl(sw_if_index);
+	msg->payload.sw_if_index = sw_if_index;
 	call.arg = out;
 	rv = vapi_ddosguard_if_get(vpp_sdk.ctx, msg, dd_if_get_cb, &call);
 	if (rv != VAPI_OK)
@@ -3452,9 +3458,9 @@ int vpp_sdk_ddosguard_api_attack_set(
 	msg->payload.attack = cfg->attack;
 	msg->payload.enabled = cfg->enabled;
 	msg->payload.actions = cfg->actions;
-	msg->payload.threshold_pps = htonl(cfg->threshold_pps);
-	msg->payload.window_ms = htonl(cfg->window_ms);
-	msg->payload.block_time_s = htonl(cfg->block_time_s);
+	msg->payload.threshold_pps = cfg->threshold_pps;
+	msg->payload.window_ms = cfg->window_ms;
+	msg->payload.block_time_s = cfg->block_time_s;
 	rv = vapi_ddosguard_attack_set(vpp_sdk.ctx, msg, dd_attack_set_cb, &call);
 	if (rv != VAPI_OK)
 		return VPP_SDK_ERR;
@@ -3528,7 +3534,7 @@ int vpp_sdk_ddosguard_api_victim_add_del(int is_add, uint8_t af, uint8_t plen,
 	msg->payload.is_add = is_add ? 1 : 0;
 	msg->payload.af = af;
 	msg->payload.plen = plen;
-	msg->payload.fib_index = htonl(fib);
+	msg->payload.fib_index = fib;
 	memcpy(msg->payload.addr, addr, 16);
 	rv = vapi_ddosguard_victim_add_del(vpp_sdk.ctx, msg, dd_victim_cb,
 					   &call);
@@ -3563,7 +3569,7 @@ int vpp_sdk_ddosguard_api_prefix_add_del(int is_add, int kind, uint8_t af,
 	msg->payload.kind = (uint8_t) kind;
 	msg->payload.af = af;
 	msg->payload.plen = plen;
-	msg->payload.fib_index = htonl(fib);
+	msg->payload.fib_index = fib;
 	memcpy(msg->payload.addr, addr, 16);
 	rv = vapi_ddosguard_prefix_add_del(vpp_sdk.ctx, msg, dd_prefix_cb,
 					   &call);
@@ -3589,8 +3595,8 @@ int vpp_sdk_ddosguard_api_block_add_del(int is_add, uint8_t af, uint8_t plen,
 	msg->payload.af = af;
 	msg->payload.plen = plen;
 	msg->payload.manual = manual ? 1 : 0;
-	msg->payload.fib_index = htonl(fib);
-	msg->payload.timeout_s = htonl(timeout_s);
+	msg->payload.fib_index = fib;
+	msg->payload.timeout_s = timeout_s;
 	memcpy(msg->payload.addr, addr, 16);
 	rv = vapi_ddosguard_block_add_del(vpp_sdk.ctx, msg, dd_block_cb, &call);
 	if (rv != VAPI_OK)
@@ -3642,12 +3648,12 @@ int vpp_sdk_ddosguard_api_global_set(
 	if (!msg)
 		return VPP_SDK_ERR;
 	msg->payload.enforce = g->enforce;
-	msg->payload.alert_rate_per_s = htonl(g->alert_rate_per_s);
-	msg->payload.max_blocks = htonl(g->max_blocks);
-	msg->payload.limit_pps_src = htonl(g->limit_pps_src);
-	msg->payload.limit_pps_victim = htonl(g->limit_pps_victim);
-	msg->payload.rule_ttl_s = htonl(g->rule_ttl_s);
-	msg->payload.copy_pps = htonl(g->copy_pps);
+	msg->payload.alert_rate_per_s = g->alert_rate_per_s;
+	msg->payload.max_blocks = g->max_blocks;
+	msg->payload.limit_pps_src = g->limit_pps_src;
+	msg->payload.limit_pps_victim = g->limit_pps_victim;
+	msg->payload.rule_ttl_s = g->rule_ttl_s;
+	msg->payload.copy_pps = g->copy_pps;
 	rv = vapi_ddosguard_global_set(vpp_sdk.ctx, msg, dd_global_set_cb,
 				       &call);
 	if (rv != VAPI_OK)

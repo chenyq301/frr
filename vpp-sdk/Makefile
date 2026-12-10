@@ -43,10 +43,15 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
             -Wl,-rpath,$(VPP_LIB_DIR)
 
 # 客户端库顺序：先 vapiclient，再它的依赖。
-LDLIBS    = -lvapiclient -lvppinfra
+# stats 模块需要 libvppapiclient（含 stat_segment_* 符号）；
+# libvapiclient 只有 vapi_*，不含 stats。
+LDLIBS    = -lvppapiclient -lvapiclient -lvppinfra
 
 SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
-       src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c
+       src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c \
+       src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
+       src/vpp_sdk_scanguard.c src/vpp_sdk_scanguard_be.c \
+       src/vpp_sdk_stats_delta.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
 
@@ -60,6 +65,7 @@ TEST_DDOSGUARD = tests/test_ddosguard_mock
 TEST_PORTMAP = tests/test_portmap
 TEST_IF_LIVE = tests/test_if_live
 TEST_SCANGUARD = tests/test_scanguard_mock
+TEST_STATS = tests/test_stats_delta
 
 all: $(LIB)
 
@@ -93,7 +99,7 @@ $(TEST_LAGUARD): tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 # 同构结构体定义，从而不需要 vapi/vlib 头文件。
 $(TEST_PORTMAP): tests/test_portmap.c src/vpp_sdk_portmap.c src/vpp_sdk_util.c \
 		 tests/vpp_sdk_portmap_testcfg.h include/vpp_sdk.h
-	$(CC) $(CFLAGS) -Iinclude -Isrc -Itests \
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Iinclude -Isrc -Itests \
 		-DVPP_SDK_PORTMAP_UNIT_TEST -o $@ \
 		tests/test_portmap.c src/vpp_sdk_portmap.c src/vpp_sdk_util.c
 
@@ -109,6 +115,12 @@ $(TEST_DDOSGUARD): tests/test_ddosguard_mock.c tests/mock_vpp_sdk.c \
 # scanguard 单元测试：业务层 + mock 后端，不依赖 VPP 运行时。
 # 后端 vpp_sdk_scanguard_api_* 由 tests/mock_scanguard.c 提供，
 # 真实 vapi 后端尚未接入 libvppsdk（见 09 设计说明 M2b），因此不进入 SRCS。
+# P2-1：单测直接链接产品实现 src/vpp_sdk_stats_delta.c
+$(TEST_STATS): tests/test_stats_delta.c src/vpp_sdk_stats_delta.c \
+	       src/vpp_sdk_stats_delta.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ \
+		tests/test_stats_delta.c src/vpp_sdk_stats_delta.c
+
 $(TEST_SCANGUARD): tests/test_scanguard_mock.c tests/mock_scanguard.c \
 		   tests/mock_scanguard.h src/vpp_sdk_scanguard.c \
 		   src/vpp_sdk_util.c src/vpp_sdk_internal.h src/vpp_sdk_util.h \
@@ -126,13 +138,14 @@ $(TEST_IF_LIVE): tests/test_if_live.c $(LIB) include/vpp_sdk.h
 		-Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR) \
 		-lvppsdk -lvapiclient -lvlibapi -lsvm -lvppinfra
 
-test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
+test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD) $(TEST_STATS)
 	./$(TEST_UTIL)
 	./$(TEST_VLAN)
 	./$(TEST_LAGUARD)
 	./$(TEST_PORTMAP)
 	./$(TEST_DDOSGUARD)
 	./$(TEST_SCANGUARD)
+	./$(TEST_STATS)
 
 clean:
 	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) \
