@@ -3583,6 +3583,10 @@ void zebra_cli_init(void)
 {
 	install_node(&link_params_node);
 	zebra_switch_cli_init();
+#ifndef INCLUDE_MGMTD_CMDDEFS_ONLY
+	/* 端口属性 CLI 只链接进 zebra（依赖 HSL），mgmtd 命令表不需要。 */
+	zebra_switch_port_cli_init();
+#endif
 	zebra_mirror_cli_init();
 	zebra_policy_cli_init();
 

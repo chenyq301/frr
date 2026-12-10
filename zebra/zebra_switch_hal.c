@@ -744,6 +744,20 @@ int zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
 		   vlan_id);
 
 	/*
+	 * 是否允许回退到 Linux bridge：
+	 *   - VPP 版型下 kernel 侧通常没有 br0，回退分支只会静默失败；
+	 *   - 默认关闭，避免“VLAN 是否真的建出来”难以判断；
+	 *   - 设 ZEBRA_SWITCH_LINUX_BRIDGE=1 可显式开启（原行为）。
+	 */
+	bool allow_kernel_fallback = false;
+	{
+		const char *fb = getenv("ZEBRA_SWITCH_LINUX_BRIDGE");
+
+		if (fb && fb[0] && fb[0] != '0')
+			allow_kernel_fallback = true;
+	}
+
+	/*
 	 * 架构约束：只调用 HSL VLAN API。HSL 再调用 HSAI 边界，
 	 * HSAI 后端（VPP/CTC）负责真正的 SDK 操作。
 	 */
@@ -760,7 +774,9 @@ int zebra_switch_hal_vlan_apply(enum zebra_switch_hal_vlan_op op,
 		return zebra_switch_hal_errno(rv);
 	}
 
-	/* HSL 没有可用后端：回退 Linux bridge。 */
+	/* HSL 没有可用后端：按配置决定是否回退 Linux bridge。 */
+	if (!allow_kernel_fallback)
+		return 0;
 	if (!switch_hal_bridge_ready())
 		return 0;
 

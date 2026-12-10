@@ -246,8 +246,9 @@ DEFPY_YANG(no_laguard_profile_desc, no_laguard_profile_desc_cmd,
 	"land: source address equals destination (self-loop);"             \
 	" also covers land-port\n"                                         \
 	"ping-of-death: ICMP total length over 65535 bytes\n"              \
-	"fragmentation: overlapped/hole/duplicate/zero-len/unaligned"       \
-	" fragments; teardrop included\n"                                  \
+	"teardrop: overlapping IP fragments with a bogus offset\n"         \
+	"frag-anomaly: hole/duplicate/zero-len/too-long/unaligned/atomic"  \
+	" fragments and reserved frag flags\n"                             \
 	"jumbo: oversize payload, over-MTU, trailing ethernet bytes\n"     \
 	"smurf: forged-source ICMP to broadcast (amplification)\n"         \
 	"fraggle: UDP variant of smurf (ports 7/19, multicast)\n"          \
@@ -318,14 +319,14 @@ static int laguard_set_category(struct vty *vty, const char *type,
 }
 
 DEFPY_YANG(laguard_malformed_set, laguard_malformed_set_cmd,
-	   "malformed <land|ping-of-death|fragmentation|jumbo|smurf|fraggle|icmp>$type action <drop|alert|drop-alert>$act",
+	   "malformed <land|ping-of-death|teardrop|frag-anomaly|jumbo|smurf|fraggle|icmp>$type action <drop|alert|drop-alert>$act",
 	   LAGUARD_CAT_HELP_TYPE LAGUARD_ACT_HELP)
 {
 	return laguard_set_category(vty, type, act, false);
 }
 
 DEFPY_YANG(no_laguard_malformed, no_laguard_malformed_cmd,
-	   "no malformed <land|ping-of-death|fragmentation|jumbo|smurf|fraggle|icmp>$type",
+	   "no malformed <land|ping-of-death|teardrop|frag-anomaly|jumbo|smurf|fraggle|icmp>$type",
 	   NO_STR LAGUARD_CAT_HELP_TYPE)
 {
 	return laguard_set_category(vty, type, NULL, true);

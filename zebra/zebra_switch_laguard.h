@@ -180,11 +180,16 @@ void zebra_laguard_alert_poll(void);
  *
  *   LAND          <- land(含 land-v6) + land-port
  *   PING_OF_DEATH <- ping-of-death
- *   FRAGMENTATION <- teardrop + frag-anomaly
+ *   TEARDROP      <- teardrop（泪滴，偏移重叠）
+ *   FRAG_ANOMALY  <- frag-anomaly（其余分片异常）
  *   JUMBO         <- jumbo
  *   SMURF         <- smurf
  *   FRAGGLE       <- fraggle
  *   ICMP          <- icmp
+ *
+ * teardrop 与 fragment 保持并列：天融信（teardrop 与"碎片"分列）、
+ * 华为（firewall defend teardrop 与 firewall defend ip-fragment 分列）
+ * 都是分开的，因此不做合并。
  *   （ipproto-reserved 是原子检测点，但不属于任何 HSL 组，暂不暴露 CLI）
  *
  * HSL 仍保存完整的 9 组 / 27 个检测点，归类只在下发与展示时展开，
@@ -193,7 +198,8 @@ void zebra_laguard_alert_poll(void);
 enum zebra_laguard_category {
 	ZLG_CAT_LAND = 0,
 	ZLG_CAT_PING_OF_DEATH,
-	ZLG_CAT_FRAGMENTATION,
+	ZLG_CAT_TEARDROP,
+	ZLG_CAT_FRAG_ANOMALY,
 	ZLG_CAT_JUMBO,
 	ZLG_CAT_SMURF,
 	ZLG_CAT_FRAGGLE,

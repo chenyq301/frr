@@ -4343,6 +4343,7 @@ static struct cmd_node protocol_node = {
 /* Route VTY.  */
 void zebra_vty_init(void)
 {
+
 	/* Install configuration write function. */
 
 	install_element(VIEW_NODE, &show_ip_forwarding_cmd);

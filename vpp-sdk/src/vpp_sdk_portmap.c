@@ -33,6 +33,7 @@
  * 注意：本文件不发送任何 VPP binary API，只做命名与索引映射。
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -193,6 +194,13 @@ static int portmap_json_str(const char *obj, const char *end, const char *key,
 		const char *v;
 
 		if (memcmp(p, pattern, keylen) != 0)
+			continue;
+		/*
+		 * 精确键匹配：pattern 已经带首尾引号，但 "ifname" 里的
+		 * "name" 子串也会命中 pattern "\"name\"" 的后半段，
+		 * 因此要求 p 之前不能是标识符字符。
+		 */
+		if (p > obj && (isalnum((unsigned char)p[-1]) || p[-1] == '_'))
 			continue;
 		v = p + keylen;
 		while (v < end && (*v == ' ' || *v == '\t' || *v == '\n'))
@@ -367,6 +375,104 @@ static int portmap_json_object(const char *json, const char *array_key,
 		}
 		idx++;
 	}
+}
+
+
+/*
+ * 轻量端口映射解析：{"ports":[{"ifname":"to-h1","vpp_name":"host-to-h1"}]}
+ *
+ * 为什么需要：
+ *   - 实验室/容器环境常用这种紧凑 schema，而标准 port-mapping.json
+ *   使用 {logic_port, ifindex, name}；
+ *   - 两种 schema 可能同时存在于部署中（/etc/frr/port-mapping.json
+ *   被现场替换过），标准解析得到 0 条时回退到这里。
+ *
+ * 语义：
+ *   - ifname 是 Linux 接口名，必须能在本机解析成 ifindex；
+ *   - vpp_name 作为显式绑定提示，填入 entry->vpp_name，后续 bind 优先使用。
+ */
+static int portmap_load_light(const char *buf, const char *path)
+{
+	const char *end = buf + strlen(buf);
+	const char *p = buf;
+	int parsed = 0;
+
+	while ((p = strstr(p, "\"ifname\"")) != NULL && p < end) {
+		const char *obj = p;
+		const char *obj_end;
+		int depth = 0;
+		bool in_string = false, escape = false;
+		char linux_name[IFNAMSIZ] = "";
+		char vpp[64] = "";
+		uint32_t idx;
+
+		/* 回到对象起始的 '{'。 */
+		while (obj > buf && *obj != '{')
+			obj--;
+
+		/* 配对到对象结束的 '}'。 */
+		for (obj_end = obj; obj_end < end; obj_end++) {
+			char c = *obj_end;
+
+			if (in_string) {
+				if (escape)
+					escape = false;
+				else if (c == '\\')
+					escape = true;
+				else if (c == '"')
+					in_string = false;
+				continue;
+			}
+			if (c == '"')
+				in_string = true;
+			else if (c == '{')
+				depth++;
+			else if (c == '}') {
+				depth--;
+				if (depth == 0) {
+					obj_end++;
+					break;
+				}
+			}
+		}
+		if (depth != 0)
+			break;
+
+		(void)portmap_json_str(obj, obj_end, "ifname", linux_name,
+				       sizeof(linux_name));
+		(void)portmap_json_str(obj, obj_end, "vpp_name", vpp,
+				       sizeof(vpp));
+		p = obj_end;
+
+		if (!linux_name[0])
+			continue;
+		idx = if_nametoindex(linux_name);
+		if (!idx) {
+			vpp_sdk_dbg("port-mapping(light): skip %s (no ifindex)",
+				    linux_name);
+			continue;
+		}
+
+		{
+			struct vpp_sdk_portmap_entry *e;
+			int created = 0;
+
+			e = portmap_upsert(linux_name, idx, idx, &created);
+			if (!e)
+				continue;
+			if (vpp[0]) {
+				free(e->vpp_name);
+				e->vpp_name = strdup(vpp);
+			}
+			parsed += created;
+		}
+	}
+
+	if (!parsed)
+		return 0;
+
+	vpp_sdk_log("port-mapping(light) %s: %d port(s)", path, parsed);
+	return parsed;
 }
 
 static int portmap_load_json(const char *buf, const char *path)
@@ -552,6 +658,8 @@ int vpp_sdk_port_map_load(void)
 
 	if (path && (buf = portmap_read_file(path))) {
 		rc = portmap_load_json(buf, path);
+		if (rc == 0)
+			rc = portmap_load_light(buf, path);
 		free(buf);
 		if (rc >= 0) {
 			snprintf(map_source, sizeof(map_source), "%s", path);

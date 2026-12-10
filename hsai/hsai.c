@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hsai/hsai_vpp_if.h"
 #include "hsai/hsai_vpp_vlan.h"
 
 /* 当前后端标识。 */
@@ -107,6 +108,8 @@ static int hsai_map_rc(int rc)
 		return HSAI_STATUS_EXIST;
 	case -ENOENT:
 		return HSAI_STATUS_NOT_EXIST;
+	case -ENOSYS:
+		return HSAI_STATUS_NOTSUP;
 	default:
 		return HSAI_STATUS_SDK;
 	}
@@ -151,6 +154,110 @@ int hsai_vlan_probe(uint16_t vlan, bool *exists, bool *owned)
 	switch (hsai_backend()) {
 	case HSAI_BACKEND_VPP:
 		return hsai_map_rc(hsai_vpp_vlan_probe(vlan, exists, owned));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * 接口模块（port / SVI）
+ *
+ * 调用链：
+ *   hsl_sdk_ctc_if_*（HSL 边界）
+ *     -> hsai_if_*（本文件，后端分发）
+ *       -> hsai_vpp_if_*（VPP 后端）
+ *
+ * -ENODEV -> NOTSUP：VPP 不可用或端口未映射，由 HSL/zebra 决定是否回退；
+ * -ENOSYS -> NOTSUP：后端不支持该能力。
+ * ------------------------------------------------------------------------- */
+
+int hsai_if_port_set_admin(uint32_t ifindex, bool up)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_port_set_admin(ifindex, up));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_port_set_mtu(uint32_t ifindex, uint32_t mtu)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_port_set_mtu(ifindex, mtu));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_port_get(uint32_t ifindex, struct hsai_if_port_info *info)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_port_get(ifindex, info));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
+		       uint32_t *gport, uint16_t *l3if_id)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_svi_create(
+			vlan, ifindex, ifname, gport, l3if_id));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_svi_delete(uint16_t vlan)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_svi_delete(vlan));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_svi_get(uint16_t vlan, struct hsai_if_svi_info *info)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_svi_get(vlan, info));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_svi_add_addr(uint16_t vlan, const char *addr)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_svi_add_addr(vlan, addr));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_svi_del_addr(uint16_t vlan, const char *addr)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_svi_del_addr(vlan, addr));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_if_svi_set_admin(uint16_t vlan, bool up)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_svi_set_admin(vlan, up));
 	default:
 		return HSAI_STATUS_NOTSUP;
 	}

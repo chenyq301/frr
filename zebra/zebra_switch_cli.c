@@ -43,6 +43,40 @@ static const struct lyd_node *switch_cli_if_dnode(struct vty *vty)
 	return yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
 }
 
+#ifndef INCLUDE_MGMTD_CMDDEFS_ONLY
+/*
+ * 从当前 INTERFACE_NODE 的 xpath 解析接口名。
+ *
+ * 说明：
+ *   - 本文件是北向配置 CLI，命令里拿不到 interface 结构体；
+ *   - VTY_CURR_XPATH 形如 /frr-interface:lib/interface[name='to-h1']；
+ *   - 解析失败返回 false，由调用方给出告警。
+ */
+static bool switch_cli_ifname(struct vty *vty, char *buf, size_t len)
+{
+	const char *xp;
+	const char *p;
+	const char *end;
+
+	if (!vty || !buf || len == 0)
+		return false;
+	xp = VTY_CURR_XPATH;
+	if (!xp)
+		return false;
+	p = strstr(xp, "interface[name='");
+	if (!p)
+		return false;
+	p += strlen("interface[name='");
+	end = strchr(p, '\'');
+	if (!end || end == p || (size_t)(end - p) >= len)
+		return false;
+	memcpy(buf, p, (size_t)(end - p));
+	buf[end - p] = '\0';
+	return true;
+}
+
+#endif /* INCLUDE_MGMTD_CMDDEFS_ONLY */
+
 static bool switch_cli_switchport_enabled(struct vty *vty)
 {
 	const struct lyd_node *dnode = switch_cli_if_dnode(vty);
@@ -702,6 +736,7 @@ void zebra_switch_cli_show_allow_vlan(struct vty *vty,
 	vty_out(vty, " switchport trunk allow vlan %u\n",
 		yang_dnode_get_uint16(dnode, "vlan-id"));
 }
+
 
 void zebra_switch_cli_init(void)
 {

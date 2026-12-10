@@ -390,6 +390,14 @@ int hsl_sdk_ctc_acl_init(void);
 
 /* Interface / SVI SDK boundary. */
 int hsl_sdk_ctc_if_init(void);
+/*
+ * 端口属性（管理态 / MTU）。
+ * 走 HSAI 接口模块 -> vpp_sdk_port_*；
+ * 返回 HSL_OK / HSL_ERR_NOTSUP（后端不可用）/ HSL_ERR_INVAL / HSL_ERR_SDK。
+ */
+int hsl_sdk_ctc_port_set_admin(uint32_t ifindex, bool up);
+int hsl_sdk_ctc_port_set_mtu(uint32_t ifindex, uint32_t mtu);
+
 int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 			      const char *ifname, uint32_t *gport,
 			      uint16_t *l3if_id);

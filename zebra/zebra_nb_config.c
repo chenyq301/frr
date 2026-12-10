@@ -28,6 +28,7 @@
 #include "zebra/zebra_ptm.h"
 #include "zebra/router-id.h"
 #include "zebra/zebra_routemap.h"
+#include "hsl/hsl_sdk_ctc.h"
 #define ZEBRA_NB_LAG_L3_CHECK(args)                                            \
 	do {                                                                   \
 		if ((args)->event == NB_EV_VALIDATE) {                         \
@@ -1291,6 +1292,28 @@ int lib_interface_zebra_enabled_modify(struct nb_cb_modify_args *args)
 		if_no_shutdown(ifp);
 	else
 		if_shutdown(ifp);
+
+	/*
+	 * 端口管理态同步到数据面（VPP 版型）。
+	 *
+	 * 走 HSL -> HSAI -> vpp_sdk_port_set_admin() -> sw_interface_set_flags。
+	 * 只对“物理端口”下发；SVI/AGG 等由各自模块处理。
+	 * 后端不可用（-ENOTSUP）时只记 debug，不阻断配置提交。
+	 */
+	if (ifp->ifindex != IFINDEX_INTERNAL) {
+		int ret = hsl_sdk_ctc_port_set_admin(ifp->ifindex, enabled);
+
+		if (ret == HSL_ERR_NOTSUP)
+			zlog_debug(
+				"HAL-PORT: %s admin %s: backend unavailable",
+				ifp->name, enabled ? "up" : "down");
+		else if (ret != HSL_OK)
+			zlog_warn("HAL-PORT: %s admin %s failed (%d)",
+				  ifp->name, enabled ? "up" : "down", ret);
+		else
+			zlog_debug("HAL-PORT: %s admin %s applied", ifp->name,
+				   enabled ? "up" : "down");
+	}
 
 	return NB_OK;
 }

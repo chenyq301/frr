@@ -69,15 +69,26 @@
  * 否则链接会报 undefined reference。
  *
  * 注意事项：
- *   - 整个进程只能有一个翻译单元定义它们，否则会重复定义；
- *   - libvapiclient 自己已经定义了 MEMCLNT/VLIB 的消息 ID，
- *     所以这里不要再 DEFINE 这两个 API；
- *   - 本文件只定义用到的 VPE/INTERFACE/L2 三个 API。
+ *   - 每个 API 只在一个 TU 里定义一次，否则会重复定义；
+ *   - 生成头里的消息既可能是 `extern` 声明，也可能是定义（宏展开），
+ *     必须在**包含该生成头的 TU** 里用 DEFINE 宏补全定义，否则库内
+ *     会留下未定义符号，加载时报
+ *     "symbol lookup error: undefined symbol: vapi_msg_id_xxx"；
+ *   - interface/l2/vpe/laguard/ddosguard 这些 .api.vapi.h 都会
+ *     #include <vapi/vlib.api.vapi.h>，而 vlib.api.vapi.h 只声明
+ *     control_ping/cli/api_versions 等消息（v24.10 起不再自动定义），
+ *     必须在某个 TU 里定义 VLIB 与 MEMCLNT，否则运行到
+ *     control_ping_reply（所有 dump 的结束标志）时会符号查找失败；
+ *   - 本文件定义 VPE/INTERFACE/L2/LAGUARD/DDOSGUARD/VLIB/MEMCLNT；
+ *     if 模块新增的 AF_PACKET/IP 在 vpp_sdk_if.c 里定义。
  */
 DEFINE_VAPI_MSG_IDS_VPE_API_JSON;
 DEFINE_VAPI_MSG_IDS_INTERFACE_API_JSON;
 DEFINE_VAPI_MSG_IDS_L2_API_JSON;
 DEFINE_VAPI_MSG_IDS_LAGUARD_API_JSON;
+DEFINE_VAPI_MSG_IDS_DDOSGUARD_API_JSON;
+DEFINE_VAPI_MSG_IDS_VLIB_API_JSON;
+DEFINE_VAPI_MSG_IDS_MEMCLNT_API_JSON;
 
 /* SDK 单例：保存 vapi 上下文、端口影子状态和最近错误。 */
 struct vpp_sdk vpp_sdk;
@@ -2131,6 +2142,12 @@ static int vpp_sdk_init_once_locked(void)
 		vpp_sdk_schedule_retry();
 		return VPP_SDK_ERR;
 	}
+
+	/*
+	 * VPP 重启后所有 sw_if_index 都会重新分配：if 模块（port/subif/svi）
+	 * 的影子表里缓存的是旧索引，必须清空，后续按名字重新解析。
+	 */
+	vpp_sdk_if_shadow_reset();
 
 	/*
 	 * 重连成功：如果存在期望配置，立即按期望重建 BD/子接口/成员。

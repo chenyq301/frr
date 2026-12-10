@@ -50,6 +50,13 @@ const char *hsl_port_map_default_path(void);
 const char *hsl_port_map_loaded_path(void);
 
 /*
+ * 按接口名查 ifindex / gport（物理口优先，其次 SVI）。
+ * @return HSL_OK 找到；HSL_ERR_NOENT 未找到；HSL_ERR_INVAL 参数错误。
+ */
+int hsl_port_map_lookup_by_name(const char *name, uint32_t *ifindex,
+				uint32_t *gport);
+
+/*
  * 编译期板型标识：由 HSL_PORT_MAP_TPL_VPP 宏决定。
  *   "vpp"    -> src/hsai/port-mapping.json（hardware_model=docker-vpp）
  *   "vendor" -> xnt_app/hsai/port-mapping.json（hardware_model=docker）

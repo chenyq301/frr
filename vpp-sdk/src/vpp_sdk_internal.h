@@ -12,6 +12,7 @@
 
 #include "vpp_sdk.h"
 #include "vpp_sdk_util.h"
+#include "vpp_sdk_if.h"
 
 #include <net/if.h>
 #include <time.h>
@@ -53,6 +54,9 @@
 #define VPP_ERR_SUBIF_EXISTS (-56)   /* VLAN_ALREADY_EXISTS：子接口已存在 */
 #define VPP_ERR_INVALID_SUBIF (-98)  /* INVALID_SUB_SW_IF_INDEX：不是子接口 */
 #define VPP_ERR_BD_EXISTS (-119)     /* BD_ALREADY_EXISTS：BD 已存在 */
+#define VPP_ERR_ADDR_IN_USE (-105)   /* ADDRESS_IN_USE：接口地址重复 */
+#define VPP_ERR_ADDR_NOT_FOUND (-60) /* ADDRESS_NOT_FOUND_FOR_INTERFACE */
+#define VPP_ERR_NO_SUCH_BD (-3)      /* NO_SUCH_FIB：BD/表不存在 */
 
 /*
  * 一个 Linux/VPP 端口的影子状态。
@@ -109,6 +113,17 @@ struct vpp_sdk {
 	bool need_reconcile;	/* 重连后需要按期望状态对账 */
 	bool has_pvid;		/* VPP 支持 sw_interface_set_pvid（native vlan） */
 	char socket[128];	/* 实际使用的 API socket 路径 */
+
+	/*
+	 * if 模块（port/subif/svi）的影子表 —— 见 vpp_sdk_if.h。
+	 *
+	 * 说明：
+	 *   - 只缓存"索引"，用于删除/查询时避免重复 dump；
+	 *   - VPP 重启后 sw_if_index 会变，重连时调用
+	 *     vpp_sdk_if_shadow_reset() 清空；
+	 *   - 期望配置（重建用）由 vpp_sdk_desired 单独保存。
+	 */
+	struct vpp_sdk_if_shadow *if_shadow;
 
 	struct vpp_port ports[VPP_SDK_MAX_PORTS];
 	int nports;
@@ -268,6 +283,7 @@ struct vpp_call_ctx {
 	bool done;
 	int retval;
 	uint32_t sw_if_index;
+	uint32_t vrf_id;	/* if 模块 get_table 回填的 VRF 表 */
 	/* ddosguard 的 get/dump 回调上下文；其他模块忽略这些字段 */
 	void *arg;
 	void *cb;
@@ -650,5 +666,16 @@ void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a);
 int vpp_sdk_scanguard_reconcile(void);
 /* 清空业务层全部状态（关闭 SDK 或单元测试复位） */
 void vpp_sdk_scanguard_fini(void);
+
+
+/* ==================================================================
+ * if 模块（port / subif / svi）
+ *
+ * 数据结构与影子表声明在 vpp_sdk_if.h；与 VPP 的交互封装在
+ * vpp_sdk_if.c。本头文件只放两边共享的内部辅助函数。
+ * ================================================================== */
+
+/* 清空 if 模块影子表（VPP 重连/重启后旧索引会失效）。 */
+void vpp_sdk_if_shadow_reset(void);
 
 #endif /* VPP_SDK_INTERNAL_H */

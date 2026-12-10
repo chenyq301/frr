@@ -71,4 +71,26 @@ int hsai_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 /* 查询 VLAN 是否存在及是否由本系统创建。 */
 int hsai_vlan_probe(uint16_t vlan, bool *exists, bool *owned);
 
+/* ---- 接口模块（port / SVI） ---- */
+
+/*
+ * 端口管理态 / MTU。
+ * 由 zebra 的 interface shutdown、ip mtu 或 HSL 初始化流程调用。
+ */
+int hsai_if_port_set_admin(uint32_t ifindex, bool up);
+int hsai_if_port_set_mtu(uint32_t ifindex, uint32_t mtu);
+
+/*
+ * SVI 生命周期与属性。
+ *
+ * gport 输出为后端逻辑端口号：VPP 后端返回 BVI 的 sw_if_index，
+ * HSL 用它建立 gport <-> ifindex 双向映射；l3if_id 为三层接口 id。
+ */
+int hsai_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
+		       uint32_t *gport, uint16_t *l3if_id);
+int hsai_if_svi_delete(uint16_t vlan);
+int hsai_if_svi_add_addr(uint16_t vlan, const char *addr);
+int hsai_if_svi_del_addr(uint16_t vlan, const char *addr);
+int hsai_if_svi_set_admin(uint16_t vlan, bool up);
+
 #endif /* HSAI_H */

@@ -507,6 +507,15 @@ int main(int argc, char **argv)
 	zserv_init();
 	zebra_rib_init();
 	zebra_if_init();
+	/*
+	 * INTERFACE_NODE 由 if_cmd_init() 安装，而 zebra 进程此前从未调用
+	 * 它（只有 mgmtd 调用），导致所有接口级命令（含
+	 * switch vlan / switchport / shutdown / mtu）在 zebra 里不存在。
+	 * 这里补上默认初始化（含 interface <name> 命令与默认视图中断）。
+	 */
+	if_cmd_init_default();
+	zebra_switch_cli_init();
+	zebra_switch_port_cli_init();
 	zebra_debug_init();
 
 	/* Open Zebra API server socket */

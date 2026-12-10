@@ -105,6 +105,20 @@ unsigned int hsl_port_map_count(void)
 	return loaded_count;
 }
 
+/*
+ * 板型运行模式（linux / asic）与当前加载的端口数量。
+ * switch_mode 由 port-mapping.json 的 "switch_mode" 字段决定，默认 linux。
+ */
+enum hsl_switch_mode hsl_port_map_switch_mode(void)
+{
+	return switch_mode;
+}
+
+const char *hsl_port_map_switch_mode_str(void)
+{
+	return switch_mode == HSL_SWITCH_MODE_ASIC ? "asic" : "linux";
+}
+
 static char *json_value_after(char *obj, const char *key)
 {
 	char *p = strstr(obj, key);
@@ -195,6 +209,171 @@ static void hsl_port_map_add(uint32_t ifindex, uint32_t logic_port,
 		ifindex, name, logic_port, type && type[0] ? type : "PHY");
 }
 
+/*
+ * 解析 JSON 字符串值（位置 p 指向 key 之后，返回第一个 "..." 的内容）。
+ * 简化实现：只处理本项目用到的固定 schema。
+ */
+static bool json_next_string(const char *p, const char *end, char *out,
+			     size_t outlen)
+{
+	const char *q;
+	const char *s;
+
+	out[0] = '\0';
+	if (!p)
+		return false;
+	q = strchr(p, ':');
+	if (!q || q >= end)
+		return false;
+	s = strchr(q, '"');
+	if (!s || s >= end)
+		return false;
+	s++;
+	q = strchr(s, '"');
+	if (!q || q >= end || (size_t)(q - s) >= outlen)
+		return false;
+	memcpy(out, s, (size_t)(q - s));
+	out[q - s] = '\0';
+	return true;
+}
+
+/*
+ * 解析 port-mapping.json。
+ *
+ * 支持两种 schema：
+ *   1) 标准（与板卡/HSL 共用）：
+ *        { "logic_port": "0x0001", "ifindex": 1, "name": "p1", "type": "PHY" }
+ *   2) 轻量（实验室 / vpp 版型）：{ "ifname": "to-h1", "vpp_name": "host-to-h1" }
+ *
+ * 解析策略：
+ *   - 不依赖顶层 "ports" 数组（兼容两种 schema），按对象逐个扫描；
+ *   - 每个对象以 '{' 开始、配对 '}' 结束；
+ *   - 优先取 "name"，其次取 "ifname" 作为 Linux 接口名；
+ *   - 名字必须能在本机解析成 ifindex，否则跳过（避免 stale 条目）。
+ *
+ * @return HSL_OK 成功（可能 0 条），HSL_ERR_* 失败。
+ */
+static int port_map_parse(const char *path, char *buf)
+{
+	const char *p = buf;
+	const char *end = buf + strlen(buf);
+	unsigned int parsed = 0;
+
+	/*
+	 * 定位到 "ports" 数组；没有时从头扫描（兼容裸数组/单对象）。
+	 */
+	{
+		const char *ports = strstr(buf, "\"ports\"");
+
+		if (ports && (p = strchr(ports, '[')) != NULL)
+			p++;
+	}
+
+	while (p < end) {
+		const char *obj;
+		const char *obj_end;
+		int depth = 0;
+		bool in_string = false, escape = false;
+		char name[HSL_IFNAME_LEN] = "";
+		char logic_str[32] = "";
+		char ifindex_str[16] = "";
+		char type[16] = "PHY";
+		uint32_t ifindex = 0;
+		uint32_t logic_port = 0;
+
+		/* 跳过空白、逗号与数组结束。 */
+		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
+				   *p == '\r' || *p == ','))
+			p++;
+		if (p >= end || *p == ']')
+			break;
+		if (*p != '{') {
+			p++;
+			continue;
+		}
+
+		obj = p;
+		for (; p < end; p++) {
+			char c = *p;
+
+			if (in_string) {
+				if (escape)
+					escape = false;
+				else if (c == '\\')
+					escape = true;
+				else if (c == '"')
+					in_string = false;
+				continue;
+			}
+			if (c == '"')
+				in_string = true;
+			else if (c == '{')
+				depth++;
+			else if (c == '}') {
+				depth--;
+				if (depth == 0) {
+					p++;
+					break;
+				}
+			}
+		}
+		if (depth != 0)
+			return HSL_ERR_INVAL;
+		obj_end = p;
+
+		(void)json_next_string(strstr(obj, "\"name\""), obj_end, name,
+				       sizeof(name));
+		if (!name[0])
+			(void)json_next_string(strstr(obj, "\"ifname\""), obj_end,
+					       name, sizeof(name));
+		(void)json_next_string(strstr(obj, "\"logic_port\""), obj_end,
+				       logic_str, sizeof(logic_str));
+		(void)json_next_string(strstr(obj, "\"type\""), obj_end, type,
+				       sizeof(type));
+
+		/* logic_port 可能是 "0x..." 也可能是十进制。 */
+		if (logic_str[0])
+			(void)parse_hex_u32(logic_str, &logic_port);
+
+		/* ifindex 字段（标准 schema）。 */
+		if (json_next_string(strstr(obj, "\"ifindex\""), obj_end,
+				     ifindex_str, sizeof(ifindex_str)))
+			(void)parse_dec_u32(ifindex_str, &ifindex);
+
+		/* name 优先：容器/netns 重建后 ifindex 会变。 */
+		if (name[0]) {
+			unsigned int idx = if_nametoindex(name);
+
+			if (idx)
+				ifindex = idx;
+			else if (!ifindex) {
+				/* 名字解析失败且没有 ifindex：跳过该条。 */
+				HSL_LOG(HSL_DBG_IF,
+					"PORT-MAP: skip %s (no ifindex)", name);
+				continue;
+			}
+		}
+		if (!ifindex)
+			continue;
+
+		if (!logic_port)
+			logic_port = ifindex;
+
+		hsl_port_map_add(ifindex, logic_port, type[0] ? type : "PHY");
+		parsed++;
+	}
+
+	if (!parsed) {
+		HSL_LOG(HSL_DBG_ERROR, "PORT-MAP: no ports parsed from %s",
+			path);
+		return HSL_ERR_NOENT;
+	}
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF | HSL_DBG_LAG,
+		"PORT-MAP: loaded %u ports from %s", parsed, path);
+	return HSL_OK;
+}
+
 int hsl_port_map_load(const char *path)
 {
 	FILE *fp;
@@ -239,32 +418,6 @@ int hsl_port_map_load(const char *path)
 	loaded_count = 0;
 	switch_mode = HSL_SWITCH_MODE_LINUX;
 	snprintf(loaded_path, sizeof(loaded_path), "%s", path);
-
-	/*
-	 * Optional global mode.  The tiny JSON reader only needs the first
-	 * "switch_mode" string; port entries are parsed below as before.
-	 */
-	{
-		char *mode_key = strstr(buf, "\"switch_mode\"");
-		char *colon;
-		char *start;
-		char *end;
-
-		if (mode_key && (colon = strchr(mode_key, ':')) != NULL &&
-		    (start = strchr(colon, '"')) != NULL) {
-			start++;
-			end = strchr(start, '"');
-			if (end && (size_t)(end - start) < 16) {
-				char mode[16] = {0};
-
-				memcpy(mode, start, (size_t)(end - start));
-				if (!strcmp(mode, "asic"))
-					switch_mode = HSL_SWITCH_MODE_ASIC;
-				else
-					switch_mode = HSL_SWITCH_MODE_LINUX;
-			}
-		}
-
 	/*
 	 * 板型校验（只告警，不阻断）：
 	 *   - 用编译期 FLAG 选中的 port-mapping 时，hardware_model 应
@@ -272,137 +425,38 @@ int hsl_port_map_load(const char *path)
 	 *   - 现场手工替换文件导致不一致时打印告警，便于定位。
 	 */
 	{
-		char *hw_key = strstr(buf, "\"hardware_model\"");
-		char *hw_colon;
-		char *hw_start;
-		char *hw_end;
+		char model[32] = "";
 
-		if (hw_key && (hw_colon = strchr(hw_key, ':')) != NULL &&
-		    (hw_start = strchr(hw_colon, '"')) != NULL) {
-			hw_start++;
-			hw_end = strchr(hw_start, '"');
-			if (hw_end && (size_t)(hw_end - hw_start) < 32) {
-				char model[32] = {0};
-
-				memcpy(model, hw_start,
-				       (size_t)(hw_end - hw_start));
+		if (json_next_string(strstr(buf, "\"hardware_model\""), buf + strlen(buf),
+				     model, sizeof(model))) {
 #ifdef HSL_PORT_MAP_TPL_VPP
-				if (strcmp(model, "docker-vpp") != 0)
-					HSL_LOG(HSL_DBG_IF, "PORT-MAP: %s "
-						"hardware_model=%s, expected "
-						"docker-vpp", path, model);
+			if (strcmp(model, "docker-vpp") != 0)
+				HSL_LOG(HSL_DBG_IF,
+					"PORT-MAP: %s hardware_model=%s, "
+					"expected docker-vpp", path, model);
 #else
-				(void)model;
+			(void)model;
 #endif
-			}
 		}
 	}
+
+	/* VLAN 模式（asic/linux）：只取第一个 "switch_mode"。 */
+	{
+		char mode[16] = "";
+
+		if (json_next_string(strstr(buf, "\"switch_mode\""), buf + strlen(buf),
+				     mode, sizeof(mode)) &&
+		    !strcmp(mode, "asic"))
+			switch_mode = HSL_SWITCH_MODE_ASIC;
 	}
 
-	p = buf;
-	while ((p = strstr(p, "\"logic_port\"")) != NULL) {
-		char *logic_val = json_value_after(p, "\"logic_port\"");
-		char *ifindex_key;
-		char *ifindex_val;
-		uint32_t logic_port = 0;
-		uint32_t ifindex = 0;
-		char type_buf[16] = "PHY";
-		char name_buf[HSL_IFNAME_LEN] = "";
-		const char *type = type_buf;
+	/* 端口条目解析（支持标准/轻量两种 schema）。 */
+	{
+		int ret = port_map_parse(path, buf);
 
-		if (!logic_val || !parse_hex_u32(logic_val, &logic_port))
-			break;
-
-		ifindex_key = strstr(logic_val, "\"ifindex\"");
-		if (!ifindex_key)
-			break;
-		ifindex_val = json_value_after(ifindex_key, "\"ifindex\"");
-		if (!ifindex_val || !parse_dec_u32(ifindex_val, &ifindex))
-			break;
-
-		/*
-		 * Optional "name" lets a portable mapping refer to a stable
-		 * interface name (p1/p2/...) instead of a Linux ifindex that
-		 * changes when veth/netns interfaces are recreated.  If the
-		 * name is present and currently exists, it wins; otherwise
-		 * the JSON ifindex remains the fallback.
-		 */
-		{
-			char *name_key = strstr(logic_val, "\"name\"");
-
-			if (name_key) {
-				char *q = strchr(name_key, ':');
-				char *start;
-				char *end;
-
-				if (q && (start = strchr(q, '"')) != NULL) {
-					start++;
-					end = strchr(start, '"');
-					if (end && (size_t)(end - start) <
-							   sizeof(name_buf)) {
-						memcpy(name_buf, start,
-						       (size_t)(end - start));
-						name_buf[end - start] = '\0';
-					}
-				}
-			}
-		}
-		if (name_buf[0]) {
-			unsigned int named_ifindex = if_nametoindex(name_buf);
-
-			if (named_ifindex)
-				ifindex = named_ifindex;
-		}
-
-		{
-			char *type_key = strstr(ifindex_val, "\"type\"");
-			if (type_key) {
-				char *q = strchr(type_key, ':');
-				char *start;
-				char *end;
-
-				if (q) {
-					start = strchr(q, '"');
-					if (start) {
-						start++;
-						end = strchr(start, '"');
-						if (end && (size_t)(end - start) <
-								   sizeof(type_buf)) {
-							memcpy(type_buf, start,
-							       (size_t)(end - start));
-							type_buf[end - start] = '\0';
-						}
-					}
-				}
-			}
-		}
-
-		hsl_port_map_add(ifindex, logic_port, type);
-		parsed++;
-		p = ifindex_val;
+		free(buf);
+		return ret;
 	}
-
-	free(buf);
-
-	if (!parsed) {
-		HSL_LOG(HSL_DBG_ERROR,
-			"PORT-MAP: no ports parsed from %s", path);
-		return HSL_ERR_NOENT;
-	}
-
-	HSL_LOG(HSL_DBG_API | HSL_DBG_IF | HSL_DBG_LAG,
-		"PORT-MAP: loaded %u ports from %s", parsed, path);
-	return HSL_OK;
-}
-
-enum hsl_switch_mode hsl_port_map_switch_mode(void)
-{
-	return switch_mode;
-}
-
-const char *hsl_port_map_switch_mode_str(void)
-{
-	return switch_mode == HSL_SWITCH_MODE_ASIC ? "asic" : "linux";
 }
 
 int hsl_port_map_load_default(void)
@@ -426,4 +480,42 @@ int hsl_port_map_load_default(void)
 			"PORT-MAP: board=%s path=%s ports=%u", hsl_port_map_board(),
 			path, loaded_count);
 	return ret;
+}
+
+/*
+ * 端口按名字查找（HSL 侧）。
+ *
+ * 用途：
+ *   - zebra 的 shutdown/no shutdown、CLI show 需要把 ifindex 换成
+ *     gport/port_index；
+ *   - 查找顺序：先按 ifindex 精确匹配（物理口），再按同名 SVI。
+ *
+ * 返回值：找到返回 0，未找到返回 HSL_ERR_NOENT。
+ */
+int hsl_port_map_lookup_by_name(const char *name, uint32_t *ifindex,
+				uint32_t *gport)
+{
+	struct hsl_if_entry *e;
+	uint32_t idx;
+
+	if (!name || !name[0])
+		return HSL_ERR_INVAL;
+
+	idx = if_nametoindex(name);
+	if (idx) {
+		e = hsl_if_lookup_ifindex(idx);
+		if (e) {
+			if (ifindex)
+				*ifindex = e->ifindex;
+			if (gport)
+				*gport = e->gport;
+			return HSL_OK;
+		}
+	}
+
+	if (gport)
+		*gport = 0;
+	if (ifindex)
+		*ifindex = idx;
+	return idx ? HSL_OK : HSL_ERR_NOENT;
 }

@@ -11,6 +11,9 @@
 #include "vty.h"
 
 #include "hsl/hsl_if.h"
+#include "hsai/hsai.h"
+#include "hsl/hsl_sdk_ctc.h"
+#include "zebra/zebra_hal_if_clippy.c"
 #include "hsl/hsl_route.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_hal_if.h"
@@ -168,6 +171,9 @@ DEFUN(show_hal_if, show_hal_if_cmd, "show hal if",
 	return CMD_SUCCESS;
 }
 
+/* 端口属性测试命令的注册函数（定义在文件末尾，避免前向引用）。 */
+static void zebra_hal_if_cmd_init(void);
+
 void zebra_hal_if_init(void)
 {
 	if (zebra_hal_if_inited)
@@ -176,6 +182,7 @@ void zebra_hal_if_init(void)
 	hsl_if_init();
 	zebra_hal_if_inited = true;
 	install_element(VIEW_NODE, &show_hal_if_cmd);
+	zebra_hal_if_cmd_init();
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_IF, "HAL-IF initialized");
 }
 
@@ -187,3 +194,116 @@ void zebra_hal_if_fini(void)
 	zebra_hal_if_inited = false;
 }
 
+/*
+ * HAL 端口属性测试命令（put 在 INTERFACE_NODE 之外，直接给 ifname）。
+ *
+ * 用途：
+ *   - 验证 hsl_sdk_ctc_port_* -> HSAI -> vpp_sdk_port_* 下发链路；
+ *   - 不依赖北向配置框架，便于在 CLI 层排查问题。
+ */
+DEFPY(hal_port_admin, hal_port_admin_cmd,
+      "hal port admin IFNAME$ifname <up|down>$state",
+      "HAL test commands\n"
+      "Port\n"
+      "Administrative state\n"
+      "Interface name\n"
+      "Enable\n"
+      "Disable\n")
+{
+	uint32_t ifindex = if_nametoindex(ifname);
+	bool up = !strcmp(state, "up");
+	int ret;
+
+	if (!ifindex) {
+		vty_out(vty, "%% interface %s not found\n", ifname);
+		return CMD_WARNING;
+	}
+	ret = hsl_sdk_ctc_port_set_admin(ifindex, up);
+	if (ret != HSL_OK) {
+		vty_out(vty, "%% set admin %s failed (%d)\n", ifname, ret);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "%% %s admin %s ok\n", ifname, up ? "up" : "down");
+	return CMD_SUCCESS;
+}
+
+DEFPY(hal_port_mtu, hal_port_mtu_cmd,
+      "hal port mtu IFNAME$ifname (576-9000)$mtu",
+      "HAL test commands\n"
+      "Port\n"
+      "MTU\n"
+      "Interface name\n"
+      "MTU value\n")
+{
+	uint32_t ifindex = if_nametoindex(ifname);
+	int ret;
+
+	if (!ifindex) {
+		vty_out(vty, "%% interface %s not found\n", ifname);
+		return CMD_WARNING;
+	}
+	ret = hsl_sdk_ctc_port_set_mtu(ifindex, (uint32_t)mtu);
+	if (ret != HSL_OK) {
+		vty_out(vty, "%% set mtu %s %u failed (%d)\n", ifname,
+			(unsigned)mtu, ret);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "%% %s mtu %u ok\n", ifname, (unsigned)mtu);
+	return CMD_SUCCESS;
+}
+
+/*
+ * 注册 HAL 端口属性测试命令。
+ *
+ * 说明：
+ *   - 命令定义在文件尾部，实例化后才能取地址，因此单独放在这里；
+ *   - 由 zebra_hal_if_init() 调用一次（幂等）。
+ */
+
+/*
+ * HAL SVI 测试命令：
+ *   hal svi addr IFNAME$ifname A.B.C.D/len
+ *
+ * 说明：
+ *   - 接口名必须是 vlan<id>；VLAN 号从名字解析；
+ *   - 走 hsl_if_svi_lookup() 确认 SVI 存在后调用 hsai_if_svi_add_addr()。
+ */
+DEFPY(hal_svi_addr, hal_svi_addr_cmd,
+      "hal svi addr IFNAME$ifname WORD$addr",
+      "HAL test commands\n"
+      "SVI\n"
+      "Address\n"
+      "SVI interface name (vlan<id>)\n"
+      "Address in CIDR\n")
+{
+	struct hsl_if_entry *e;
+	const char *p = ifname;
+	int ret;
+
+	while (*p && !(*p >= '0' && *p <= '9'))
+		p++;
+	if (!*p) {
+		vty_out(vty, "%% %s is not an SVI (vlan<id>)\n", ifname);
+		return CMD_WARNING;
+	}
+	e = hsl_if_svi_lookup((uint16_t)strtoul(p, NULL, 10));
+	if (!e) {
+		vty_out(vty, "%% SVI %s not created\n", ifname);
+		return CMD_WARNING;
+	}
+	ret = hsai_if_svi_add_addr(e->vlan, addr);
+	if (ret != HSAI_STATUS_OK) {
+		vty_out(vty, "%% add address %s to %s failed (%d)\n", addr,
+			ifname, ret);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "%% %s address %s ok\n", ifname, addr);
+	return CMD_SUCCESS;
+}
+
+static void zebra_hal_if_cmd_init(void)
+{
+	install_element(CONFIG_NODE, &hal_port_admin_cmd);
+	install_element(CONFIG_NODE, &hal_port_mtu_cmd);
+	install_element(CONFIG_NODE, &hal_svi_addr_cmd);
+}

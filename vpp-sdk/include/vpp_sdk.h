@@ -377,6 +377,282 @@ bool vpp_sdk_port_mapped(const char *ifname);
  */
 int vpp_sdk_ports_resync(void);
 
+/* ==================================================================
+ * if 模块：port / subif / svi
+ *
+ * 设计文档：~/opencode/vpp-sdk/if/01-方案设计.md
+ *
+ * 对象模型：
+ *   port  : 物理口（af_packet / DPDK / linux-cp），以 Linux 名为键；
+ *   subif : VLAN 子接口，以 (父口 Linux 名, sub_id) 为键；
+ *   svi   : VLAN 三层口（BVI + BD 绑定 + 接口地址），以 VLAN 为键。
+ *
+ * 通用约定：
+ *   - 所有接口幂等：重复创建返回已有对象，重复删除视为成功；
+ *   - 返回值：0 成功；负数为 VPP retval 或 -ENODEV/-EINVAL/-ENOSYS，
+ *     -ENODEV 表示端口未映射或 VPP 未连接，-ENOSYS 表示 VPP 不支持；
+ *   - 详细文本用 vpp_sdk_last_error()；
+ *   - sw_if_index 只作为查询/后续调用参数，重建后可能变化，
+ *     调用方应以逻辑名为键重新查询。
+ * ================================================================== */
+
+/* VLAN 子接口封装标签模式（对应 VPP sub_if_flags）。 */
+enum vpp_sdk_subif_tag_mode {
+	VPP_SDK_SUBIF_ONE_TAG = 1,	/* 802.1Q 单标签 */
+	VPP_SDK_SUBIF_TWO_TAG = 2,	/* QinQ 双标签 */
+};
+
+/* 单条端口信息（vpp_sdk_port_get / dump 回调填充）。 */
+struct vpp_sdk_port_info {
+	char linux_name[32];		/* Linux 接口名，SDK 逻辑键 */
+	char vpp_name[64];		/* VPP 接口名（af_packet 为 host-xx） */
+	uint32_t sw_if_index;		/* VPP 顶层接口索引 */
+	uint32_t parent_sw_if_index;	/* 顶层口 == sw_if_index */
+	bool admin_up;			/* IFF ADMIN_UP */
+	bool link_up;			/* 链路状态（只读） */
+	uint32_t mtu;			/* L3 MTU（0 表示未上报） */
+	bool is_l2;			/* 是否在 bridge domain 中 */
+	uint16_t bd_id;			/* is_l2 时有效 */
+};
+
+/* 单条子接口信息（vpp_sdk_subif_get / dump 回调填充）。 */
+struct vpp_sdk_subif_info {
+	uint32_t parent_sw_if_index;	/* 父接口索引 */
+	uint32_t sw_if_index;		/* 子接口索引 */
+	uint32_t sub_id;		/* 子接口编号 */
+	uint8_t tag_mode;		/* enum vpp_sdk_subif_tag_mode */
+	uint16_t outer_vid;		/* 外层 VLAN */
+	uint16_t inner_vid;		/* 内层 VLAN（QinQ） */
+	uint32_t mtu;			/* L3 MTU */
+	bool admin_up;
+};
+
+/* SVI 信息（vpp_sdk_svi_get 填充）。 */
+struct vpp_sdk_svi_info {
+	uint16_t vlan;			/* SVI VLAN */
+	uint32_t bvi_sw_if_index;	/* BVI 接口索引 */
+	uint32_t bd_id;			/* 所属 BD（== vlan） */
+	bool bvi_in_bd;			/* BVI 角色是否已加入 BD */
+	uint32_t mtu;
+	bool admin_up;
+	bool link_up;
+	uint32_t ip4_table;		/* IPv4 VRF 表 */
+	uint32_t ip6_table;		/* IPv6 VRF 表 */
+};
+
+/* 回调：每个 port 一条；返回 false 时 SDK 停止遍历。 */
+typedef bool (*vpp_sdk_port_cb_t)(const struct vpp_sdk_port_info *info,
+				  void *arg);
+/* 回调：每个 subif 一条；返回 false 时 SDK 停止遍历。 */
+typedef bool (*vpp_sdk_subif_cb_t)(const struct vpp_sdk_subif_info *info,
+				   void *arg);
+/* 回调：每个 SVI 地址一条；addr 为 "a.b.c.d/len" 文本。 */
+typedef void (*vpp_sdk_addr_cb_t)(uint16_t vlan, const char *addr,
+				  void *arg);
+
+/* ---------------- port ---------------- */
+
+/**
+ * 创建 af_packet host-interface（若已存在则复用）。
+ *
+ * 内部发送 af_packet_create_v3：
+ *   - mode = ETHERNET；
+ *   - host_if_name = Linux 名；VPP 侧命名为 host-<linux>；
+ *   - 创建后接口默认 admin down，需要再调用 vpp_sdk_port_set_admin()。
+ *
+ * @param linux_name Linux 接口名，例如 "to-h9"；
+ * @param sw_if_index 非 NULL 时返回创建的接口索引。
+ * @return 0 成功；-EINVAL/-ENODEV/-ENOSYS/VPP retval。
+ */
+int vpp_sdk_port_create(const char *linux_name, uint32_t *sw_if_index);
+
+/**
+ * 删除 af_packet host-interface。
+ *
+ * 前提：该口已无子接口、不在任何 BD 中，否则 VPP 返回错误。
+ * 不存在时视为成功。
+ *
+ * @return 0 / -ENODEV / VPP retval。
+ */
+int vpp_sdk_port_delete(const char *linux_name);
+
+/**
+ * 设置端口管理态（sw_interface_set_flags，只写 ADMIN_UP）。
+ * @param up true=up，false=down。
+ */
+int vpp_sdk_port_set_admin(const char *linux_name, bool up);
+
+/**
+ * 设置端口 L3 MTU（L3/IP4/IP6/MPLS 同值）。
+ * @param mtu 1500..9000，0 或超范围返回 -EINVAL。
+ */
+int vpp_sdk_port_set_mtu(const char *linux_name, uint32_t mtu);
+
+/**
+ * 使能/去使能端口上的 IPv4/IPv6 转发（sw_interface_ip4/6_enable_disable）。
+ * IPv6 地址、ND 都要先 enable。
+ */
+int vpp_sdk_port_enable_ip(const char *linux_name, bool ipv6, bool enable);
+
+/**
+ * 查询端口信息（基于 sw_interface_dump）。
+ * @param ifname Linux 名或 VPP 名；
+ * @return 0 / -ENODEV / -EINVAL / -ENOENT。
+ */
+int vpp_sdk_port_get(const char *ifname, struct vpp_sdk_port_info *out);
+
+/**
+ * 遍历所有已映射端口。cb 返回 false 时提前结束。
+ * @return 遍历的端口数；负数为错误。
+ */
+int vpp_sdk_port_dump(vpp_sdk_port_cb_t cb, void *arg);
+
+/**
+ * 取端口 sw_if_index；0 表示未映射。
+ *
+ * 与 vpp_sdk_port_mapped() 的区别：本函数直接返回索引，便于
+ * 子接口/SVI 内部链路使用。
+ */
+uint32_t vpp_sdk_port_sw_if_index(const char *ifname);
+
+/* ---------------- subif ---------------- */
+
+/**
+ * 创建（或复用）VLAN 子接口。
+ *
+ * 内部发送 create_subif：
+ *   - sw_if_index = 父口索引；
+ *   - sub_id      = 子接口编号；
+ *   - sub_if_flags= ONE_TAG|EXACT_MATCH 或 TWO_TAG|EXACT_MATCH；
+ *   - outer/inner_vlan_id 按 tag_mode 填充。
+ * 创建后自动下发 MTU（父口 MTU）和 ADMIN_UP，避免 VPP 默认 0/ down。
+ *
+ * @param parent_name 父口 Linux 名；
+ * @param sub_id 子接口编号（建议等于 VLAN）；
+ * @param tag_mode enum vpp_sdk_subif_tag_mode；
+ * @param outer_vid 外层 VLAN（1..4094）；
+ * @param inner_vid 内层 VLAN（TWO_TAG 时有效，否则传 0）；
+ * @param sw_if_index 返回子接口索引，可为 NULL。
+ * @return 0 / -EINVAL / -ENODEV / -ENOSYS / VPP retval。
+ */
+int vpp_sdk_subif_create(const char *parent_name, uint32_t sub_id,
+			 uint8_t tag_mode, uint16_t outer_vid,
+			 uint16_t inner_vid, uint32_t *sw_if_index);
+
+/**
+ * 删除子接口（delete_subif，参数是子接口索引）。
+ * 不存在时视为成功。
+ */
+int vpp_sdk_subif_delete(const char *parent_name, uint32_t sub_id);
+
+/**
+ * 查询子接口信息。
+ * @return 0 / -ENOENT / -ENODEV。
+ */
+int vpp_sdk_subif_get(const char *parent_name, uint32_t sub_id,
+		      struct vpp_sdk_subif_info *out);
+
+/**
+ * 按 (父口, sub_id, 外/内 VLAN) 反查子接口索引。
+ * 父口传 NULL 表示不限。
+ */
+int vpp_sdk_subif_lookup(const char *parent_name, uint32_t sub_id,
+			 uint16_t outer_vid, uint16_t inner_vid,
+			 uint32_t *sw_if_index);
+
+/**
+ * 遍历子接口。parent_name 为 NULL 遍历全部。
+ * @return 遍历数量；负数为错误。
+ */
+int vpp_sdk_subif_dump(const char *parent_name, vpp_sdk_subif_cb_t cb,
+		       void *arg);
+
+/**
+ * 设置子接口 MTU（VPP 新建子接口 MTU 为 0，必须显式设置）。
+ */
+int vpp_sdk_subif_set_mtu(uint32_t sw_if_index, uint32_t mtu);
+
+/** 设置子接口管理态。 */
+int vpp_sdk_subif_set_admin(uint32_t sw_if_index, bool up);
+
+/* ---------------- svi ---------------- */
+
+/**
+ * 创建（或复用）VLAN 三层接口。
+ *
+ * 步骤：
+ *   1) bridge_domain_add_del_v2(is_add=true, bd_id=vlan)；
+ *   2) bvi_create 生成 BVI；
+ *   3) sw_interface_set_l2_bridge(bvi, bd_id=vlan, port_type=BVI)。
+ *
+ * @param vlan 1..4094；
+ * @param bvi_sw_if_index 返回 BVI 索引。
+ * @return 0 / -EINVAL / -ENODEV / -ENOSYS / VPP retval。
+ */
+int vpp_sdk_svi_create(uint16_t vlan, uint32_t *bvi_sw_if_index);
+
+/**
+ * 删除 SVI。
+ *
+ * 顺序：删除该 BVI 的全部地址 → 移出 BD（BVI 角色）→ bvi_delete。
+ * 默认不删除 BD，BD 仍由 VLAN 模块管理。
+ */
+int vpp_sdk_svi_delete(uint16_t vlan);
+
+/**
+ * 查询 SVI 信息（BVI 索引、BD 归属、MTU、地址 VRF 等）。
+ */
+int vpp_sdk_svi_get(uint16_t vlan, struct vpp_sdk_svi_info *out);
+
+/**
+ * 给 SVI 添加地址（支持 IPv4/IPv6）。
+ *
+ * @param vlan SVI VLAN；
+ * @param addr 文本地址，如 "10.0.0.1/24" 或 "2001:db8::1/64"。
+ * @return 0；重复地址视为成功；-EINVAL 格式错误。
+ */
+int vpp_sdk_svi_add_addr(uint16_t vlan, const char *addr);
+
+/** 删除 SVI 上一个地址。 */
+int vpp_sdk_svi_del_addr(uint16_t vlan, const char *addr);
+
+/**
+ * 删除 SVI 全部地址（sw_interface_add_del_address del_all=true）。
+ */
+int vpp_sdk_svi_del_all_addr(uint16_t vlan);
+
+/**
+ * 设置 SVI 的 VRF 表（sw_interface_set_table）。
+ * @param ipv6 false=IPv4，true=IPv6。
+ */
+int vpp_sdk_svi_set_table(uint16_t vlan, bool ipv6, uint32_t vrf_id);
+
+/** 查询 SVI 的 VRF 表（sw_interface_get_table）。 */
+int vpp_sdk_svi_get_table(uint16_t vlan, bool ipv6, uint32_t *vrf_id);
+
+/** 设置 SVI MTU。 */
+int vpp_sdk_svi_set_mtu(uint16_t vlan, uint32_t mtu);
+
+/** 设置 SVI 管理态（BVI 只有 ADMIN_UP 可控）。 */
+int vpp_sdk_svi_set_admin(uint16_t vlan, bool up);
+
+/**
+ * 设置/取消 SVI 去编号（sw_interface_set_unnumbered）。
+ * @param peer_vlan 借用哪个 SVI 的地址。
+ */
+int vpp_sdk_svi_set_unnumbered(uint16_t vlan, uint16_t peer_vlan,
+			       bool enable);
+
+/**
+ * 遍历 SVI 地址（ip_address_dump）。
+ *
+ * @param vlan SVI VLAN；
+ * @param cb 每个地址回调一次，addr 为 "a.b.c.d/len" 文本；
+ * @param arg 回调私有参数。
+ * @return 地址数量；负数为错误。
+ */
+int vpp_sdk_svi_dump_addr(uint16_t vlan, vpp_sdk_addr_cb_t cb, void *arg);
+
 /* 某攻击是否受当前插件支持（一期 ICMP_AMP_LIMIT 为 false）。 */
 bool vpp_sdk_laguard_attack_supported(int attack);
 

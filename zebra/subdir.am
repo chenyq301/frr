@@ -139,6 +139,8 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_switch_vlan.c \
 	zebra/zebra_switch_hal.c \
 	zebra/zebra_switch_show.c \
+	zebra/zebra_switch_cli.c \
+	zebra/zebra_switch_port_cli.c \
 	zebra/zebra_mirror.c \
 	zebra/zebra_mirror_show.c \
 	zebra/zebra_mirror_hal.c \
@@ -162,6 +164,7 @@ zebra_zebra_SOURCES = \
 	hsl/hsl_vlan.c \
 	hsai/hsai.c \
 	hsai/hsai_vpp_vlan.c \
+	hsai/hsai_vpp_if.c \
 	hsl/hsl_mirror.c \
 	hsl/hsl_laguard.c \
 	hsl/hsl_route.c \
@@ -200,6 +203,8 @@ clippy_scan += \
 	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_switch_laguard_cli.c \
 	zebra/zebra_arp.c \
+	zebra/zebra_hal_if.c \
+	zebra/zebra_switch_port_cli.c \
 	# end
 
 nobase_pkginclude_HEADERS += \
@@ -259,6 +264,8 @@ nobase_pkginclude_HEADERS += \
 	hsl/hsl_vlan.h \
 	hsai/hsai.h \
 	hsai/hsai_log.h \
+	hsai/hsai_if.h \
+	hsai/hsai_vpp_if.h \
 	hsai/hsai_vpp_vlan.h \
 	hsl/hsl_mirror.h \
 	hsl/hsl_laguard.h \

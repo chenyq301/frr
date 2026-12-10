@@ -33,6 +33,8 @@
  * 具体后端（VPP/CTC）在 hsai/ 内部选择。
  */
 #include "hsai/hsai.h"
+/* 接口模块（port / SVI）的 HSAI 边界定义。 */
+#include "hsai/hsai_if.h"
 
 #ifdef HSL_USE_REAL_CTC
 /*
@@ -238,21 +240,37 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 		"HSAI-API hsai_svi_create vlan=%u ifindex=%u name=%s", vlan,
 		ifindex, ifname ? ifname : "-");
 
-#ifdef HSL_USE_REAL_HSAI
-	ret = hsai_svi_create(vlan, ifindex, l3if_id, gport);
-	if (ret < 0) {
+	/*
+	 * 走 HSAI 接口模块（hsai_if_svi_create）。
+	 *
+	 * 后端行为（VPP）：
+	 *   - 幂等创建 bridge domain；
+	 *   - bvi_create 生成 BVI；
+	 *   - BVI 以 BVI 角色加入 BD；
+	 *   - 返回 BVI 的 sw_if_index 作为 gport。
+	 *
+	 * 返回值映射：
+	 *   OK      -> HSL_OK
+	 *   NOTSUP  -> HSL_ERR_NOTSUP（VPP 不可用/端口未映射，由 zebra 回退）
+	 *   INVALID -> HSL_ERR_INVAL
+	 *   其他    -> HSL_ERR_SDK
+	 */
+	ret = hsai_if_svi_create(vlan, ifindex, ifname, gport, l3if_id);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		break;
+	case HSAI_STATUS_NOTSUP:
+		HSL_HSAI_LOG(HSL_DBG_IF,
+			"hsai_if_svi_create vlan=%u: backend not available",
+			vlan);
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
 		HSL_HSAI_LOG(HSL_DBG_ERROR,
-			"HSAI hsai_svi_create vlan=%u failed: %d", vlan, ret);
+			"hsai_if_svi_create vlan=%u failed: %d", vlan, ret);
 		return HSL_ERR_SDK;
 	}
-#else
-	ret = hsai_done("hsai_svi_create", 0);
-	if (ret)
-		return HSL_ERR_SDK;
-
-	*l3if_id = (uint16_t)(0x100 + vlan);
-	*gport = (uint32_t)(0x1000 + vlan);
-#endif
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
 		"HSAI-API hsai_svi_create returned vlan=%u gport=%u l3if=%u",
 		vlan, *gport, *l3if_id);
@@ -265,19 +283,21 @@ int hsl_sdk_ctc_if_svi_delete(uint16_t vlan)
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
 		"HSAI-API hsai_svi_delete vlan=%u", vlan);
-#ifdef HSL_USE_REAL_HSAI
-	ret = hsai_svi_delete(vlan);
-	if (ret < 0 && ret != HSAI_E_NOT_EXIST) {
+	/* 走 HSAI 接口模块：先清地址、移出 BD，再删 BVI。 */
+	ret = hsai_if_svi_delete(vlan);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOT_EXIST:
+		/* 幂等：SVI 已不存在。 */
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
 		HSL_HSAI_LOG(HSL_DBG_ERROR,
-			"HSAI hsai_svi_delete vlan=%u failed: %d", vlan, ret);
+			"hsai_if_svi_delete vlan=%u failed: %d", vlan, ret);
 		return HSL_ERR_SDK;
 	}
-#else
-	ret = hsai_done("hsai_svi_delete", 0);
-	if (ret)
-		return HSL_ERR_SDK;
-#endif
-	return HSL_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -3001,4 +3021,64 @@ int hsl_sdk_ctc_laguard_attack_stats(uint64_t *out)
 	if (rv == HSAI_LAGUARD_ERR_NOTSUP)
 		return HSL_ERR_NOTSUP;
 	return rv == HSAI_LAGUARD_OK ? HSL_OK : HSL_ERR_SDK;
+}
+
+/* -------------------------------------------------------------------------
+ * Port properties boundary（端口管理态 / MTU）
+ *
+ * 调用链：
+ *   zebra switchport / CLI -> hsl_port_*（本段）
+ *     -> hsai_if_port_*（HSAI 接口模块）
+ *       -> hsai_vpp_if_*（VPP 后端 -> vpp_sdk_port_*）
+ *
+ * 语义：
+ *   - 端口必须是物理端口（已在 port-mapping 中），SVI 的管理态走
+ *     hsl_sdk_ctc_if_svi_*；
+ *   - NOTSUP 表示后端不可用或端口未映射，由调用方决定是否回退 Linux。
+ * ------------------------------------------------------------------------- */
+
+int hsl_sdk_ctc_port_set_admin(uint32_t ifindex, bool up)
+{
+	int ret;
+
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI-API hsai_if_port_set_admin ifindex=%u up=%d", ifindex,
+		up);
+	ret = hsai_if_port_set_admin(ifindex, up);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		HSL_HSAI_LOG(HSL_DBG_ERROR,
+			"hsai_if_port_set_admin ifindex=%u failed: %d",
+			ifindex, ret);
+		return HSL_ERR_SDK;
+	}
+}
+
+int hsl_sdk_ctc_port_set_mtu(uint32_t ifindex, uint32_t mtu)
+{
+	int ret;
+
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI-API hsai_if_port_set_mtu ifindex=%u mtu=%u", ifindex,
+		mtu);
+	ret = hsai_if_port_set_mtu(ifindex, mtu);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		HSL_HSAI_LOG(HSL_DBG_ERROR,
+			"hsai_if_port_set_mtu ifindex=%u failed: %d",
+			ifindex, ret);
+		return HSL_ERR_SDK;
+	}
 }

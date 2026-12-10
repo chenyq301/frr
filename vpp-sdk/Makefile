@@ -21,7 +21,11 @@ CC       ?= cc
 # -Wall/-Wextra：保持与 VPP/FRR 代码相近的告警级别；
 # -Wno-unused-parameter：vapi 回调里有未使用的 ctx/is_last 参数。
 CFLAGS   ?= -O2 -g -fPIC -Wall -Wextra -Wno-unused-parameter -pthread
-INCLUDES  = -Iinclude -I$(VPP_ROOT)/include
+# VPP_API_INCLUDE：VPP 生成的 vapi 头目录。
+#   安装树里通常有 include/vapi；若安装树不完整，用 CMakeFiles/vpp-api。
+#   两者必须与目标 VPP 二进制同版本（26.10），不要混用 24.04 归档。
+VPP_API_INCLUDE ?= $(VPP_ROOT)/include
+INCLUDES  = -Iinclude -I$(VPP_ROOT)/include -I$(VPP_API_INCLUDE)
 
 # 运行时 rpath：默认测试容器的 VPP 安装路径；打包时可用
 # VPP_LIB_DIR=/usr/lib/x86_64-linux-gnu 覆盖，避免写死 /opt/vpp。
@@ -42,7 +46,7 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 LDLIBS    = -lvapiclient -lvppinfra
 
 SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
-       src/vpp_sdk_portmap.c
+       src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
 
@@ -54,6 +58,7 @@ TEST_VLAN = tests/test_vlan_mock
 TEST_LAGUARD = tests/test_laguard_mock
 TEST_DDOSGUARD = tests/test_ddosguard_mock
 TEST_PORTMAP = tests/test_portmap
+TEST_IF_LIVE = tests/test_if_live
 TEST_SCANGUARD = tests/test_scanguard_mock
 
 all: $(LIB)
@@ -113,6 +118,14 @@ $(TEST_SCANGUARD): tests/test_scanguard_mock.c tests/mock_scanguard.c \
 		tests/test_scanguard_mock.c tests/mock_scanguard.c \
 		src/vpp_sdk_scanguard.c src/vpp_sdk_util.c
 
+# if 模块 live 测试：链接真实 libvppsdk，需要 VPP 运行时（不参加 make test）。
+$(TEST_IF_LIVE): tests/test_if_live.c $(LIB) include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_if_live.c \
+		-L. -L$(VPP_LIB_DIR) \
+		-Wl,--allow-shlib-undefined \
+		-Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR) \
+		-lvppsdk -lvapiclient -lvlibapi -lsvm -lvppinfra
+
 test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
 	./$(TEST_UTIL)
 	./$(TEST_VLAN)
@@ -123,6 +136,6 @@ test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD
 
 clean:
 	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) \
-		$(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
+		$(TEST_PORTMAP) $(TEST_IF_LIVE) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
 
 .PHONY: all clean test
