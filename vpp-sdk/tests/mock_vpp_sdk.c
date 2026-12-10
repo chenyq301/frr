@@ -498,3 +498,130 @@ void mock_lag_setup_ports(void)
 		vpp_sdk.ports[i].sw_if_index = (uint32_t)i;
 	}
 }
+
+int mock_dd_calls = 0;
+
+/* ---------------- ddosguard 薄封装桩（供 test_ddosguard_mock 使用） ---------------- */
+int vpp_sdk_ddosguard_api_if_set(uint32_t sw_if_index, int enabled,
+				 int block_allowed)
+{
+	mock_dd_calls++;
+	(void) sw_if_index; (void) enabled; (void) block_allowed;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_if_get(uint32_t sw_if_index,
+				 struct vpp_sdk_ddosguard_if *out)
+{
+	mock_dd_calls++;
+	(void) sw_if_index;
+	if (out)
+		memset(out, 0, sizeof(*out));
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_attack_set(
+	const struct vpp_sdk_ddosguard_attack *cfg)
+{
+	mock_dd_calls++;
+	(void) cfg;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_attack_get(int attack,
+				     struct vpp_sdk_ddosguard_attack *out)
+{
+	mock_dd_calls++;
+	(void) attack;
+	if (out)
+		memset(out, 0, sizeof(*out));
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_attack_dump(vpp_sdk_ddosguard_attack_cb_t cb,
+				      void *arg)
+{
+	mock_dd_calls++;
+	(void) cb; (void) arg;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_victim_add_del(int is_add, uint8_t af, uint8_t plen,
+					 uint32_t fib, const uint8_t addr[16])
+{
+	mock_dd_calls++;
+	(void) is_add; (void) af; (void) plen; (void) fib; (void) addr;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_prefix_add_del(int is_add, int kind, uint8_t af,
+					 uint8_t plen, uint32_t fib,
+					 const uint8_t addr[16])
+{
+	mock_dd_calls++;
+	(void) is_add; (void) kind; (void) af; (void) plen; (void) fib;
+	(void) addr;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_block_add_del(int is_add, uint8_t af, uint8_t plen,
+					uint32_t fib, uint32_t timeout_s,
+					int manual, const uint8_t addr[16])
+{
+	mock_dd_calls++;
+	(void) is_add; (void) af; (void) plen; (void) fib; (void) timeout_s;
+	(void) manual; (void) addr;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_block_dump(vpp_sdk_ddosguard_block_cb_t cb,
+				     void *arg)
+{
+	mock_dd_calls++;
+	(void) cb; (void) arg;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_global_set(
+	const struct vpp_sdk_ddosguard_global *g)
+{
+	mock_dd_calls++;
+	(void) g;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_global_get(struct vpp_sdk_ddosguard_global *g)
+{
+	mock_dd_calls++;
+	if (g)
+		memset(g, 0, sizeof(*g));
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_stats_dump(struct vpp_sdk_ddosguard_stats *stats,
+				     size_t *n)
+{
+	mock_dd_calls++;
+	(void) stats;
+	if (n)
+		*n = 0;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_api_want_alert(bool enable)
+{
+	mock_dd_calls++;
+	(void) enable;
+	return 0;
+}
+
+int vpp_sdk_ddosguard_dispatch(uint32_t timeout_ms)
+{
+	(void) timeout_ms;
+	return 0;
+}
+
+__attribute__((weak)) int vpp_sdk_ddosguard_reconcile(void)
+{
+	return 0;
+}

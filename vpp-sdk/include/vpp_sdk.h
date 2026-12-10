@@ -476,6 +476,355 @@ int vpp_sdk_laguard_action_classify(uint16_t actions);
 /* 最近一次错误字符串（内部静态缓冲区，不需要释放）。 */
 const char *vpp_sdk_last_error(void);
 
+/* ==================================================================
+ * DdosGuard（抗 DoS/DDoS）
+ *
+ * 对应 VPP 插件：src/plugins/ddosguard。公共头不含任何 vapi 类型。
+ * 使用顺序：vpp_sdk_init() -> available() -> global_set(enforce=off)
+ *   -> if_set() -> victim_add() -> attack_set() -> alert_register()/poll()。
+ * ================================================================== */
+
+/* 检测点：取值与 ddosguard.api 的 ddosguard_attack 一致 */
+#define VPP_SDK_DDOSGUARD_ATTACK_SYN_FLOOD_DST	  0
+#define VPP_SDK_DDOSGUARD_ATTACK_UDP_FLOOD_DST	  1
+#define VPP_SDK_DDOSGUARD_ATTACK_ICMP_FLOOD_DST	  2
+#define VPP_SDK_DDOSGUARD_ATTACK_TCP_FLAGS_FLOOD_DST 3
+#define VPP_SDK_DDOSGUARD_ATTACK_AMPLIFY_RESP_FLOOD 4
+#define VPP_SDK_DDOSGUARD_ATTACK_SRC_FLOOD	  5
+#define VPP_SDK_DDOSGUARD_ATTACK_CONN_RATE_SRC	  6
+#define VPP_SDK_DDOSGUARD_ATTACK_UDP_PORT_FLOOD_DST 7
+#define VPP_SDK_DDOSGUARD_ATTACK_MIXED_FLOOD_DST   8
+#define VPP_SDK_DDOSGUARD_ATTACK_FRAG_FLOOD_DST	  9
+#define VPP_SDK_DDOSGUARD_ATTACK_IP_PROTO_FLOOD_DST 10
+#define VPP_SDK_DDOSGUARD_ATTACK_MAX		  11
+
+/* 动作位：与 ddosguard.api 一致 */
+#define VPP_SDK_DDOSGUARD_ACTION_NONE	   0x00u
+#define VPP_SDK_DDOSGUARD_ACTION_ALERT	   0x01u
+#define VPP_SDK_DDOSGUARD_ACTION_DROP	   0x02u
+#define VPP_SDK_DDOSGUARD_ACTION_BLOCK	   0x04u
+#define VPP_SDK_DDOSGUARD_ACTION_LIMIT	   0x08u
+#define VPP_SDK_DDOSGUARD_ACTION_COPY_TO_CPU 0x10u
+#define VPP_SDK_DDOSGUARD_ACTION_ALL	   0x1fu
+#define VPP_SDK_DDOSGUARD_ACTION_DISPOSITION				 \
+  (VPP_SDK_DDOSGUARD_ACTION_DROP | VPP_SDK_DDOSGUARD_ACTION_BLOCK |	 \
+   VPP_SDK_DDOSGUARD_ACTION_LIMIT | VPP_SDK_DDOSGUARD_ACTION_COPY_TO_CPU)
+
+/* enforce 三态 */
+#define VPP_SDK_DDOSGUARD_ENFORCE_OFF	   0
+#define VPP_SDK_DDOSGUARD_ENFORCE_MANUAL   1
+#define VPP_SDK_DDOSGUARD_ENFORCE_FULL	   2
+
+/* 前缀类别 */
+#define VPP_SDK_DDOSGUARD_KIND_WHITELIST_SRC 0
+#define VPP_SDK_DDOSGUARD_KIND_PROTECTED_SRC 1
+#define VPP_SDK_DDOSGUARD_KIND_EXCLUDE_DST   2
+#define VPP_SDK_DDOSGUARD_KIND_SERVICE_SRC   3
+
+struct vpp_sdk_ddosguard_attack {
+	uint8_t attack;
+	uint8_t enabled;
+	uint8_t actions;
+	uint8_t pad;
+	uint32_t threshold_pps;
+	uint32_t window_ms;
+	uint32_t block_time_s;
+};
+
+struct vpp_sdk_ddosguard_if {
+	uint32_t sw_if_index;
+	uint8_t enabled;
+	uint8_t block_allowed;
+};
+
+struct vpp_sdk_ddosguard_global {
+	uint8_t enforce;
+	uint32_t alert_rate_per_s;
+	uint32_t max_blocks;
+	uint32_t limit_pps_src;
+	uint32_t limit_pps_victim;
+	uint32_t rule_ttl_s;
+	uint32_t copy_pps;
+};
+
+struct vpp_sdk_ddosguard_block {
+	uint32_t fib_index;
+	uint8_t af;
+	uint8_t plen;
+	uint8_t manual;
+	uint8_t pad;
+	uint8_t addr[16];
+	uint32_t attack_id;
+	uint32_t expire_s;
+	uint64_t blocked;
+};
+
+struct vpp_sdk_ddosguard_stats {
+	uint8_t attack;
+	uint64_t hits;
+	uint64_t dropped;
+	uint64_t limited;
+	uint64_t blocked;
+	uint64_t alerted;
+	uint64_t alert_dropped;
+};
+
+struct vpp_sdk_ddosguard_alert {
+	uint32_t sw_if_index;
+	uint8_t attack;
+	uint8_t actions;
+	uint8_t proto;
+	uint8_t pad;
+	uint32_t fib_index;
+	uint8_t victim[16];
+	uint8_t src[16];
+	uint32_t rate_pps;
+	uint64_t ts_ms;
+};
+
+typedef void (*vpp_sdk_ddosguard_alert_cb_t)(
+	const struct vpp_sdk_ddosguard_alert *ev, void *arg);
+typedef void (*vpp_sdk_ddosguard_attack_cb_t)(
+	const struct vpp_sdk_ddosguard_attack *cfg, void *arg);
+typedef void (*vpp_sdk_ddosguard_block_cb_t)(
+	const struct vpp_sdk_ddosguard_block *b, void *arg);
+
+/* 能力 */
+bool vpp_sdk_ddosguard_available(void);
+
+/* 接口 */
+int vpp_sdk_ddosguard_if_set(const char *ifname, uint32_t sw_if_index,
+			     int enabled, int block_allowed);
+int vpp_sdk_ddosguard_if_get(const char *ifname, uint32_t sw_if_index,
+			     struct vpp_sdk_ddosguard_if *out);
+
+/* 检测点配置 */
+int vpp_sdk_ddosguard_attack_set(int attack,
+				 const struct vpp_sdk_ddosguard_attack *cfg);
+int vpp_sdk_ddosguard_attack_get(int attack,
+				 struct vpp_sdk_ddosguard_attack *out);
+int vpp_sdk_ddosguard_attack_dump(vpp_sdk_ddosguard_attack_cb_t cb,
+				  void *arg);
+
+/* victim：prefix 形如 "10.0.0.1/32" 或 "2001:db8::1/128" */
+int vpp_sdk_ddosguard_victim_add(const char *prefix, uint32_t table_id);
+int vpp_sdk_ddosguard_victim_del(const char *prefix, uint32_t table_id);
+
+/* 前缀类：whitelist_src / protected_src / exclude_dst / service_src */
+int vpp_sdk_ddosguard_prefix_add(int kind, const char *prefix,
+				 uint32_t table_id);
+int vpp_sdk_ddosguard_prefix_del(int kind, const char *prefix,
+				 uint32_t table_id);
+
+/* 人工封禁 */
+int vpp_sdk_ddosguard_block_add(const char *addr, uint32_t table_id,
+				uint32_t timeout_s, int manual);
+int vpp_sdk_ddosguard_block_del(const char *addr, uint32_t table_id);
+int vpp_sdk_ddosguard_block_dump(vpp_sdk_ddosguard_block_cb_t cb, void *arg);
+
+/* 全局 / 统计 / 告警 */
+int vpp_sdk_ddosguard_global_set(const struct vpp_sdk_ddosguard_global *g);
+int vpp_sdk_ddosguard_global_get(struct vpp_sdk_ddosguard_global *g);
+int vpp_sdk_ddosguard_stats_get(struct vpp_sdk_ddosguard_stats *stats,
+				size_t *n);
+int vpp_sdk_ddosguard_alert_register(vpp_sdk_ddosguard_alert_cb_t cb,
+				     void *arg);
+int vpp_sdk_ddosguard_poll(uint32_t timeout_ms);
+
+/* 工具 */
+const char *vpp_sdk_ddosguard_attack_name(int attack);
+int vpp_sdk_ddosguard_attack_from_name(const char *name);
+int vpp_sdk_ddosguard_action_classify(uint8_t actions);
+
+/* ---------------- scanguard：扫描探测防护（对应 VPP 插件 scanguard） ---------------- */
+
+/* 检测点（与插件枚举、SG_ATTACK_* 逐值一致；追加式演进） */
+enum vpp_sdk_scanguard_attack {
+	VPP_SDK_SG_H_ADDR_TCP = 0,	/* S01 */
+	VPP_SDK_SG_H_ADDR_UDP,		/* S02 */
+	VPP_SDK_SG_H_ADDR_ICMP,		/* S03 */
+	VPP_SDK_SG_V_PORT_TCP,		/* S04 */
+	VPP_SDK_SG_V_PORT_UDP,		/* S05 */
+	VPP_SDK_SG_PROTO_SCAN,		/* S06 */
+	VPP_SDK_SG_TCP_NULL,		/* S07 */
+	VPP_SDK_SG_TCP_FIN,		/* S08 */
+	VPP_SDK_SG_TCP_XMAS,		/* S09 */
+	VPP_SDK_SG_TCP_SYNFIN,		/* S10 */
+	VPP_SDK_SG_TCP_SYNRST,		/* S11 */
+	VPP_SDK_SG_TCP_MAIMON,		/* S12 */
+	VPP_SDK_SG_TCP_ACK_UNSOL,	/* S13（P2） */
+	VPP_SDK_SG_TCP_BAD_HDR,		/* S14 */
+	VPP_SDK_SG_HALFOPEN_RST,	/* S15（P2） */
+	VPP_SDK_SG_CLOSED_FB,		/* S16（P2） */
+	VPP_SDK_SG_SLOW_H_ADDR,		/* S17（P2） */
+	VPP_SDK_SG_SLOW_V_PORT,		/* S18（P2） */
+	VPP_SDK_SG_SYN_FLOOD_DST,	/* S19 */
+	VPP_SDK_SG_ATTACK_MAX,
+};
+
+/* 动作位（与插件 SG_ACTION_* 一致） */
+#define VPP_SDK_SG_ACTION_NONE		0x00
+#define VPP_SDK_SG_ACTION_ALERT		0x01
+#define VPP_SDK_SG_ACTION_DROP		0x02
+#define VPP_SDK_SG_ACTION_BLOCK		0x04
+#define VPP_SDK_SG_ACTION_LIMIT		0x08
+#define VPP_SDK_SG_ACTION_COPY		0x10
+
+/* enforce 三态（U6）：取值即插件 u8 编码 */
+enum vpp_sdk_scanguard_enforce {
+	VPP_SDK_SG_ENFORCE_OFF = 0,
+	VPP_SDK_SG_ENFORCE_MANUAL = 1,
+	VPP_SDK_SG_ENFORCE_FULL = 2,
+};
+
+/* 前缀类别 */
+enum vpp_sdk_scanguard_kind {
+	VPP_SDK_SG_KIND_WHITELIST_SRC = 0,
+	VPP_SDK_SG_KIND_PROTECTED,
+	VPP_SDK_SG_KIND_EXCLUDE_DST,
+	VPP_SDK_SG_KIND_SERVICE_SRC,
+};
+
+/* 地址/前缀（中性表示，不用字符串） */
+struct vpp_sdk_scanguard_addr {
+	uint8_t af;		/* 4 或 6 */
+	uint8_t len;		/* 前缀长度；封禁时必须为主机长度 32/128 */
+	uint8_t addr[16];	/* v4 使用前 4 字节，其余置 0 */
+	uint32_t table_id;	/* VRF/FIB 表 ID，0 为默认 */
+};
+
+/* 单个（接口, 检测点）配置：全量字段 */
+struct vpp_sdk_scanguard_attack_cfg {
+	uint8_t enabled;
+	uint8_t actions;	/* VPP_SDK_SG_ACTION_* 位图 */
+	uint32_t threshold;	/* 去重集合容量或命中数，必须 >= 1 */
+	uint32_t window_ms;
+	uint32_t block_time_s;
+};
+
+/* 接口级属性 */
+struct vpp_sdk_scanguard_if_cfg {
+	uint8_t block_allowed;	/* 运维声明：入向已做源验证（urpf strict） */
+	struct vpp_sdk_scanguard_attack_cfg attacks[VPP_SDK_SG_ATTACK_MAX];
+};
+
+/* 全局参数 */
+struct vpp_sdk_scanguard_global {
+	enum vpp_sdk_scanguard_enforce enforce;
+	uint32_t limit_pps;
+	uint32_t alert_rate_per_s;
+	uint32_t max_blocks;
+};
+
+/* 统计（只读快照；差值由调用方计算，无清零） */
+struct vpp_sdk_scanguard_stats {
+	uint8_t enabled;
+	uint64_t hits, blocked, dropped, limited, copied, alerted, alert_dropped;
+};
+
+/* 封禁项（dump 结果） */
+struct vpp_sdk_scanguard_block {
+	struct vpp_sdk_scanguard_addr addr;
+	int attack;		/* VPP_SDK_SG_ATTACK_MAX 表示人工项 */
+	uint32_t sw_if_index;	/* 触发接口；人工项为 ~0 */
+	uint8_t manual;
+	uint8_t permanent;
+	uint32_t remaining_s;	/* 永久项为 0 */
+	uint64_t blocked;
+};
+
+/* 告警（事件） */
+struct vpp_sdk_scanguard_alert {
+	char ifname[64];	/* 由 sw_if_index 解析，解析失败为空串 */
+	uint32_t sw_if_index;
+	int attack;
+	int action;		/* 实际去向：见 VPP_SDK_SG_ACTION_* */
+	uint32_t table_id;
+	struct vpp_sdk_scanguard_addr src;
+	struct vpp_sdk_scanguard_addr dst;
+	uint8_t proto;
+	uint16_t dport;
+	uint32_t count;
+	uint64_t ts_ms;
+};
+
+/* 审计记录（SDK 同步回调；调用方落盘） */
+enum vpp_sdk_scanguard_audit_op {
+	VPP_SDK_SG_AUDIT_BLOCK_ADD = 1,
+	VPP_SDK_SG_AUDIT_BLOCK_DEL,
+	VPP_SDK_SG_AUDIT_BLOCK_CLEAR,
+	VPP_SDK_SG_AUDIT_ENFORCE,
+	VPP_SDK_SG_AUDIT_IF_BLOCK_ALLOWED,
+};
+struct vpp_sdk_scanguard_audit {
+	enum vpp_sdk_scanguard_audit_op op;
+	uint64_t ts_ms;
+	const char *reason;		/* 调用方提供；BLOCK_ADD/ENFORCE(full) 必填 */
+	const char *ifname;		/* 相关接口，可为 NULL */
+	struct vpp_sdk_scanguard_addr addr;	/* 相关地址（BLOCK_*） */
+	uint32_t timeout_s;
+	int permanent;
+	int old_value, new_value;	/* ENFORCE / IF_BLOCK_ALLOWED 的前后值 */
+};
+
+typedef void (*vpp_sdk_scanguard_attack_cb)(const char *ifname, int attack,
+	const struct vpp_sdk_scanguard_attack_cfg *cfg, void *arg);
+typedef void (*vpp_sdk_scanguard_prefix_cb)(enum vpp_sdk_scanguard_kind kind,
+	const struct vpp_sdk_scanguard_addr *p, void *arg);
+typedef void (*vpp_sdk_scanguard_block_cb)(const struct vpp_sdk_scanguard_block *b, void *arg);
+typedef void (*vpp_sdk_scanguard_stats_cb)(const char *ifname, int attack,
+	const struct vpp_sdk_scanguard_stats *s, void *arg);
+typedef void (*vpp_sdk_scanguard_alert_cb)(const struct vpp_sdk_scanguard_alert *a, void *arg);
+typedef void (*vpp_sdk_scanguard_audit_cb)(const struct vpp_sdk_scanguard_audit *a, void *arg);
+
+/* ---- 能力与生命周期 ---- */
+bool vpp_sdk_scanguard_available(void);
+bool vpp_sdk_scanguard_attack_supported(int attack);
+bool vpp_sdk_scanguard_feature(uint32_t feature_bit);
+
+/* ---- 接口级 ---- */
+int vpp_sdk_scanguard_if_set(const char *ifname, const struct vpp_sdk_scanguard_if_cfg *cfg);
+int vpp_sdk_scanguard_if_get(const char *ifname, struct vpp_sdk_scanguard_if_cfg *out);
+
+/* 单个检测点：全量替换；SDK 做读-改-写以外的全部语义校验 */
+int vpp_sdk_scanguard_attack_set(const char *ifname, int attack,
+				 const struct vpp_sdk_scanguard_attack_cfg *cfg);
+int vpp_sdk_scanguard_attack_get(const char *ifname, int attack,
+				 struct vpp_sdk_scanguard_attack_cfg *out);
+int vpp_sdk_scanguard_attack_dump(vpp_sdk_scanguard_attack_cb cb, void *arg);
+
+/* ---- 全局 ---- */
+int vpp_sdk_scanguard_global_set(const struct vpp_sdk_scanguard_global *g, const char *reason);
+int vpp_sdk_scanguard_global_get(struct vpp_sdk_scanguard_global *out);
+
+/* ---- 前缀类 ---- */
+int vpp_sdk_scanguard_prefix_add(enum vpp_sdk_scanguard_kind kind, const struct vpp_sdk_scanguard_addr *p);
+int vpp_sdk_scanguard_prefix_del(enum vpp_sdk_scanguard_kind kind, const struct vpp_sdk_scanguard_addr *p);
+int vpp_sdk_scanguard_prefix_dump(enum vpp_sdk_scanguard_kind kind, vpp_sdk_scanguard_prefix_cb cb, void *arg);
+
+/* ---- 人工封禁（仅人工；自动封禁不可经 SDK 写入） ---- */
+int vpp_sdk_scanguard_block_add(const struct vpp_sdk_scanguard_addr *addr,
+				uint32_t timeout_s, bool permanent, const char *reason);
+int vpp_sdk_scanguard_block_del(const struct vpp_sdk_scanguard_addr *addr, const char *reason);
+int vpp_sdk_scanguard_block_clear(const char *reason);
+int vpp_sdk_scanguard_block_dump(vpp_sdk_scanguard_block_cb cb, void *arg);
+
+/* ---- 统计（差值模型，无清零） ---- */
+int vpp_sdk_scanguard_stats_get(const char *ifname, int attack, struct vpp_sdk_scanguard_stats *out);
+int vpp_sdk_scanguard_stats_dump(vpp_sdk_scanguard_stats_cb cb, void *arg);
+
+/* ---- 告警与审计（用户 poll，SDK 不起线程） ---- */
+int vpp_sdk_scanguard_alert_register(vpp_sdk_scanguard_alert_cb cb, void *arg);
+int vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg);
+int vpp_sdk_scanguard_poll(uint32_t timeout_ms);
+uint64_t vpp_sdk_scanguard_alert_dropped(void);
+
+/* ---- 工具 ---- */
+const char *vpp_sdk_scanguard_attack_name(int attack);
+int vpp_sdk_scanguard_attack_from_name(const char *name);
+const char *vpp_sdk_scanguard_action_str(uint8_t actions, char *buf, size_t len);
+int vpp_sdk_scanguard_action_validate(int attack, uint8_t actions);
+
 #ifdef __cplusplus
 }
 #endif

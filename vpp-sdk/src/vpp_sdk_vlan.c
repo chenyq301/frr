@@ -826,6 +826,15 @@ int vpp_sdk_reconcile(void)
 			first = lag_rv;
 	}
 
+	/* ddosguard：沿用同一影子/reconcile 模型，enforce 最后设置。
+	 * 插件缺失返回 -ENOSYS，不阻断 VLAN/laguard。 */
+	{
+		int dd_rv = vpp_sdk_ddosguard_reconcile();
+
+		if (dd_rv && dd_rv != -ENOSYS && !first)
+			first = dd_rv;
+	}
+
 	for (int i = 0; i < vpp_sdk_desired.nports; i++) {
 		struct vpp_sdk_port_cfg *cfg = &vpp_sdk_desired.ports[i];
 		struct vpp_port *p;

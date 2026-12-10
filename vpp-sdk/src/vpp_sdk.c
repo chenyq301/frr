@@ -58,6 +58,7 @@
 #include <vapi/l2.api.vapi.h>
 #include <vapi/vpe.api.vapi.h>
 #include <vapi/laguard.api.vapi.h>
+#include <vapi/ddosguard.api.vapi.h>
 
 /*
  * VPP binary API 消息 ID 定义。
@@ -2034,6 +2035,9 @@ static int vpp_sdk_init_locked(const char *api_socket)
 	 */
 	vpp_sdk_laguard_caps_probe(vpp_sdk.ctx);
 
+	/* 可选能力：ddosguard（抗 DoS/DDoS）。插件缺失不阻断 VLAN。 */
+	vpp_sdk_ddosguard_caps_probe(vpp_sdk.ctx);
+
 	/* 建立端口映射；失败则清理连接。
 	 * 注意：vapi_disconnect/vapi_ctx_free 只释放客户端资源。 */
 	if (vpp_sdk_reload_ports() != 0) {
@@ -2205,6 +2209,8 @@ static void vpp_sdk_fini_locked(void)
 
 	/* 清理 laguard 连接级状态（caps/订阅），保留影子配置。 */
 	vpp_sdk_laguard_fini();
+	/* 清理 ddosguard 连接级状态（caps/订阅），保留影子配置。 */
+	vpp_sdk_ddosguard_fini();
 
 	/* 显式 fini 表示进程退出：清空期望配置，避免下次 init 误 reconcile。 */
 	vpp_sdk_desired_clear();
@@ -3180,4 +3186,629 @@ int vpp_sdk_laguard_api_want_alert(bool enable)
 		return VPP_SDK_ERR;
 	}
 	return vpp_sdk_wait(&call);
+}
+
+/* ==================================================================
+ * ddosguard：vapi 回调、薄封装与能力探测
+ *
+ * 每个 vapi 调用点均带中文五要素注释（功能/方向/字段/用法/注意）。
+ * 业务层见 src/vpp_sdk_ddosguard.c。
+ * ================================================================== */
+
+#define DD_SDK_RETVAL_CB(fn, payload_t)					 \
+static vapi_error_e fn(vapi_ctx_t ctx, void *arg, vapi_error_e rv,	 \
+		       bool is_last, payload_t *reply)			 \
+{									 \
+	struct vpp_call_ctx *call = arg;				 \
+	(void) ctx; (void) is_last;					 \
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR; \
+	call->done = true;						 \
+	return VAPI_OK;							 \
+}
+
+DD_SDK_RETVAL_CB(dd_if_set_cb, vapi_payload_ddosguard_if_set_reply)
+DD_SDK_RETVAL_CB(dd_attack_set_cb, vapi_payload_ddosguard_attack_set_reply)
+DD_SDK_RETVAL_CB(dd_victim_cb, vapi_payload_ddosguard_victim_add_del_reply)
+DD_SDK_RETVAL_CB(dd_prefix_cb, vapi_payload_ddosguard_prefix_add_del_reply)
+DD_SDK_RETVAL_CB(dd_block_cb, vapi_payload_ddosguard_block_add_del_reply)
+DD_SDK_RETVAL_CB(dd_global_set_cb, vapi_payload_ddosguard_global_set_reply)
+DD_SDK_RETVAL_CB(dd_want_alert_cb, vapi_payload_ddosguard_want_alert_reply)
+
+static vapi_error_e
+dd_if_get_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+	     vapi_payload_ddosguard_if_get_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+	(void) ctx; (void) is_last;
+	if (rv == VAPI_OK && reply) {
+		call->retval = reply->retval;
+		if (call->retval == 0 && call->arg)
+			((struct vpp_sdk_ddosguard_if *) call->arg)->enabled =
+				reply->enabled;
+	} else {
+		call->retval = VPP_SDK_ERR;
+	}
+	call->done = true;
+	return VAPI_OK;
+}
+
+static vapi_error_e
+dd_attack_get_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_ddosguard_attack_get_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+	(void) ctx; (void) is_last;
+	if (rv == VAPI_OK && reply) {
+		call->retval = reply->retval;
+		if (call->retval == 0 && call->arg) {
+			struct vpp_sdk_ddosguard_attack *c = call->arg;
+			c->attack = reply->attack;
+			c->enabled = reply->enabled;
+			c->actions = reply->actions;
+			c->threshold_pps = reply->threshold_pps;
+			c->window_ms = reply->window_ms;
+			c->block_time_s = reply->block_time_s;
+		}
+	} else {
+		call->retval = VPP_SDK_ERR;
+	}
+	call->done = true;
+	return VAPI_OK;
+}
+
+static vapi_error_e
+dd_global_get_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_ddosguard_global_get_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+	(void) ctx; (void) is_last;
+	if (rv == VAPI_OK && reply) {
+		call->retval = reply->retval;
+		if (call->retval == 0 && call->arg) {
+			struct vpp_sdk_ddosguard_global *g = call->arg;
+			g->enforce = reply->enforce;
+			g->alert_rate_per_s = reply->alert_rate_per_s;
+			g->max_blocks = reply->max_blocks;
+			g->limit_pps_src = reply->limit_pps_src;
+			g->limit_pps_victim = reply->limit_pps_victim;
+			g->rule_ttl_s = reply->rule_ttl_s;
+			g->copy_pps = reply->copy_pps;
+		}
+	} else {
+		call->retval = VPP_SDK_ERR;
+	}
+	call->done = true;
+	return VAPI_OK;
+}
+
+/* dump details 回调：最后一个 control_ping_reply 以 reply==NULL/is_last 到达 */
+static vapi_error_e
+dd_attack_dump_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		  vapi_payload_ddosguard_attack_details *reply)
+{
+	struct vpp_call_ctx *call = arg;
+	(void) ctx;
+	if (rv != VAPI_OK)
+		return VAPI_OK;
+	if (!reply) {
+		if (is_last)
+			call->done = true;
+		return VAPI_OK;
+	}
+	if (call->arg) {
+		struct vpp_sdk_ddosguard_attack c;
+		memset(&c, 0, sizeof(c));
+		c.attack = reply->attack;
+		c.enabled = reply->enabled;
+		c.actions = reply->actions;
+		c.threshold_pps = reply->threshold_pps;
+		c.window_ms = reply->window_ms;
+		c.block_time_s = reply->block_time_s;
+		((vpp_sdk_ddosguard_attack_cb_t) call->cb)(&c, call->cb_arg);
+	}
+	return VAPI_OK;
+}
+
+static vapi_error_e
+dd_block_dump_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_ddosguard_block_details *reply)
+{
+	struct vpp_call_ctx *call = arg;
+	(void) ctx;
+	if (rv != VAPI_OK)
+		return VAPI_OK;
+	if (!reply) {
+		if (is_last)
+			call->done = true;
+		return VAPI_OK;
+	}
+	if (call->arg) {
+		struct vpp_sdk_ddosguard_block b;
+		memset(&b, 0, sizeof(b));
+		b.af = reply->af;
+		b.plen = reply->plen;
+		b.manual = reply->manual;
+		b.fib_index = reply->fib_index;
+		b.attack_id = reply->attack_id;
+		b.expire_s = reply->expire_s;
+		b.blocked = reply->blocked;
+		memcpy(b.addr, reply->addr, sizeof(b.addr));
+		((vpp_sdk_ddosguard_block_cb_t) call->cb)(&b, call->cb_arg);
+	}
+	return VAPI_OK;
+}
+
+static vapi_error_e
+dd_stats_dump_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_ddosguard_stats_details *reply)
+{
+	struct vpp_call_ctx *call = arg;
+	(void) ctx;
+	if (rv != VAPI_OK)
+		return VAPI_OK;
+	if (!reply) {
+		if (is_last)
+			call->done = true;
+		return VAPI_OK;
+	}
+	if (call->arg) {
+		struct vpp_sdk_ddosguard_stats *s = call->arg;
+		size_t n = *(size_t *) call->cb_arg;
+		if (n < 11) {
+			s[n].attack = reply->attack;
+			s[n].hits = reply->hits;
+			s[n].dropped = reply->dropped;
+			s[n].limited = reply->limited;
+			s[n].blocked = reply->blocked;
+			s[n].alerted = reply->alerted;
+			s[n].alert_dropped = reply->alert_dropped;
+			*(size_t *) call->cb_arg = n + 1;
+		}
+	}
+	return VAPI_OK;
+}
+
+/*
+ * VPP binary API：ddosguard_if_set
+ *
+ * 功能：设置接口的检测使能与封禁权限。
+ * 方向：request/reply（autoreply）。
+ * 字段：sw_if_index、enabled、block_allowed。
+ * 用法：alloc -> 填 payload -> vapi_ 调用 -> vpp_sdk_wait。
+ * 注意：block_allowed 要求 VPP 侧接口已启用 uRPF strict，否则 VPP 拒绝。
+ */
+int vpp_sdk_ddosguard_api_if_set(uint32_t sw_if_index, int enabled,
+				 int block_allowed)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_if_set *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_if_set(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.sw_if_index = htonl(sw_if_index);
+	msg->payload.enabled = enabled ? 1 : 0;
+	msg->payload.block_allowed = block_allowed ? 1 : 0;
+	rv = vapi_ddosguard_if_set(vpp_sdk.ctx, msg, dd_if_set_cb, &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_send_failed((int) rv, "ddosguard_if_set");
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_if_get(uint32_t sw_if_index,
+				 struct vpp_sdk_ddosguard_if *out)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_if_get *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_if_get(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.sw_if_index = htonl(sw_if_index);
+	call.arg = out;
+	rv = vapi_ddosguard_if_get(vpp_sdk.ctx, msg, dd_if_get_cb, &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_attack_set(
+	const struct vpp_sdk_ddosguard_attack *cfg)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_attack_set *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_attack_set(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.attack = cfg->attack;
+	msg->payload.enabled = cfg->enabled;
+	msg->payload.actions = cfg->actions;
+	msg->payload.threshold_pps = htonl(cfg->threshold_pps);
+	msg->payload.window_ms = htonl(cfg->window_ms);
+	msg->payload.block_time_s = htonl(cfg->block_time_s);
+	rv = vapi_ddosguard_attack_set(vpp_sdk.ctx, msg, dd_attack_set_cb, &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：ddosguard 查询与前缀类配置（attack_get/attack_dump/
+ * victim_add_del/prefix_add_del/block_add_del/block_dump/global_set/global_get）
+ *
+ * 功能：读回检测点配置、导出列表、增删保护对象与前缀、增删人工封禁、读写全局参数。
+ * 方向：request/reply 与 dump/details；dump 最后一条为 control_ping_reply(reply==NULL)。
+ * 字段：attack/af/plen/fib_index/addr[16]/threshold_pps/actions 等。
+ * 用法：vapi_alloc_* -> 填 payload -> vapi_* -> vpp_sdk_wait；details 回调写用户结构。
+ * 注意：事件无 context；vapi 已 swap_to_host，回调内不得二次 ntohl；地址一律 u8[16]。
+ */
+int vpp_sdk_ddosguard_api_attack_get(int attack,
+				     struct vpp_sdk_ddosguard_attack *out)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_attack_get *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_attack_get(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.attack = (uint8_t) attack;
+	call.arg = out;
+	rv = vapi_ddosguard_attack_get(vpp_sdk.ctx, msg, dd_attack_get_cb, &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_attack_dump(vpp_sdk_ddosguard_attack_cb_t cb,
+				      void *arg)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_attack_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_attack_dump(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	call.cb = cb;
+	call.cb_arg = arg;
+	call.arg = (void *) 1;
+	rv = vapi_ddosguard_attack_dump(vpp_sdk.ctx, msg, dd_attack_dump_cb,
+					&call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_victim_add_del(int is_add, uint8_t af, uint8_t plen,
+					 uint32_t fib, const uint8_t addr[16])
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_victim_add_del *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_victim_add_del(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.is_add = is_add ? 1 : 0;
+	msg->payload.af = af;
+	msg->payload.plen = plen;
+	msg->payload.fib_index = htonl(fib);
+	memcpy(msg->payload.addr, addr, 16);
+	rv = vapi_ddosguard_victim_add_del(vpp_sdk.ctx, msg, dd_victim_cb,
+					   &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：ddosguard 前缀与封禁配置（prefix/block/global）
+ *
+ * 功能：增删白名单/保护/排除/服务源前缀与人工封禁，读写全局参数。
+ * 方向：autoreply request/reply；block_dump 为 dump/details。
+ * 字段：kind/af/plen/fib_index/addr[16]/timeout_s/manual/enforce/limit_pps。
+ * 用法：alloc -> 填 payload -> vapi_* -> vpp_sdk_wait。
+ * 注意：地址用 u8[16]；manual=1 且 timeout=0 为永久人工封禁；enforce=off 时不生效。
+ */
+int vpp_sdk_ddosguard_api_prefix_add_del(int is_add, int kind, uint8_t af,
+					 uint8_t plen, uint32_t fib,
+					 const uint8_t addr[16])
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_prefix_add_del *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_prefix_add_del(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.is_add = is_add ? 1 : 0;
+	msg->payload.kind = (uint8_t) kind;
+	msg->payload.af = af;
+	msg->payload.plen = plen;
+	msg->payload.fib_index = htonl(fib);
+	memcpy(msg->payload.addr, addr, 16);
+	rv = vapi_ddosguard_prefix_add_del(vpp_sdk.ctx, msg, dd_prefix_cb,
+					   &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_block_add_del(int is_add, uint8_t af, uint8_t plen,
+					uint32_t fib, uint32_t timeout_s,
+					int manual, const uint8_t addr[16])
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_block_add_del *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_block_add_del(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.is_add = is_add ? 1 : 0;
+	msg->payload.af = af;
+	msg->payload.plen = plen;
+	msg->payload.manual = manual ? 1 : 0;
+	msg->payload.fib_index = htonl(fib);
+	msg->payload.timeout_s = htonl(timeout_s);
+	memcpy(msg->payload.addr, addr, 16);
+	rv = vapi_ddosguard_block_add_del(vpp_sdk.ctx, msg, dd_block_cb, &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_block_dump(vpp_sdk_ddosguard_block_cb_t cb,
+				     void *arg)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_block_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_block_dump(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	call.cb = cb;
+	call.cb_arg = arg;
+	call.arg = (void *) 1;
+	rv = vapi_ddosguard_block_dump(vpp_sdk.ctx, msg, dd_block_dump_cb,
+				       &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：ddosguard_global_set / ddosguard_global_get
+ *
+ * 功能：设置并读回全局参数（enforce 三态、告警限速、令牌桶速率等）。
+ * 方向：autoreply request/reply 与 request/reply。
+ * 字段：enforce、alert_rate_per_s、max_blocks、limit_pps_src/victim、rule_ttl_s、copy_pps。
+ * 用法：alloc -> 填 payload -> vapi_* -> vpp_sdk_wait。
+ * 注意：reconcile 时 enforce 必须最后设置，避免配置未完成时开始阻断。
+ */
+int vpp_sdk_ddosguard_api_global_set(
+	const struct vpp_sdk_ddosguard_global *g)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_global_set *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_global_set(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.enforce = g->enforce;
+	msg->payload.alert_rate_per_s = htonl(g->alert_rate_per_s);
+	msg->payload.max_blocks = htonl(g->max_blocks);
+	msg->payload.limit_pps_src = htonl(g->limit_pps_src);
+	msg->payload.limit_pps_victim = htonl(g->limit_pps_victim);
+	msg->payload.rule_ttl_s = htonl(g->rule_ttl_s);
+	msg->payload.copy_pps = htonl(g->copy_pps);
+	rv = vapi_ddosguard_global_set(vpp_sdk.ctx, msg, dd_global_set_cb,
+				       &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_global_get(struct vpp_sdk_ddosguard_global *g)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_global_get *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_global_get(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	call.arg = g;
+	rv = vapi_ddosguard_global_get(vpp_sdk.ctx, msg, dd_global_get_cb,
+				       &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/*
+ * VPP binary API：ddosguard_stats_dump / ddosguard_want_alert
+ *
+ * 功能：导出各检测点命中计数；订阅/取消订阅 ddosguard_alert 事件。
+ * 方向：dump/details 与 autoreply request/reply。
+ * 字段：attack、hits/dropped/limited/blocked/alerted；want_alert.enable。
+ * 用法：alloc -> 发送 -> wait；事件回调只入队，用户 poll 取走。
+ * 注意：取消订阅后 VPP 不再推送；重连后必须重新订阅；事件无 context 字段。
+ */
+int vpp_sdk_ddosguard_api_stats_dump(struct vpp_sdk_ddosguard_stats *stats,
+				     size_t *n)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_stats_dump *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_stats_dump(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	call.arg = stats;
+	call.cb_arg = n;
+	call.arg = stats;
+	rv = vapi_ddosguard_stats_dump(vpp_sdk.ctx, msg, dd_stats_dump_cb,
+				       &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+int vpp_sdk_ddosguard_api_want_alert(bool enable)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_ddosguard_want_alert *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_ddosguard_want_alert(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.enable = enable ? 1 : 0;
+	rv = vapi_ddosguard_want_alert(vpp_sdk.ctx, msg, dd_want_alert_cb,
+				       &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/* 事件回调：只拷贝入队，不调用任何 vpp_sdk_*（递归锁会死锁）。
+ * vapi dispatch 已做 swap_to_host，这里不得再 ntohl/ntohs。 */
+vapi_error_e
+vpp_sdk_ddosguard_alert_event_cb(vapi_ctx_t ctx, void *arg, void *msg)
+{
+	vapi_payload_ddosguard_alert *p = msg;
+	struct vpp_sdk_ddosguard_shadow *sh = &vpp_sdk_ddosguard_shadow;
+	(void) ctx; (void) arg;
+
+	if (!p)
+		return VAPI_OK;
+	if (((sh->alert_tail + 1) % VPP_SDK_DDOSGUARD_ALERT_QUEUE) ==
+	    sh->alert_head) {
+		sh->alert_dropped++;
+		return VAPI_OK;
+	}
+	{
+		struct vpp_sdk_ddosguard_alert *e = &sh->alert_q[sh->alert_tail];
+		sh->alert_tail = (sh->alert_tail + 1) %
+			VPP_SDK_DDOSGUARD_ALERT_QUEUE;
+		e->sw_if_index = p->sw_if_index;
+		e->attack = p->attack;
+		e->actions = p->actions;
+		e->proto = p->proto;
+		e->fib_index = p->fib_index;
+		memcpy(e->victim, p->victim, 16);
+		memcpy(e->src, p->src, 16);
+		e->rate_pps = p->rate_pps;
+		e->ts_ms = p->ts_ms;
+	}
+	return VAPI_OK;
+}
+
+/* 能力探测：逐条 vapi_is_msg_available；插件缺失不阻断 SDK 初始化。 */
+/*
+ * VPP binary API：ddosguard 能力探测（vapi_is_msg_available）
+ *
+ * 功能：逐条检查 ddosguard_* 消息与事件是否可用，缺失时禁用 SDK 接口。
+ * 方向：本地 vapi 元数据查询，不发包。
+ * 字段：vapi_msg_id_ddosguard_*；caps.all_ok 决定是否注册事件回调。
+ * 用法：连接成功后调用一次；重连后重新探测。
+ * 注意：插件缺失是正常部署形态，必须返回 -ENOSYS 而非阻断 SDK 初始化。
+ */
+void
+vpp_sdk_ddosguard_caps_probe(vapi_ctx_t ctx)
+{
+	struct vpp_sdk_ddosguard_caps *c = &vpp_sdk_ddosguard_caps;
+
+	memset(c, 0, sizeof(*c));
+	c->if_set = vapi_is_msg_available(ctx, vapi_msg_id_ddosguard_if_set);
+	c->attack_get = vapi_is_msg_available(ctx,
+					     vapi_msg_id_ddosguard_attack_get);
+	c->victim_add = vapi_is_msg_available(ctx,
+					     vapi_msg_id_ddosguard_victim_add_del);
+	c->prefix_add = vapi_is_msg_available(ctx,
+					     vapi_msg_id_ddosguard_prefix_add_del);
+	c->block_add = vapi_is_msg_available(ctx,
+					    vapi_msg_id_ddosguard_block_add_del);
+	c->global_get = vapi_is_msg_available(ctx,
+					     vapi_msg_id_ddosguard_global_get);
+	c->stats_dump = vapi_is_msg_available(ctx,
+					     vapi_msg_id_ddosguard_stats_dump);
+	c->want_alert = vapi_is_msg_available(ctx,
+					     vapi_msg_id_ddosguard_want_alert);
+	c->alert_event = vapi_is_msg_available(ctx,
+					      vapi_msg_id_ddosguard_alert);
+	c->all_ok = c->if_set && c->attack_get && c->victim_add &&
+		c->prefix_add && c->block_add && c->global_get &&
+		c->stats_dump && c->want_alert && c->alert_event;
+	if (c->all_ok)
+		vapi_set_event_cb(ctx, vapi_msg_id_ddosguard_alert,
+				  vpp_sdk_ddosguard_alert_event_cb, NULL);
+	vpp_sdk_log("ddosguard caps: %s", c->all_ok ? "ok" : "unavailable");
+}
+
+void
+vpp_sdk_ddosguard_fini(void)
+{
+	vpp_sdk_ddosguard_caps.all_ok = false;
+	vpp_sdk_ddosguard_shadow.alert_wanted = false;
+}
+
+/*
+ * ddosguard 事件泵：timeout_ms==0 走非阻塞 dispatch，>0 向上取整为秒。
+ *
+ * 注意：vapi_dispatch_one_timedwait 的第二参数是 u32 秒，不是毫秒；
+ * 传 0 表示 SVM_Q_NOWAIT。EAGAIN 视为"无消息"，返回 0。
+ */
+int
+vpp_sdk_ddosguard_dispatch(uint32_t timeout_ms)
+{
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	if (timeout_ms == 0)
+		rv = vapi_dispatch_one(vpp_sdk.ctx);
+	else
+		rv = vapi_dispatch_one_timedwait(vpp_sdk.ctx,
+						(timeout_ms + 999) / 1000);
+	if (rv == VAPI_OK || rv == VAPI_EAGAIN)
+		return 0;
+	vpp_sdk_set_error("ddosguard dispatch failed: %d", (int) rv);
+	return VPP_SDK_ERR;
 }

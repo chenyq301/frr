@@ -268,6 +268,10 @@ struct vpp_call_ctx {
 	bool done;
 	int retval;
 	uint32_t sw_if_index;
+	/* ddosguard 的 get/dump 回调上下文；其他模块忽略这些字段 */
+	void *arg;
+	void *cb;
+	void *cb_arg;
 };
 
 /*
@@ -464,5 +468,187 @@ int vpp_sdk_laguard_reconcile(void);
  * 不含 vapi_msg_id_t 参数。 */
 vapi_error_e vpp_sdk_laguard_alert_event_cb(vapi_ctx_t ctx, void *arg,
 					    void *msg);
+
+/* ================= ddosguard（抗 DoS/DDoS）内部定义 ================= */
+#define VPP_SDK_DDOSGUARD_N_ATTACKS 11
+#define VPP_SDK_DDOSGUARD_MAX_VICTIMS 256
+#define VPP_SDK_DDOSGUARD_MAX_BLOCKS 256
+#define VPP_SDK_DDOSGUARD_ALERT_QUEUE 64
+
+struct vpp_sdk_ddosguard_caps {
+	bool if_set;
+	bool attack_get;
+	bool victim_add;
+	bool prefix_add;
+	bool block_add;
+	bool global_get;
+	bool stats_dump;
+	bool want_alert;
+	bool alert_event;
+	bool all_ok;
+};
+
+struct vpp_sdk_ddosguard_shadow {
+	bool inited;
+	struct vpp_sdk_ddosguard_if ifs[256];
+	struct vpp_sdk_ddosguard_attack attacks[VPP_SDK_DDOSGUARD_N_ATTACKS];
+	struct vpp_sdk_ddosguard_global global;
+	uint32_t n_victims;
+	char victims[VPP_SDK_DDOSGUARD_MAX_VICTIMS][64];
+	uint32_t n_blocks;
+	struct vpp_sdk_ddosguard_block blocks[VPP_SDK_DDOSGUARD_MAX_BLOCKS];
+	struct vpp_sdk_ddosguard_alert alert_q[VPP_SDK_DDOSGUARD_ALERT_QUEUE];
+	uint32_t alert_head, alert_tail, alert_dropped;
+	bool alert_wanted;
+	vpp_sdk_ddosguard_alert_cb_t alert_cb;
+	void *alert_arg;
+};
+
+extern struct vpp_sdk_ddosguard_caps vpp_sdk_ddosguard_caps;
+extern struct vpp_sdk_ddosguard_shadow vpp_sdk_ddosguard_shadow;
+
+/* vpp_sdk.c 中的薄封装（每个调用点带中文五要素注释） */
+int vpp_sdk_ddosguard_api_if_set(uint32_t sw_if_index, int enabled,
+				 int block_allowed);
+int vpp_sdk_ddosguard_api_if_get(uint32_t sw_if_index,
+				 struct vpp_sdk_ddosguard_if *out);
+int vpp_sdk_ddosguard_api_attack_set(
+	const struct vpp_sdk_ddosguard_attack *cfg);
+int vpp_sdk_ddosguard_api_attack_get(int attack,
+				     struct vpp_sdk_ddosguard_attack *out);
+int vpp_sdk_ddosguard_api_attack_dump(vpp_sdk_ddosguard_attack_cb_t cb,
+				      void *arg);
+int vpp_sdk_ddosguard_api_victim_add_del(int is_add, uint8_t af, uint8_t plen,
+					 uint32_t fib, const uint8_t addr[16]);
+int vpp_sdk_ddosguard_api_prefix_add_del(int is_add, int kind, uint8_t af,
+					 uint8_t plen, uint32_t fib,
+					 const uint8_t addr[16]);
+int vpp_sdk_ddosguard_api_block_add_del(int is_add, uint8_t af, uint8_t plen,
+					uint32_t fib, uint32_t timeout_s,
+					int manual, const uint8_t addr[16]);
+int vpp_sdk_ddosguard_api_block_dump(vpp_sdk_ddosguard_block_cb_t cb,
+				     void *arg);
+int vpp_sdk_ddosguard_api_global_set(
+	const struct vpp_sdk_ddosguard_global *g);
+int vpp_sdk_ddosguard_api_global_get(struct vpp_sdk_ddosguard_global *g);
+int vpp_sdk_ddosguard_api_stats_dump(struct vpp_sdk_ddosguard_stats *stats,
+				     size_t *n);
+int vpp_sdk_ddosguard_api_want_alert(bool enable);
+
+void vpp_sdk_ddosguard_caps_probe(vapi_ctx_t ctx);
+void vpp_sdk_ddosguard_fini(void);
+int vpp_sdk_ddosguard_reconcile(void);
+vapi_error_e vpp_sdk_ddosguard_alert_event_cb(vapi_ctx_t ctx, void *arg,
+					      void *msg);
+int vpp_sdk_ddosguard_drain_alert_queue(void);
+int vpp_sdk_ddosguard_dispatch(uint32_t timeout_ms);
+int vpp_sdk_ddosguard_parse_prefix(const char *prefix, uint8_t *af,
+				   uint8_t *plen, uint8_t addr[16]);
+
+/* ================= scanguard 业务层（src/vpp_sdk_scanguard.c）================= */
+
+#define VPP_SDK_SG_IF_MAX 64
+#define VPP_SDK_SG_PREFIX_MAX 256
+#define VPP_SDK_SG_BLOCK_MAX 1024
+#define VPP_SDK_SG_ALERT_QUEUE 1024
+#define VPP_SDK_SG_DEFAULT_BLOCK_S 3600
+/* 插件私有 retval：uRPF 未满足，block_allowed 被拒（D-S5） */
+#define VPP_SDK_SG_RV_NOT_PERMITTED (-1100)
+
+/* 插件能力（scanguard_caps_get_reply） */
+struct vpp_sdk_scanguard_caps {
+	bool ok;		/* 已探测且插件可用 */
+	uint32_t api_version;
+	uint32_t implemented_mask;
+	uint32_t features;
+	uint32_t max_blocks;
+	uint8_t n_attacks;
+};
+
+/* 接口影子：键为 Linux 接口名（VPP 重启后 sw_if_index 会变） */
+struct sg_if_shadow {
+	bool valid;
+	char ifname[IFNAMSIZ];
+	uint32_t sw_if_index;	/* 最近一次解析结果；告警名称解析用（不调用 VPP） */
+	struct vpp_sdk_scanguard_if_cfg cfg;
+	bool dirty;
+};
+
+struct sg_prefix_shadow {
+	struct vpp_sdk_scanguard_addr p[VPP_SDK_SG_PREFIX_MAX];
+	unsigned n;
+};
+
+struct sg_block_shadow {
+	struct vpp_sdk_scanguard_addr addr;
+	uint32_t timeout_s;
+	bool permanent;
+	bool used;
+	uint64_t deadline_ms;	/* 0 表示永久 */
+	char reason[128];
+};
+
+struct sg_global_shadow {
+	bool valid;
+	struct vpp_sdk_scanguard_global g;
+	bool dirty;
+};
+
+/* 后端行结构（dump 结果，由后端按需填充） */
+struct sg_attack_row {
+	uint32_t sw_if_index;
+	int attack;
+	struct vpp_sdk_scanguard_attack_cfg cfg;
+};
+
+struct sg_prefix_row {
+	enum vpp_sdk_scanguard_kind kind;
+	struct vpp_sdk_scanguard_addr p;
+};
+
+struct sg_stats_row {
+	uint32_t sw_if_index;
+	int attack;		/* 19 表示人工封禁计数 */
+	struct vpp_sdk_scanguard_stats s;
+};
+
+/* 后端（vapi 薄封装或测试 mock）。返回 0 或 VPP retval（负数）或 VPP_SDK_ERR。 */
+int vpp_sdk_scanguard_api_caps_get(struct vpp_sdk_scanguard_caps *out);
+int vpp_sdk_scanguard_api_resolve_if(const char *ifname, uint32_t *sw_if_index);
+int vpp_sdk_scanguard_api_ifname(uint32_t sw_if_index, char *buf, size_t len);
+int vpp_sdk_scanguard_api_attack_set(uint32_t sw_if_index, int attack,
+				     const struct vpp_sdk_scanguard_attack_cfg *cfg);
+int vpp_sdk_scanguard_api_attack_get(uint32_t sw_if_index, int attack,
+				     struct vpp_sdk_scanguard_attack_cfg *out);
+int vpp_sdk_scanguard_api_attack_dump(uint32_t sw_if_index, int attack,
+				      struct sg_attack_row *rows,
+				      unsigned max, unsigned *n);
+int vpp_sdk_scanguard_api_interface_set(uint32_t sw_if_index, bool block_allowed);
+int vpp_sdk_scanguard_api_interface_get(uint32_t sw_if_index, bool *block_allowed);
+int vpp_sdk_scanguard_api_global_set(const struct vpp_sdk_scanguard_global *g);
+int vpp_sdk_scanguard_api_global_get(struct vpp_sdk_scanguard_global *g);
+int vpp_sdk_scanguard_api_prefix_add_del(bool add, enum vpp_sdk_scanguard_kind kind,
+					 const struct vpp_sdk_scanguard_addr *p);
+int vpp_sdk_scanguard_api_prefix_dump(int kind, struct sg_prefix_row *rows,
+				      unsigned max, unsigned *n);
+int vpp_sdk_scanguard_api_block_add_del(bool add,
+					const struct vpp_sdk_scanguard_addr *addr,
+					uint32_t timeout_s, bool permanent);
+int vpp_sdk_scanguard_api_block_clear(void);
+int vpp_sdk_scanguard_api_block_dump(struct vpp_sdk_scanguard_block *rows,
+				     unsigned max, unsigned *n);
+int vpp_sdk_scanguard_api_stats_dump(uint32_t sw_if_index, int attack,
+				     struct sg_stats_row *rows,
+				     unsigned max, unsigned *n);
+int vpp_sdk_scanguard_api_want_alerts(bool enable);
+int vpp_sdk_scanguard_api_dispatch(uint32_t wait_sec);
+uint64_t vpp_sdk_scanguard_api_now_ms(void);
+
+/* 业务层内部入口：后端收到告警事件后调用（由 vapi 回调或 mock 调用） */
+void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a);
+/* 业务层内部入口：由 vpp_sdk_reconcile 调用（VPP 重连后） */
+int vpp_sdk_scanguard_reconcile(void);
+/* 清空业务层全部状态（关闭 SDK 或单元测试复位） */
+void vpp_sdk_scanguard_fini(void);
 
 #endif /* VPP_SDK_INTERNAL_H */

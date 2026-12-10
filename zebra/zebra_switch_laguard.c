@@ -546,6 +546,143 @@ int zebra_laguard_attack_stats_get(uint8_t attack,
 	return 0;
 }
 
+
+/* ---------------- 攻击类别（展示口径） ---------------- */
+
+/*
+ * 类别描述表。名字用于 CLI 与 show；help 用于分发的帮助文本。
+ * 与 HSL 的 9 个检测组只是"多对一"关系，不改变 HSL 的状态。
+ */
+/*
+ * 类别名表。顺序与 enum zebra_laguard_category 一致。
+ * 帮助文本由 CLI 的 DEFPY 提供（不能在此处拼装），这里只维护名字。
+ */
+static const char *const laguard_cat_names[ZLG_CAT_MAX] = {
+	[ZLG_CAT_LAND] = "land",
+	[ZLG_CAT_PING_OF_DEATH] = "ping-of-death",
+	[ZLG_CAT_FRAGMENTATION] = "fragmentation",
+	[ZLG_CAT_JUMBO] = "jumbo",
+	[ZLG_CAT_SMURF] = "smurf",
+	[ZLG_CAT_FRAGGLE] = "fraggle",
+	[ZLG_CAT_ICMP] = "icmp",
+};
+
+/* 类别 -> HSL 检测组（以 -1 结尾）。 */
+static const int laguard_cat_groups[ZLG_CAT_MAX][3] = {
+	[ZLG_CAT_LAND] = { HSL_LAGUARD_MAL_LAND, HSL_LAGUARD_MAL_LAND_PORT,
+			   -1 },
+	[ZLG_CAT_PING_OF_DEATH] = { HSL_LAGUARD_MAL_PING_OF_DEATH, -1, -1 },
+	[ZLG_CAT_FRAGMENTATION] = { HSL_LAGUARD_MAL_TEARDROP,
+				    HSL_LAGUARD_MAL_FRAG_ANOMALY, -1 },
+	[ZLG_CAT_JUMBO] = { HSL_LAGUARD_MAL_JUMBO, -1, -1 },
+	[ZLG_CAT_SMURF] = { HSL_LAGUARD_MAL_SMURF, -1, -1 },
+	[ZLG_CAT_FRAGGLE] = { HSL_LAGUARD_MAL_FRAGGLE, -1, -1 },
+	[ZLG_CAT_ICMP] = { HSL_LAGUARD_MAL_ICMP, -1, -1 },
+};
+
+/*
+ * 原子检测点 -> 类别（编号与 vpp_sdk_laguard_attack_t 一致）：
+ *   0 land, 1 land-v6, 2 land-port
+ *   3 ping-of-death, 4 ping-of-death-v6
+ *   5 jumbo-option, 6 oversize, 7 trailing-bytes
+ *   8 smurf-broadcast, 9 smurf-255, 12 smurf-echo6
+ *  10 fraggle-broadcast, 11 fraggle-mcast, 13 udp-port-zero
+ *  14 teardrop, 15 teardrop-v6, 16..22 frag-*
+ *  23 icmp-reflect, 24 icmp-amp-limit, 25 icmp-err-malformed
+ *  26 ipproto-reserved（暂不归类）
+ */
+static const signed char laguard_attack_cat[ZEBRA_LAGUARD_ATTACK_MAX] = {
+	[0] = ZLG_CAT_LAND,
+	[1] = ZLG_CAT_LAND,
+	[2] = ZLG_CAT_LAND,
+	[3] = ZLG_CAT_PING_OF_DEATH,
+	[4] = ZLG_CAT_PING_OF_DEATH,
+	[5] = ZLG_CAT_JUMBO,
+	[6] = ZLG_CAT_JUMBO,
+	[7] = ZLG_CAT_JUMBO,
+	[8] = ZLG_CAT_SMURF,
+	[9] = ZLG_CAT_SMURF,
+	[10] = ZLG_CAT_FRAGGLE,
+	[11] = ZLG_CAT_FRAGGLE,
+	[12] = ZLG_CAT_SMURF,
+	[13] = ZLG_CAT_FRAGGLE,
+	[14] = ZLG_CAT_FRAGMENTATION,
+	[15] = ZLG_CAT_FRAGMENTATION,
+	[16] = ZLG_CAT_FRAGMENTATION,
+	[17] = ZLG_CAT_FRAGMENTATION,
+	[18] = ZLG_CAT_FRAGMENTATION,
+	[19] = ZLG_CAT_FRAGMENTATION,
+	[20] = ZLG_CAT_FRAGMENTATION,
+	[21] = ZLG_CAT_FRAGMENTATION,
+	[22] = ZLG_CAT_FRAGMENTATION,
+	[23] = ZLG_CAT_ICMP,
+	[24] = ZLG_CAT_ICMP,
+	[25] = ZLG_CAT_ICMP,
+	[26] = -1,
+};
+
+const char *zebra_laguard_cat_name(enum zebra_laguard_category cat)
+{
+	if ((int)cat < 0 || cat >= ZLG_CAT_MAX)
+		return "unknown";
+	return laguard_cat_names[cat];
+}
+
+int zebra_laguard_cat_from_name(const char *name)
+{
+	int i;
+
+	if (!name)
+		return -1;
+	for (i = 0; i < ZLG_CAT_MAX; i++)
+		if (!strcmp(name, laguard_cat_names[i]))
+			return i;
+
+	/* 旧组名兼容：历史配置与脚本仍可用。 */
+	if (!strcmp(name, "land-port") || !strcmp(name, "land-v6"))
+		return ZLG_CAT_LAND;
+	if (!strcmp(name, "teardrop") || !strcmp(name, "frag-anomaly")
+	    || !strcmp(name, "frag"))
+		return ZLG_CAT_FRAGMENTATION;
+	if (!strcmp(name, "jumbo-option"))
+		return ZLG_CAT_JUMBO;
+	return -1;
+}
+
+int zebra_laguard_cat_expand(enum zebra_laguard_category cat, int *out,
+			     int max)
+{
+	int i, n = 0;
+
+	if ((int)cat < 0 || cat >= ZLG_CAT_MAX || !out || max <= 0)
+		return 0;
+
+	for (i = 0; i < 3; i++) {
+		int g = laguard_cat_groups[cat][i];
+
+		if (g < 0 || n >= max)
+			break;
+		out[n++] = g;
+	}
+	return n;
+}
+
+int zebra_laguard_attack_cat_of_attack(int attack)
+{
+	if (attack < 0 || attack >= ZEBRA_LAGUARD_ATTACK_MAX)
+		return -1;
+	return laguard_attack_cat[attack];
+}
+
+const char *zebra_laguard_attack_cat_name(int attack)
+{
+	int c = zebra_laguard_attack_cat_of_attack(attack);
+
+	if (c < 0)
+		return "-";
+	return laguard_cat_names[c];
+}
+
 /* ---------------- 名称工具 ---------------- */
 
 /*

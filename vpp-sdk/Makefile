@@ -41,7 +41,7 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 # 客户端库顺序：先 vapiclient，再它的依赖。
 LDLIBS    = -lvapiclient -lvppinfra
 
-SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_util.c \
+SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
        src/vpp_sdk_portmap.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
@@ -52,7 +52,9 @@ LIB  = libvppsdk.so
 TEST_UTIL = tests/test_util
 TEST_VLAN = tests/test_vlan_mock
 TEST_LAGUARD = tests/test_laguard_mock
+TEST_DDOSGUARD = tests/test_ddosguard_mock
 TEST_PORTMAP = tests/test_portmap
+TEST_SCANGUARD = tests/test_scanguard_mock
 
 all: $(LIB)
 
@@ -90,14 +92,37 @@ $(TEST_PORTMAP): tests/test_portmap.c src/vpp_sdk_portmap.c src/vpp_sdk_util.c \
 		-DVPP_SDK_PORTMAP_UNIT_TEST -o $@ \
 		tests/test_portmap.c src/vpp_sdk_portmap.c src/vpp_sdk_util.c
 
-test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP)
+# ddosguard 单元测试：业务层 + mock，不依赖 VPP 运行时。
+$(TEST_DDOSGUARD): tests/test_ddosguard_mock.c tests/mock_vpp_sdk.c \
+		   src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
+		   src/vpp_sdk_internal.h src/vpp_sdk_util.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc \
+		-DVAPI_EMIT_TYPES_ONLY -o $@ \
+		tests/test_ddosguard_mock.c tests/mock_vpp_sdk.c \
+		src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c
+
+# scanguard 单元测试：业务层 + mock 后端，不依赖 VPP 运行时。
+# 后端 vpp_sdk_scanguard_api_* 由 tests/mock_scanguard.c 提供，
+# 真实 vapi 后端尚未接入 libvppsdk（见 09 设计说明 M2b），因此不进入 SRCS。
+$(TEST_SCANGUARD): tests/test_scanguard_mock.c tests/mock_scanguard.c \
+		   tests/mock_scanguard.h src/vpp_sdk_scanguard.c \
+		   src/vpp_sdk_util.c src/vpp_sdk_internal.h src/vpp_sdk_util.h \
+		   include/vpp_sdk.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc -Itests \
+		-o $@ \
+		tests/test_scanguard_mock.c tests/mock_scanguard.c \
+		src/vpp_sdk_scanguard.c src/vpp_sdk_util.c
+
+test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
 	./$(TEST_UTIL)
 	./$(TEST_VLAN)
 	./$(TEST_LAGUARD)
 	./$(TEST_PORTMAP)
+	./$(TEST_DDOSGUARD)
+	./$(TEST_SCANGUARD)
 
 clean:
 	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) \
-		$(TEST_PORTMAP)
+		$(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
 
 .PHONY: all clean test

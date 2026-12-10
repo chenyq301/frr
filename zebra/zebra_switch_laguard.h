@@ -172,6 +172,47 @@ const char *zebra_laguard_action_mask_name(uint16_t mask);
 /* 告警轮询：把 HSL 队列里的告警取出来并 zlog_warn。 */
 void zebra_laguard_alert_poll(void);
 
+
+/* ---------------- 攻击类别（展示口径） ---------------- */
+
+/*
+ * 类别是 zebra 层的"展示与配置口径"，与 HSL 的 9 个检测组是两个层次：
+ *
+ *   LAND          <- land(含 land-v6) + land-port
+ *   PING_OF_DEATH <- ping-of-death
+ *   FRAGMENTATION <- teardrop + frag-anomaly
+ *   JUMBO         <- jumbo
+ *   SMURF         <- smurf
+ *   FRAGGLE       <- fraggle
+ *   ICMP          <- icmp
+ *   （ipproto-reserved 是原子检测点，但不属于任何 HSL 组，暂不暴露 CLI）
+ *
+ * HSL 仍保存完整的 9 组 / 27 个检测点，归类只在下发与展示时展开，
+ * 不改变 HSL 的存储与差集撤销逻辑。
+ */
+enum zebra_laguard_category {
+	ZLG_CAT_LAND = 0,
+	ZLG_CAT_PING_OF_DEATH,
+	ZLG_CAT_FRAGMENTATION,
+	ZLG_CAT_JUMBO,
+	ZLG_CAT_SMURF,
+	ZLG_CAT_FRAGGLE,
+	ZLG_CAT_ICMP,
+	ZLG_CAT_MAX,
+};
+
+/* 类别名（CLI 提示与 show 使用）。 */
+const char *zebra_laguard_cat_name(enum zebra_laguard_category cat);
+/* 名字 -> 类别；兼容旧组名（land-port / teardrop / frag-anomaly）。无法识别返回 -1。 */
+int zebra_laguard_cat_from_name(const char *name);
+/* 类别 -> HSL 检测组展开；返回写入 out 的个数。 */
+int zebra_laguard_cat_expand(enum zebra_laguard_category cat, int *out,
+			     int max);
+/* 原子攻击编号（0..26, SDK 枚举）-> 类别；-1 表示不归类。 */
+int zebra_laguard_attack_cat_of_attack(int attack);
+/* 原子攻击编号 -> 类别名；不归类时返回 "-"。 */
+const char *zebra_laguard_attack_cat_name(int attack);
+
 #ifdef __cplusplus
 }
 #endif

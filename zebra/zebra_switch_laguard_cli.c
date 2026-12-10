@@ -33,6 +33,7 @@
 #include "yang.h"
 
 #include "zebra/interface.h"
+#include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_laguard.h"
 #include "zebra/zebra_switch_laguard_nb.h"
 #include "zebra/zebra_switch_laguard_cli_clippy.c"
@@ -205,105 +206,114 @@ DEFPY_YANG(no_laguard_profile_desc, no_laguard_profile_desc_cmd,
 }
 
 /*
- * malformed 检查项。
+ * malformed 检查项（按"攻击类别"配置）。
  *
- * <type>  和 <act> 都是枚举（YANG enumeration），输入时会自动补全，
- *         不再是自由输入的 WORD。
- * 动作只保留 drop / alert / drop-alert 三种（按需求收敛）。
+ * 类别定义在 zebra 层（zebra_switch_laguard.c），CLI 只负责把
+ * 类别展开成若干 HSL 检测组后下发：
+ *
+ *   land          -> land(含 land-v6) + land-port
+ *   ping-of-death -> ping-of-death
+ *   fragmentation -> teardrop + frag-anomaly
+ *   jumbo / smurf / fraggle / icmp -> 各自一组
+ *
+ * HSL 侧仍是 9 组 / 27 个原子检测点，不因归类而裁剪。
+ *
+ * 动作（三选一）：
+ *   drop       仅丢弃
+ *   alert      仅告警，不丢包
+ *   drop-alert 丢弃并告警
  */
-DEFPY_YANG(laguard_malformed_set, laguard_malformed_set_cmd,
-	   "malformed <land|land-port|ping-of-death|jumbo|smurf|fraggle>$type action <drop|alert|drop-alert>$act",
-	   "Malformed packet check\n"
-	   "LAND attack\n"
-	   "LAND with equal ports\n"
-	   "Ping of death\n"
-	   "Jumbo / oversize / trailing bytes\n"
-	   "Smurf attack\n"
-	   "Fraggle attack\n"
-	   "Action on hit\n"
-	   "Drop the packet\n"
-	   "Alert (log) only\n"
-	   "Drop and alert\n")
+/*
+ * 类别枚举必须与 zebra_laguard_cat_names[]（zebra_switch_laguard.c）
+ * 及 enum zebra_laguard_category 的次序严格一致。
+ *
+ * 注意：clippy 在编译期解析命令串，不能使用宏拼接，
+ *       因此命令串与帮助文本都写成字面量。
+ */
+
+#define LAGUARD_CAT_HELP_TYPE                                              \
+	"Malformed packet check (attack category)\n"                      \
+	"land: source address equals destination (self-loop);"             \
+	" also covers land-port\n"                                         \
+	"ping-of-death: ICMP total length over 65535 bytes\n"              \
+	"fragmentation: overlapped/hole/duplicate/zero-len/unaligned"       \
+	" fragments; teardrop included\n"                                  \
+	"jumbo: oversize payload, over-MTU, trailing ethernet bytes\n"     \
+	"smurf: forged-source ICMP to broadcast (amplification)\n"         \
+	"fraggle: UDP variant of smurf (ports 7/19, multicast)\n"          \
+	"icmp: ICMP reflection/amplification/malformed error messages\n"
+
+#define LAGUARD_ACT_HELP                                                   \
+	"Action on hit\n"                                                 \
+	"drop: discard the packet only\n"                                 \
+	"alert: log only, keep forwarding\n"                              \
+	"drop-alert: discard and log\n"
+
+/*
+ * 把类别展开成 HSL 检测组并逐个下发。
+ *
+ * 说明：CLI 只改候选配置中的 "malformed[type=<组名>]" 条目，
+ *       由 NB 的 apply_finish 依据候选配置重建 HSL 状态，
+ *       因此这里对每个组都建一次条目即可。
+ */
+static int laguard_set_category(struct vty *vty, const char *type,
+				const char *act, bool destroy)
 {
 	const char *pname = laguard_ctx_name(vty, "profile");
-	char px[XPATH_MAXLEN];
+	enum zebra_laguard_category cat;
+	int groups[4];
+	int n, i;
 	char xpath[XPATH_MAXLEN];
 
 	if (!pname)
 		return CMD_WARNING;
-	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
 
-	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
-	if (!laguard_dnode_exists(vty, xpath))
-		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
-	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']/action", type);
-	nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, act);
+	cat = zebra_laguard_cat_from_name(type);
+	if ((int)cat < 0) {
+		vty_out(vty, "%% Unknown attack category '%s'\n", type);
+		return CMD_WARNING;
+	}
+
+	n = zebra_laguard_cat_expand(cat, groups, 4);
+	if (n <= 0)
+		return CMD_WARNING;
+
+	for (i = 0; i < n; i++) {
+		const char *gname = hsl_laguard_mal_name(groups[i]);
+
+		snprintf(xpath, sizeof(xpath), "./malformed[type='%s']",
+			 gname);
+		if (destroy) {
+			nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+			continue;
+		}
+		if (!laguard_dnode_exists(vty, xpath))
+			nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+		snprintf(xpath, sizeof(xpath),
+			 "./malformed[type='%s']/action", gname);
+		nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, act);
+	}
+
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAGUARD,
+		      "profile %s category %s -> %d group(s) %s", pname,
+		      zebra_laguard_cat_name(cat), n,
+		      destroy ? "destroy" : act);
 
 	return laguard_commit(vty, NULL);
 }
 
-DEFPY_YANG(laguard_malformed_set2, laguard_malformed_set2_cmd,
-	   "malformed <teardrop|frag-anomaly|icmp>$type action <drop|alert|drop-alert>$act",
-	   "Malformed packet check\n"
-	   "Teardrop\n"
-	   "Fragment anomaly\n"
-	   "ICMP anomaly\n"
-	   "Action on hit\n"
-	   "Drop the packet\n"
-	   "Alert (log) only\n"
-	   "Drop and alert\n")
+DEFPY_YANG(laguard_malformed_set, laguard_malformed_set_cmd,
+	   "malformed <land|ping-of-death|fragmentation|jumbo|smurf|fraggle|icmp>$type action <drop|alert|drop-alert>$act",
+	   LAGUARD_CAT_HELP_TYPE LAGUARD_ACT_HELP)
 {
-	const char *pname = laguard_ctx_name(vty, "profile");
-	char px[XPATH_MAXLEN];
-	char xpath[XPATH_MAXLEN];
-
-	if (!pname)
-		return CMD_WARNING;
-	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
-
-	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
-	if (!laguard_dnode_exists(vty, xpath))
-		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
-	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']/action", type);
-	nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, act);
-
-	return laguard_commit(vty, NULL);
+	return laguard_set_category(vty, type, act, false);
 }
 
 DEFPY_YANG(no_laguard_malformed, no_laguard_malformed_cmd,
-	   "no malformed <land|land-port|ping-of-death|jumbo|smurf|fraggle>$type",
-	   NO_STR "Malformed packet check\n"
-	   "LAND attack\n" "LAND with equal ports\n" "Ping of death\n"
-	   "Jumbo / oversize / trailing bytes\n" "Smurf attack\n"
-	   "Fraggle attack\n")
+	   "no malformed <land|ping-of-death|fragmentation|jumbo|smurf|fraggle|icmp>$type",
+	   NO_STR LAGUARD_CAT_HELP_TYPE)
 {
-	const char *pname = laguard_ctx_name(vty, "profile");
-	char px[XPATH_MAXLEN];
-	char xpath[XPATH_MAXLEN];
-
-	if (!pname)
-		return CMD_WARNING;
-	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
-	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
-	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
-	return laguard_commit(vty, NULL);
-}
-
-DEFPY_YANG(no_laguard_malformed2, no_laguard_malformed2_cmd,
-	   "no malformed <teardrop|frag-anomaly|icmp>$type",
-	   NO_STR "Malformed packet check\n"
-	   "Teardrop\n" "Fragment anomaly\n" "ICMP anomaly\n")
-{
-	const char *pname = laguard_ctx_name(vty, "profile");
-	char px[XPATH_MAXLEN];
-	char xpath[XPATH_MAXLEN];
-
-	if (!pname)
-		return CMD_WARNING;
-	snprintf(px, sizeof(px), LAG_XP_PROFILE, pname);
-	snprintf(xpath, sizeof(xpath), "./malformed[type='%s']", type);
-	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
-	return laguard_commit(vty, NULL);
+	return laguard_set_category(vty, type, NULL, true);
 }
 
 DEFPY_YANG(no_firewall_profile, no_firewall_profile_cmd,
@@ -705,9 +715,10 @@ DEFPY(show_firewall_interface, show_firewall_interface_cmd,
 }
 
 DEFPY(show_firewall_laguard, show_firewall_laguard_cmd,
-      "show firewall laguard [status$status|statistics$stats|alert$alert]",
+      "show firewall laguard [status$status|statistics$stats|alert$alert|detail$detail]",
       SHOW_STR FIREWALL_STR "Laguard\n"
-      "Status\n" "Statistics\n" "Recent alerts\n")
+      "Status\n" "Statistics\n" "Recent alerts\n"
+      "Per-detection detail (27 points)\n")
 {
 	struct zebra_laguard_global g;
 	uint64_t ok, fail, seen, supp, drop, punt;
@@ -720,8 +731,9 @@ DEFPY(show_firewall_laguard, show_firewall_laguard_cmd,
 		size_t n = 0, i;
 
 		zebra_laguard_alert_drain(rows, &n);
-		vty_out(vty, "%-10s %-10s %-16s %-10s %-22s %s\n", "Time",
-			"Zone", "Attack", "Interface", "Source", "Destination");
+		vty_out(vty, "%-10s %-10s %-16s %-18s %-10s %-22s %s\n",
+			"Time", "Zone", "Category", "Detection", "Interface",
+			"Source", "Destination");
 		for (i = 0; i < n; i++) {
 			char sbuf[INET6_ADDRSTRLEN] = "-";
 			char dbuf[INET6_ADDRSTRLEN] = "-";
@@ -739,9 +751,10 @@ DEFPY(show_firewall_laguard, show_firewall_laguard_cmd,
 					  sizeof(dbuf));
 			}
 			vty_out(vty,
-				"%-10.0f %-10s %-16s %-10s %-22s %s\n",
+				"%-10.0f %-10s %-16s %-18s %-10s %-22s %s\n",
 				rows[i].ts, rows[i].zone,
-				zebra_laguard_mal_name(rows[i].attack),
+				zebra_laguard_attack_cat_name(rows[i].attack),
+				zebra_laguard_attack_name(rows[i].attack),
 				rows[i].ifname, sbuf, dbuf);
 		}
 		if (!n)
@@ -772,33 +785,79 @@ DEFPY(show_firewall_laguard, show_firewall_laguard_cmd,
 				" packet counters shown as last known values\n",
 				strerror(-sync_rv));
 
-		vty_out(vty, "\nPer-attack statistics (%d detection points):\n",
-			ZEBRA_LAGUARD_ATTACK_MAX);
-		vty_out(vty, "%-20s %-8s %-12s %-12s %s\n", "Attack",
-			"Enabled", "Action", "Packets", "Alerts");
-		for (a = 0; a < ZEBRA_LAGUARD_ATTACK_MAX; a++) {
-			struct zebra_laguard_attack_row r;
-			const char *act = "-";
+		/* 先按 27 个检测点取数，再分别做类别汇总与明细。 */
+		{
+			struct zebra_laguard_attack_row all[ZEBRA_LAGUARD_ATTACK_MAX];
+			uint64_t cat_pkt[ZLG_CAT_MAX] = {0};
+			uint64_t cat_alert[ZLG_CAT_MAX] = {0};
+			uint8_t cat_enabled[ZLG_CAT_MAX] = {0};
 
-			if (zebra_laguard_attack_stats_get((uint8_t)a, &r))
-				continue;
+			memset(all, 0, sizeof(all));
+			for (a = 0; a < ZEBRA_LAGUARD_ATTACK_MAX; a++) {
+				int c;
 
-			if (r.enabled)
-				act = zebra_laguard_action_mask_name(r.actions);
+				if (zebra_laguard_attack_stats_get((uint8_t)a,
+								   &all[a]))
+					continue;
 
-			vty_out(vty, "%-20s %-8s %-12s %-12" PRIu64 " %" PRIu64
-				    "\n",
-				zebra_laguard_attack_name(a),
-				r.enabled ? "yes" : "no", act, r.packets,
-				r.alerts);
+				c = zebra_laguard_attack_cat_of_attack(a);
+				if (c >= 0) {
+					cat_pkt[c] += all[a].packets;
+					cat_alert[c] += all[a].alerts;
+					cat_enabled[c] |= all[a].enabled;
+				}
 
-			tot_pkt += r.packets;
-			tot_alert += r.alerts;
+				tot_pkt += all[a].packets;
+				tot_alert += all[a].alerts;
+			}
+
+			if (!detail) {
+				int c;
+
+				vty_out(vty,
+					"\nPer-category statistics (%d categories):\n",
+					ZLG_CAT_MAX);
+				vty_out(vty,
+					"%-20s %-8s %-12s %s\n",
+					"Category", "Enabled", "Packets",
+					"Alerts");
+				for (c = 0; c < ZLG_CAT_MAX; c++)
+					vty_out(vty,
+						"%-20s %-8s %-12" PRIu64
+						" %" PRIu64 "\n",
+						zebra_laguard_cat_name(c),
+						cat_enabled[c] ? "yes" : "no",
+						cat_pkt[c], cat_alert[c]);
+			} else {
+				vty_out(vty,
+					"\nPer-detection statistics (%d points):\n",
+					ZEBRA_LAGUARD_ATTACK_MAX);
+				vty_out(vty,
+					"%-20s %-16s %-8s %-12s %s\n",
+					"Detection", "Category", "Enabled",
+					"Packets", "Alerts");
+				for (a = 0; a < ZEBRA_LAGUARD_ATTACK_MAX; a++) {
+					const char *act = "-";
+
+					if (all[a].enabled)
+						act = zebra_laguard_action_mask_name(
+							all[a].actions);
+					(void)act;
+					vty_out(vty,
+						"%-20s %-16s %-8s %-12" PRIu64
+						" %" PRIu64 "\n",
+						zebra_laguard_attack_name(a),
+						zebra_laguard_attack_cat_name(a),
+						all[a].enabled ? "yes" : "no",
+						all[a].packets, all[a].alerts);
+				}
+			}
+
+			vty_out(vty,
+				"\nTotals: packets=%" PRIu64 "  alerts=%" PRIu64
+				"\n",
+				tot_pkt, tot_alert);
 		}
-
-		vty_out(vty, "\nTotals: packets=%" PRIu64 "  alerts=%" PRIu64
-			    "\n",
-			tot_pkt, tot_alert);
 		return CMD_SUCCESS;
 	}
 
@@ -916,9 +975,7 @@ void laguard_cli_init(void)
 	install_element(LAGUARD_PROFILE_NODE, &laguard_profile_desc_cmd);
 	install_element(LAGUARD_PROFILE_NODE, &no_laguard_profile_desc_cmd);
 	install_element(LAGUARD_PROFILE_NODE, &laguard_malformed_set_cmd);
-	install_element(LAGUARD_PROFILE_NODE, &laguard_malformed_set2_cmd);
 	install_element(LAGUARD_PROFILE_NODE, &no_laguard_malformed_cmd);
-	install_element(LAGUARD_PROFILE_NODE, &no_laguard_malformed2_cmd);
 	install_default(LAGUARD_PROFILE_NODE);
 
 	/* zone 视图 */
