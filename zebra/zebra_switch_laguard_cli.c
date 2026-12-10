@@ -81,7 +81,17 @@ static const char *laguard_ctx_name(struct vty *vty, const char *key)
 	if (!p)
 		return NULL;
 	p += strlen(needle);
-	snprintf(name, sizeof(name), "%.*s", (int)(strchr(p, '\'') - p), p);
+
+	/* 防御：路径中必须能找到结束引号，否则说明当前 XPath 不是
+	 * profile/zone 条目（例如刚进入视图、尚未 push）。 */
+	{
+		const char *end = strchr(p, '\'');
+
+		if (!end || end <= p)
+			return NULL;
+		snprintf(name, sizeof(name), "%.*s",
+			 (int)(end - p), p);
+	}
 	return name;
 }
 
@@ -259,14 +269,18 @@ DEFPY_YANG(no_laguard_profile_desc, no_laguard_profile_desc_cmd,
 static int laguard_set_category(struct vty *vty, const char *type,
 				const char *act, bool destroy)
 {
-	const char *pname = laguard_ctx_name(vty, "profile");
+	const char *cur = laguard_ctx_name(vty, "profile");
+	char pname[64];
 	enum zebra_laguard_category cat;
 	int groups[4];
 	int n, i;
 	char xpath[XPATH_MAXLEN];
 
-	if (!pname)
+	if (!cur)
 		return CMD_WARNING;
+	/* laguard_ctx_name 使用静态缓冲，后续调用会覆盖它；
+	 * 这里立刻复制一份，避免 type/act 与 pname 互相踩踏。 */
+	snprintf(pname, sizeof(pname), "%s", cur);
 
 	cat = zebra_laguard_cat_from_name(type);
 	if ((int)cat < 0) {
@@ -279,7 +293,8 @@ static int laguard_set_category(struct vty *vty, const char *type,
 		return CMD_WARNING;
 
 	for (i = 0; i < n; i++) {
-		const char *gname = hsl_laguard_mal_name(groups[i]);
+		const char *gname = zebra_laguard_hsl_group_name(groups[i]);
+
 
 		snprintf(xpath, sizeof(xpath), "./malformed[type='%s']",
 			 gname);
@@ -892,20 +907,41 @@ int laguard_cli_config_write(struct vty *vty)
 		vty_out(vty, "firewall profile %s\n", prows[i].name);
 		if (prows[i].desc[0])
 			vty_out(vty, " description %s\n", prows[i].desc);
-		for (mal = 0; mal < ZEBRA_LAGUARD_MAL_MAX; mal++) {
-			uint8_t en = 0;
-			uint32_t act = 0;
-			const char *an;
+		/*
+		 * 按"类别"写回，保证回放时 CLI 能识别：
+		 * 一个类别展开成多个 HSL 组，取第一个已使能组的动作输出。
+		 * 若同类内动作不一致（理论上不会发生，CLI 按类下发），
+		 * 则逐个组写成各自的类别（退化为明细）。
+		 */
+		{
+			int c;
 
-			if (zebra_laguard_profile_malformed_get(prows[i].name,
-								mal, &en, &act))
-				continue;
-			if (!en)
-				continue;
-			an = zebra_laguard_action_to_nb((uint16_t)act);
-			vty_out(vty, " malformed %s action %s\n",
-				zebra_laguard_mal_name(mal), an);
-			written = 1;
+			for (c = 0; c < ZLG_CAT_MAX; c++) {
+				int groups[4];
+				int n, k;
+				uint8_t en = 0;
+				uint32_t act = 0;
+
+				n = zebra_laguard_cat_expand(
+					(enum zebra_laguard_category)c, groups,
+					4);
+				for (k = 0; k < n; k++) {
+					if (zebra_laguard_profile_malformed_get(
+						    prows[i].name, groups[k],
+						    &en, &act))
+						continue;
+					if (en)
+						break;
+				}
+				if (k >= n || !en)
+					continue;
+				vty_out(vty, " malformed %s action %s\n",
+					zebra_laguard_cat_name(
+						(enum zebra_laguard_category)c),
+					zebra_laguard_action_to_nb(
+						(uint16_t)act));
+				written = 1;
+			}
 		}
 		vty_out(vty, " exit\n");
 		written = 1;

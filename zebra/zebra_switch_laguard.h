@@ -212,6 +212,8 @@ int zebra_laguard_cat_expand(enum zebra_laguard_category cat, int *out,
 int zebra_laguard_attack_cat_of_attack(int attack);
 /* 原子攻击编号 -> 类别名；不归类时返回 "-"。 */
 const char *zebra_laguard_attack_cat_name(int attack);
+/* HSL 检测组索引 -> 组名（zebra 侧字面量表）；越界返回 NULL。 */
+const char *zebra_laguard_hsl_group_name(int group);
 
 #ifdef __cplusplus
 }

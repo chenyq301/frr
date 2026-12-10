@@ -567,6 +567,18 @@ static const char *const laguard_cat_names[ZLG_CAT_MAX] = {
 	[ZLG_CAT_ICMP] = "icmp",
 };
 
+/*
+ * HSL 检测组索引 -> 组名（与 hsl_laguard_mal_type 同序）。
+ *
+ * 这里维护一份字面量表，而不是调用 hsl_laguard_mal_name()：
+ * 后者返回 HSL 内部静态表的指针，跨编译单元使用时若对象布局不一致
+ * 会出现非法指针（实测曾导致 snprintf 崩溃）。
+ */
+static const char *const laguard_hsl_group_names[HSL_LAGUARD_MAL_MAX] = {
+	"land", "land-port", "ping-of-death", "jumbo", "smurf",
+	"fraggle", "teardrop", "frag-anomaly", "icmp",
+};
+
 /* 类别 -> HSL 检测组（以 -1 结尾）。 */
 static const int laguard_cat_groups[ZLG_CAT_MAX][3] = {
 	[ZLG_CAT_LAND] = { HSL_LAGUARD_MAL_LAND, HSL_LAGUARD_MAL_LAND_PORT,
@@ -621,6 +633,13 @@ static const signed char laguard_attack_cat[ZEBRA_LAGUARD_ATTACK_MAX] = {
 	[26] = -1,
 };
 
+const char *zebra_laguard_hsl_group_name(int group)
+{
+	if (group < 0 || group >= HSL_LAGUARD_MAL_MAX)
+		return NULL;
+	return laguard_hsl_group_names[group];
+}
+
 const char *zebra_laguard_cat_name(enum zebra_laguard_category cat)
 {
 	if ((int)cat < 0 || cat >= ZLG_CAT_MAX)
@@ -638,14 +657,8 @@ int zebra_laguard_cat_from_name(const char *name)
 		if (!strcmp(name, laguard_cat_names[i]))
 			return i;
 
-	/* 旧组名兼容：历史配置与脚本仍可用。 */
-	if (!strcmp(name, "land-port") || !strcmp(name, "land-v6"))
-		return ZLG_CAT_LAND;
-	if (!strcmp(name, "teardrop") || !strcmp(name, "frag-anomaly")
-	    || !strcmp(name, "frag"))
-		return ZLG_CAT_FRAGMENTATION;
-	if (!strcmp(name, "jumbo-option"))
-		return ZLG_CAT_JUMBO;
+	/* 不做旧名兼容：CLI 枚举只接受 7 个类别名，
+	 * 旧写法（teardrop / frag-anomaly / land-port）在解析阶段即被拒绝。 */
 	return -1;
 }
 
