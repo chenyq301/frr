@@ -140,7 +140,6 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_switch_hal.c \
 	zebra/zebra_switch_show.c \
 	zebra/zebra_switch_cli.c \
-	zebra/zebra_switch_port_cli.c \
 	zebra/zebra_mirror.c \
 	zebra/zebra_mirror_show.c \
 	zebra/zebra_mirror_hal.c \
@@ -204,7 +203,6 @@ clippy_scan += \
 	zebra/zebra_switch_laguard_cli.c \
 	zebra/zebra_arp.c \
 	zebra/zebra_hal_if.c \
-	zebra/zebra_switch_port_cli.c \
 	# end
 
 nobase_pkginclude_HEADERS += \

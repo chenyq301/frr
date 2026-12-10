@@ -515,7 +515,6 @@ int main(int argc, char **argv)
 	 */
 	if_cmd_init_default();
 	zebra_switch_cli_init();
-	zebra_switch_port_cli_init();
 	zebra_debug_init();
 
 	/* Open Zebra API server socket */

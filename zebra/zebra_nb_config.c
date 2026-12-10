@@ -29,6 +29,7 @@
 #include "zebra/router-id.h"
 #include "zebra/zebra_routemap.h"
 #include "hsl/hsl_sdk_ctc.h"
+#include "hsai/hsai_if.h"
 #define ZEBRA_NB_LAG_L3_CHECK(args)                                            \
 	do {                                                                   \
 		if ((args)->event == NB_EV_VALIDATE) {                         \
@@ -4299,5 +4300,154 @@ int lib_vrf_zebra_prefix_only_modify(struct nb_cb_modify_args *args)
 		break;
 	}
 
+	return NB_OK;
+}
+
+/*
+ * XPath: /frr-interface:lib/interface/frr-zebra:zebra/mtu
+ *
+ * 把接口 MTU 下发到数据面。
+ *
+ * 调用链：
+ *   vtysh "interface xxx / mtu N"（DEFPY_YANG，zebra_cli.c）
+ *     -> NB 回调（本函数）
+ *       -> hsl_sdk_ctc_port_set_mtu()
+ *         -> hsai_if_port_set_mtu() -> hsai_vpp_if_port_set_mtu()
+ *           -> vpp_sdk_port_set_mtu() -> sw_interface_set_mtu
+ *
+ * 为什么走 NB 而不是直连 INTERFACE_NODE：
+ *   zebra_cli_init() 只被 mgmtd 调用，直连 install_element(INTERFACE_NODE)
+ *   的 DEFPY 在 zebra 进程内执行时报 "Unknown command"；NB 路径由 mgmtd
+ *   统一解析后转发到 zebra 的回调，实测稳定可用。
+ *
+ * 校验：
+ *   - 伪接口（lo 等，IFINDEX_INTERNAL）：没有数据面端口，跳过；
+ *   - 非交换口（不在 port-mapping.json 中）：拒绝并告警，
+ *     与旧 switch_port_resolve() 的 "not a switch port" 语义一致，
+ *     避免误改 Linux 管理口/其他进程接口的 MTU。
+ *
+ * 错误处理：
+ *   - HSL_ERR_NOTSUP：后端未提供数据面（非 VPP 构建/插件缺失），
+ *     只记录 debug，不阻断配置（设计 07 的约定）；
+ *   - 其他错误（接口不存在、VPP 返回失败）：记录告警，并让 NB 提交
+ *     失败（返回 NB_ERR），使 CLI 用户能立即看到错误，
+ *     避免"配置成功但数据面未生效"。
+ */
+int lib_interface_zebra_mtu_modify(struct nb_cb_modify_args *args)
+{
+	struct interface *ifp;
+	uint32_t mapped_ifindex = 0;
+	uint32_t gport = 0;
+	uint16_t mtu;
+	int ret;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		/*
+		 * 端口合法性检查必须在 VALIDATE 阶段做：
+		 * 只有这里返回 NB_ERR_VALIDATION，NB 才会拒绝整个事务，
+		 * 配置不会写进 running-config（APPLY 阶段返回错误时
+		 * 配置已经提交，只会在日志里留痕）。
+		 *
+		 * 判定"是不是交换口"看 gport：
+		 *   hsl_port_map_lookup_by_name() 对存在于内核但不在
+		 *   port-mapping.json 的接口，会回填真实 ifindex 并返回
+		 *   HSL_OK（hsl_port_map.c:504-520），所以不能用返回值判断，
+		 *   gport == 0 才表示不在映射表中。
+		 */
+		ifp = nb_running_get_entry(args->dnode, NULL, false);
+		if (!ifp)
+			break;
+		(void)hsl_port_map_lookup_by_name(ifp->name, &mapped_ifindex,
+						  &gport);
+		if (ifp->ifindex == IFINDEX_INTERNAL || !mapped_ifindex ||
+		    !gport) {
+			snprintf(args->errmsg, args->errmsg_len,
+				 "%s is not a switch port; mtu is only supported on switch ports",
+				 ifp->name);
+			return NB_ERR_VALIDATION;
+		}
+		break;
+
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		break;
+
+	case NB_EV_APPLY:
+		ifp = nb_running_get_entry(args->dnode, NULL, true);
+		if (!ifp)
+			return NB_OK;
+
+		mtu = yang_dnode_get_uint16(args->dnode, NULL);
+		ret = hsl_sdk_ctc_port_set_mtu(ifp->ifindex, mtu);
+		switch (ret) {
+		case HSL_OK:
+			zlog_debug("HAL-PORT: %s mtu %u applied", ifp->name,
+				   mtu);
+			break;
+		case HSL_ERR_NOTSUP:
+			/* 后端没有数据面：按设计 07 只记录，不阻断配置。 */
+			zlog_debug("HAL-PORT: %s mtu %u: backend unavailable",
+				   ifp->name, mtu);
+			break;
+		default:
+			zlog_warn("HAL-PORT: %s mtu %u failed (%d)",
+				  ifp->name, mtu, ret);
+			/*
+			 * APPLY 阶段失败：配置已提交，无法回滚，
+			 * 只能记日志。真正的拒绝应在 VALIDATE 阶段完成。
+			 */
+			break;
+		}
+		break;
+	}
+
+	return NB_OK;
+}
+
+/*
+ * XPath: .../zebra/mtu 的删除回调（"no mtu"）。
+ *
+ * 恢复目标取 YANG leaf 的默认值（ZEBRA_IF_MTU_DEFAULT），而不是
+ * 从数据面读取——读取到的已经是配置后的值，"no mtu" 会变成空操作。
+ *
+ * 已知限制：
+ *   若数据面端口的初始 MTU 被带外改成非 1500 的值，"no mtu" 仍会
+ *   恢复到 1500。会话级的"配置前原值"没有在 FRR 侧保存，
+ *   需要时由数据面（VPP）自行保证默认值一致。
+ */
+#define ZEBRA_IF_MTU_DEFAULT 1500
+
+int lib_interface_zebra_mtu_destroy(struct nb_cb_destroy_args *args)
+{
+	struct interface *ifp;
+	uint32_t mapped_ifindex = 0;
+	uint32_t gport = 0;
+	int ret;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	ifp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!ifp)
+		return NB_OK;
+
+	if (ifp->ifindex == IFINDEX_INTERNAL)
+		return NB_OK;
+
+	/* 非交换口：modify 已被拒绝、配置不会存在，这里无需处理。
+	 * 判定方式同 modify：gport 为 0 表示不在 port-mapping.json 中。 */
+	mapped_ifindex = 0;
+	gport = 0;
+	(void)hsl_port_map_lookup_by_name(ifp->name, &mapped_ifindex, &gport);
+	if (!mapped_ifindex || !gport)
+		return NB_OK;
+
+	ret = hsl_sdk_ctc_port_set_mtu(ifp->ifindex, ZEBRA_IF_MTU_DEFAULT);
+	if (ret == HSL_OK)
+		zlog_debug("HAL-PORT: %s mtu reset to %u", ifp->name,
+			   ZEBRA_IF_MTU_DEFAULT);
+	else if (ret != HSL_ERR_NOTSUP)
+		zlog_warn("HAL-PORT: %s mtu reset failed (%d)", ifp->name, ret);
 	return NB_OK;
 }

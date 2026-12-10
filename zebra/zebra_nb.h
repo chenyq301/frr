@@ -114,6 +114,10 @@ int lib_interface_zebra_ipv6_addrs_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_multicast_modify(struct nb_cb_modify_args *args);
 int lib_interface_zebra_multicast_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_link_detect_modify(struct nb_cb_modify_args *args);
+
+/* 接口 MTU：NB 回调里经 HSAI 下发到数据面（vpp_sdk_port_set_mtu）。 */
+int lib_interface_zebra_mtu_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_mtu_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_enabled_modify(struct nb_cb_modify_args *args);
 int lib_interface_zebra_enabled_destroy(struct nb_cb_destroy_args *args);
 int lib_interface_zebra_bandwidth_modify(struct nb_cb_modify_args *args);

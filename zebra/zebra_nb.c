@@ -410,6 +410,13 @@ const struct frr_yang_module_info frr_zebra_info = {
 			}
 		},
 		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/mtu",
+			.cbs = {
+				.modify = lib_interface_zebra_mtu_modify,
+				.destroy = lib_interface_zebra_mtu_destroy,
+			}
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/enabled",
 			.cbs = {
 				.modify = lib_interface_zebra_enabled_modify,

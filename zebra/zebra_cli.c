@@ -474,6 +474,63 @@ DEFPY_YANG (linkdetect,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+/*
+ * 接口 MTU（NB 形式）。
+ *
+ * 说明：
+ *   - 与 shutdown / link-detect 相同，走 NB 路径；
+ *   - NB 命令由 mgmtd 解析并转发给 zebra 的 NB 回调，
+ *     因此必须放在 zebra_cli.c（被 libmgmt_be_nb 编译）；
+ *   - 下发：lib_interface_zebra_mtu_modify() -> HSL -> HSAI -> vpp-sdk；
+ *   - 边界：本文件只做配置读写（被 libmgmt_be_nb 编译，mgmtd 需要），
+ *     任何 HSL / HSAI 调用都必须留在 zebra_nb_config.c（只编进 zebra），
+ *     否则 mgmtd 链接失败。
+ */
+DEFPY_YANG(mtu_if,
+	mtu_if_cmd,
+	"mtu (576-9000)$mtu",
+	"Set Interface Maximum Transmission Unit\n"
+	"MTU (576-9000)\n")
+{
+	char value[8];
+
+	snprintf(value, sizeof(value), "%u", (unsigned)mtu);
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/mtu", NB_OP_CREATE,
+			      value);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+/*
+ * "no mtu" —— 删除 MTU 配置，destroy 回调把端口恢复为默认 MTU。
+ *
+ * 为什么单独一条命令而不是 "[no] mtu"：
+ *   带参数列表的 "[no] xxx [(a-b)$v]" 在 leaf 不存在时用 NB_OP_DELETE
+ *   会报 "Failed to apply configuration data"；FRR 的标准写法是独立
+ *   no 命令 + NB_OP_DESTROY（见 lib/if.c 的 no_interface_desc），
+ *   这样 "no mtu" 幂等，无论当前是否有配置都不会报错。
+ */
+DEFPY_YANG(no_mtu_if,
+	no_mtu_if_cmd,
+	"no mtu [(576-9000)]",
+	NO_STR
+	"Set Interface Maximum Transmission Unit\n"
+	"MTU (576-9000)\n")
+{
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/mtu", NB_OP_DESTROY,
+			      NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+static void lib_interface_zebra_mtu_cli_write(struct vty *vty,
+					      const struct lyd_node *dnode,
+					      bool show_defaults)
+{
+	vty_out(vty, " mtu %u\n", yang_dnode_get_uint16(dnode, NULL));
+	(void)show_defaults;
+}
+
 static void lib_interface_zebra_link_detect_cli_write(
 	struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
 {
@@ -3224,6 +3281,10 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 			.cbs.cli_show = lib_interface_zebra_link_detect_cli_write,
 		},
 		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/mtu",
+			.cbs.cli_show = lib_interface_zebra_mtu_cli_write,
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/enabled",
 			.cbs.cli_show = lib_interface_zebra_enabled_cli_write,
 		},
@@ -3583,10 +3644,6 @@ void zebra_cli_init(void)
 {
 	install_node(&link_params_node);
 	zebra_switch_cli_init();
-#ifndef INCLUDE_MGMTD_CMDDEFS_ONLY
-	/* 端口属性 CLI 只链接进 zebra（依赖 HSL），mgmtd 命令表不需要。 */
-	zebra_switch_port_cli_init();
-#endif
 	zebra_mirror_cli_init();
 	zebra_policy_cli_init();
 
@@ -3594,6 +3651,8 @@ void zebra_cli_init(void)
 	install_element(INTERFACE_NODE, &multicast_cmd);
 	install_element(INTERFACE_NODE, &mpls_cmd);
 	install_element(INTERFACE_NODE, &linkdetect_cmd);
+	install_element(INTERFACE_NODE, &mtu_if_cmd);
+	install_element(INTERFACE_NODE, &no_mtu_if_cmd);
 	install_element(INTERFACE_NODE, &shutdown_if_cmd);
 	install_element(INTERFACE_NODE, &bandwidth_if_cmd);
 	install_element(INTERFACE_NODE, &ip_address_cmd);
