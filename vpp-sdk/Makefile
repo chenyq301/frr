@@ -49,6 +49,7 @@ LDLIBS    = -lvppapiclient -lvapiclient -lvppinfra
 
 SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
        src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c \
+       src/vpp_sdk_route.c src/vpp_sdk_route_prefix.c src/vpp_sdk_route_shadow.c \
        src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
        src/vpp_sdk_scanguard.c src/vpp_sdk_scanguard_be.c \
        src/vpp_sdk_stats_delta.c
@@ -64,8 +65,10 @@ TEST_LAGUARD = tests/test_laguard_mock
 TEST_DDOSGUARD = tests/test_ddosguard_mock
 TEST_PORTMAP = tests/test_portmap
 TEST_IF_LIVE = tests/test_if_live
+TEST_ROUTE_LIVE = tests/test_route_live
 TEST_SCANGUARD = tests/test_scanguard_mock
 TEST_STATS = tests/test_stats_delta
+TEST_ROUTE = tests/test_route
 
 all: $(LIB)
 
@@ -93,6 +96,18 @@ $(TEST_LAGUARD): tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 		-DVAPI_EMIT_TYPES_ONLY -o $@ \
 		tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 		src/vpp_sdk_laguard.c src/vpp_sdk_util.c
+
+# route 模块 live 测试：需要 VPP 运行时。
+$(TEST_ROUTE_LIVE): tests/test_route_live.c $(LIB) include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_route_live.c \
+		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
+
+# route 模块单元测试：只链接纯逻辑（前缀解析 + 影子表），不依赖 VPP。
+$(TEST_ROUTE): tests/test_route.c src/vpp_sdk_route_prefix.c \
+	       src/vpp_sdk_route_shadow.c src/vpp_sdk_route.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ \
+		tests/test_route.c src/vpp_sdk_route_prefix.c \
+		src/vpp_sdk_route_shadow.c
 
 # 端口映射单元测试：只链接 portmap + util + 桩，不依赖 VPP 运行时。
 # portmap.c 用 -DVPP_SDK_PORTMAP_UNIT_TEST 编译，改用 tests/ 下的

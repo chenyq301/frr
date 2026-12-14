@@ -26,7 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hsai/hsai_route.h"
 #include "hsai/hsai_vpp_if.h"
+#include "hsai/hsai_vpp_route.h"
 #include "hsai/hsai_vpp_vlan.h"
 
 /* 当前后端标识。 */
@@ -258,6 +260,65 @@ int hsai_if_svi_set_admin(uint16_t vlan, bool up)
 	switch (hsai_backend()) {
 	case HSAI_BACKEND_VPP:
 		return hsai_map_rc(hsai_vpp_if_svi_set_admin(vlan, up));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * 路由模块（FIB）
+ *
+ * 调用链：
+ *   hsl_sdk_ctc_route_*（HSL 边界）
+ *     -> hsai_route_*（本文件，后端分发）
+ *       -> hsai_vpp_route_*（VPP 后端 -> vpp_sdk_route_*）
+ *
+ * -ENODEV -> NOTSUP：VPP 不可用（上层据此记录错误，不阻断配置提交）；
+ * -EINVAL -> INVALID：参数非法。
+ * ------------------------------------------------------------------------- */
+
+int hsai_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+		   uint32_t nh_ip, uint8_t type, uint8_t flags)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_route_add(vrf_id, prefix, len, nh_ip,
+						      type, flags));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+		      uint32_t nh_ip, uint8_t type, uint8_t flags)
+{
+	/* VPP 后端 add 即 upsert，update 直接复用。 */
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_route_add(vrf_id, prefix, len, nh_ip,
+						      type, flags));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_route_del(vrf_id, prefix, len));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_route_get(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+		   bool *exists)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_route_get(vrf_id, prefix, len, exists));
 	default:
 		return HSAI_STATUS_NOTSUP;
 	}

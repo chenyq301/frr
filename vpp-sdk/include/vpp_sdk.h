@@ -1218,6 +1218,165 @@ int vpp_sdk_stats_claim_exclusive_write(bool is_policer, uint32_t index);
 int vpp_sdk_stats_note_write(bool is_policer, uint32_t index);
 /* 返回 0 成功；-EINVAL 参数非法；-ENOSPC 记录表已满。 */
 
+/* ==================================================================
+ * route / nbr 模块（VRF / FIB / 邻居）
+ *
+ * 设计文档：~/opencode/vpp-sdk/route/03-vpp-sdk-route-nbr设计.md
+ *
+ * 对象模型：
+ *   table : IP 表（VRF），键 = (table_id, ipv6)；
+ *   route : 前缀路由，键 = (table_id, ipv6, prefix)，路径集整体替换；
+ *   nbr   : 邻居（IPv4=ARP，IPv6=ND），键 = (ipv6, ip, sw_if_index)。
+ *
+ * 通用约定：
+ *   - table_id = 0 是默认表，永远存在且不可删除；
+ *   - 前缀必须"主机位为 0"（如 10.1.0.0/24），否则返回 -EINVAL；
+ *   - 所有接口幂等：重复 set 视为覆盖，重复 del 视为成功；
+ *   - 返回值：0 成功；-EINVAL 参数非法；-ENODEV VPP 未连接；
+ *     -ENOSYS 当前 VPP 不支持；-ENOENT 查询不到；其余为 VPP retval。
+ * ================================================================== */
+
+/* 单条路由最多路径数（ECMP）。与 HSAI_ROUTE_MAX_PATHS 保持一致。 */
+#define VPP_SDK_ROUTE_MAX_PATHS 8
+
+/* 路径类型（fib_path_type 的子集）。 */
+enum vpp_sdk_path_type {
+	VPP_SDK_PATH_NORMAL = 0,	/* 正常转发（需 nh） */
+	VPP_SDK_PATH_DROP = 1,		/* 丢弃（blackhole） */
+	VPP_SDK_PATH_LOCAL = 2,		/* 本机接收（VPP 自动生成） */
+	VPP_SDK_PATH_ICMP_UNREACH = 3,	/* 回 ICMP 不可达 */
+	VPP_SDK_PATH_ICMP_PROHIBIT = 4,	/* 回 ICMP 禁止 */
+};
+
+/* 邻居标志（映射 ip_neighbor_flags）。 */
+#define VPP_SDK_NBR_F_STATIC (1u << 0)	/* 静态：接口 down 不清除 */
+#define VPP_SDK_NBR_F_NO_FIB (1u << 1)	/* 不生成主机路由 */
+
+/* 一条转发路径。 */
+struct vpp_sdk_route_path {
+	enum vpp_sdk_path_type type;	/* 默认 NORMAL */
+	char nh[64];			/* 下一跳地址文本；NORMAL 必填 */
+	uint32_t sw_if_index;		/* 出接口；0 = 由 VPP 递归解析 */
+	uint8_t weight;			/* ECMP 权重，0 视为 1 */
+	uint8_t preference;		/* 优先级，默认 0 */
+};
+
+/* 单条路由信息（route_get / route_dump 填充）。 */
+struct vpp_sdk_route_info {
+	uint32_t table_id;
+	bool ipv6;
+	char prefix[64];		/* "10.1.0.0/24" / "2001:db8::/64" */
+	uint8_t n_paths;
+	struct vpp_sdk_route_path paths[VPP_SDK_ROUTE_MAX_PATHS];
+	uint32_t stats_index;		/* VPP 统计索引（只读） */
+};
+
+/* 单条邻居信息（nbr_get / nbr_dump 填充）。 */
+struct vpp_sdk_nbr_info {
+	uint32_t table_id;		/* 出接口所在 VRF */
+	bool ipv6;
+	char ip[64];			/* 邻居地址文本 */
+	uint8_t mac[6];
+	uint32_t sw_if_index;
+	uint8_t flags;			/* VPP_SDK_NBR_F_* */
+	double age;			/* 老化秒（仅 dump） */
+};
+
+/* 路由遍历回调：返回 false 停止遍历。 */
+typedef bool (*vpp_sdk_route_cb_t)(const struct vpp_sdk_route_info *r,
+				   void *arg);
+/* 邻居遍历回调：返回 false 停止遍历。 */
+typedef bool (*vpp_sdk_nbr_cb_t)(const struct vpp_sdk_nbr_info *n, void *arg);
+
+/* ---------------- table（VRF） ---------------- */
+
+/**
+ * 创建（或复用）IP 表。table_id=0 直接返回 0。
+ * @param name 表名（可 NULL，VPP 自动命名）。
+ */
+int vpp_sdk_table_add(uint32_t table_id, bool ipv6, const char *name);
+
+/** 删除 IP 表。table_id=0 返回 -EINVAL；表非空 VPP 返回错误。 */
+int vpp_sdk_table_del(uint32_t table_id, bool ipv6);
+
+/** 查询表是否存在（table_id=0 恒存在）。 */
+int vpp_sdk_table_exists(uint32_t table_id, bool ipv6, bool *exists);
+
+/* ---------------- route（FIB） ---------------- */
+
+/**
+ * 设置路由（upsert，路径集整体替换）。
+ *
+ * @param table_id 目标 VRF；
+ * @param ipv6     true=IPv6；
+ * @param prefix   前缀文本，如 "10.1.0.0/24"（主机位必须为 0）；
+ * @param paths    路径数组，1..VPP_SDK_ROUTE_MAX_PATHS 项；
+ * @param n_paths  路径数量。
+ */
+int vpp_sdk_route_set(uint32_t table_id, bool ipv6, const char *prefix,
+		      const struct vpp_sdk_route_path *paths, uint8_t n_paths);
+
+/** 删除路由（删除该前缀全部路径）。不存在视为成功。 */
+int vpp_sdk_route_del(uint32_t table_id, bool ipv6, const char *prefix);
+
+/** 查询单条路由。不存在返回 -ENOENT；out 可为 NULL。 */
+int vpp_sdk_route_get(uint32_t table_id, bool ipv6, const char *prefix,
+		      struct vpp_sdk_route_info *out);
+
+/** 遍历某表全部路由。返回条数（>=0）或负错误。 */
+int vpp_sdk_route_dump(uint32_t table_id, bool ipv6,
+		       vpp_sdk_route_cb_t cb, void *arg);
+
+/**
+ * 删除表中全部非本机（LOCAL）路由。
+ * VPP 内建的 0.0.0.0/0 drop 与接口地址的 /32 local 不会被删除。
+ */
+int vpp_sdk_route_flush(uint32_t table_id, bool ipv6);
+
+/* ---------------- nbr（ARP / ND） ---------------- */
+
+/**
+ * 设置（upsert）静态邻居。
+ *
+ * @param table_id    仅用于校验/填充（不进入报文）；
+ * @param ipv6        true=ND，false=ARP；
+ * @param ip          邻居地址文本；
+ * @param mac         邻居 MAC（6 字节，不可全 0）；
+ * @param sw_if_index 出接口（HSAI 的 gport），**必需**；
+ * @param flags       VPP_SDK_NBR_F_*。
+ */
+int vpp_sdk_nbr_set(uint32_t table_id, bool ipv6, const char *ip,
+		    const uint8_t mac[6], uint32_t sw_if_index, uint8_t flags);
+
+/** 删除邻居。sw_if_index 必需且须与添加时一致。不存在视为成功。 */
+int vpp_sdk_nbr_del(bool ipv6, const char *ip, uint32_t sw_if_index);
+
+/** 查询单条邻居。不存在返回 -ENOENT。 */
+int vpp_sdk_nbr_get(bool ipv6, const char *ip, uint32_t sw_if_index,
+		    struct vpp_sdk_nbr_info *out);
+
+/**
+ * 遍历邻居。
+ * @param sw_if_index_scope 接口索引；0xFFFFFFFF 表示全部接口。
+ */
+int vpp_sdk_nbr_dump(bool ipv6, uint32_t sw_if_index_scope,
+		     vpp_sdk_nbr_cb_t cb, void *arg);
+
+/* ---------------- 接口属性（if 模块补充） ---------------- */
+
+/**
+ * 使能/关闭接口的 IPv4 或 IPv6。
+ * IPv6 使能会生成 link-local；关闭会清掉该接口全部 IPv6 地址。
+ * 由 FRR 的 "ipv6 enable" CLI 触发，SDK 不隐式调用。
+ */
+int vpp_sdk_if_set_ip_enable(uint32_t sw_if_index, bool ipv6, bool up);
+
+/** 把接口绑定到指定 VRF（sw_interface_set_table）。 */
+int vpp_sdk_if_set_table(uint32_t sw_if_index, bool ipv6, uint32_t table_id);
+
+/** 查询接口所属 VRF（sw_interface_get_table）。 */
+int vpp_sdk_if_get_table(uint32_t sw_if_index, bool ipv6, uint32_t *table_id);
+
 #ifdef __cplusplus
 }
 #endif

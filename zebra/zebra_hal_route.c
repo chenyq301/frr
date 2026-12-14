@@ -746,11 +746,20 @@ void zebra_hal_route_install(struct route_node *rn, struct route_entry *re,
 		if (p->prefixlen == 32) {
 			/* ARP /32 host route: point at the HOST. */
 			nh_ip = prefix;
-		} else {
+		} else if (re->type == ZEBRA_ROUTE_CONNECT) {
+			/*
+			 * 真正的 connected 路由（接口地址的网段）：
+			 * VPP 会根据接口地址自动生成，这里只做标记。
+			 */
 			type = HSL_ROUTE_CONNECTED;
 			flags |= HSL_ROUTE_F_CONNECTED;
 			nh_ip = 0;
 		}
+		/*
+		 * 其他"指向出接口"的路由（static 等）不是 connected：
+		 * 保持为默认类型、无下一跳，由 HSAI 按"仅指定出接口"
+		 * 处理。这里不设 CONNECTED 标志，避免被后端跳过。
+		 */
 	}
 
 	if (p->prefixlen == 32 && is_ifindex && !is_blackhole &&

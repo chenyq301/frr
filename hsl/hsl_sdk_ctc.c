@@ -35,6 +35,10 @@
 #include "hsai/hsai.h"
 /* 接口模块（port / SVI）的 HSAI 边界定义。 */
 #include "hsai/hsai_if.h"
+/* 路由模块（FIB）的 HSAI 边界定义。 */
+#include "hsai/hsai_route.h"
+/* HSL_ROUTE_F_* 枚举（标志换算需要）。 */
+#include "hsl/hsl_route.h"
 
 #ifdef HSL_USE_REAL_CTC
 /*
@@ -2466,6 +2470,31 @@ void hsl_sdk_ctc_pkt_sim_rx(uint32_t port_index, uint16_t vlan,
 static uint32_t hsl_sdk_host_seq;
 static uint32_t hsl_sdk_nexthop_seq = 0x1000;
 
+
+/*
+ * HSL 路由标志 -> HSAI 路由标志。
+ *
+ * 为什么不能直接强转：
+ *   hsl_route_flag 与 hsai_route_flag 的位值不同：
+ *     HSL: HOST_ROUTE=1<<0, BLACKHOLE=1<<1, CONNECTED=1<<2, LOCAL=1<<3
+ *     HSAI: BLACKHOLE=1<<0, CONNECTED=1<<1, LOCAL=1<<2, HOST_ROUTE=1<<3
+ *   直接强转会把 BLACKHOLE 变成 HOST_ROUTE，导致路由错误。
+ */
+static uint8_t hsl_route_flags_to_hsai(uint32_t flags)
+{
+	uint8_t out = 0;
+
+	if (flags & HSL_ROUTE_F_BLACKHOLE)
+		out |= HSAI_ROUTE_F_BLACKHOLE;
+	if (flags & HSL_ROUTE_F_CONNECTED)
+		out |= HSAI_ROUTE_F_CONNECTED;
+	if (flags & HSL_ROUTE_F_LOCAL)
+		out |= HSAI_ROUTE_F_LOCAL;
+	if (flags & HSL_ROUTE_F_HOST_ROUTE)
+		out |= HSAI_ROUTE_F_HOST_ROUTE;
+	return out;
+}
+
 int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 			 uint16_t vlan, uint32_t gport, uint8_t subif,
 			 uint32_t *arp_id, uint32_t *nexthop_id)
@@ -2528,44 +2557,84 @@ int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip)
 int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 			  uint32_t nh_ip, uint32_t flags)
 {
-	int ret = hsai_done("hsai_ipuc_fib_ipv4_default_add", 0);
+	int ret;
 
-	if (ret)
-		return HSL_ERR_SDK;
+	/*
+	 * 真实下发：hsai_route_add -> hsai_vpp_route_add -> vpp_sdk_route_set。
+	 *
+	 * flags 是 HSL_ROUTE_F_*，转换成 HSAI_ROUTE_F_*（两者按位一一对应，
+	 * 见 hsl_route.h 与 hsai_route.h 的枚举定义）。
+	 */
+	ret = hsai_route_add(vrf_id, prefix, len, nh_ip,
+			     (flags & HSL_ROUTE_F_BLACKHOLE)
+				     ? HSAI_ROUTE_TYPE_BLACKHOLE
+				     : HSAI_ROUTE_TYPE_DEFAULT,
+			     hsl_route_flags_to_hsai(flags));
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
-		"HSAI-API hsai_ipuc_fib_ipv4_default_add vrf=%u "
-		"prefix=0x%08x/%u nh=0x%08x flags=0x%x",
-		vrf_id, prefix, len, nh_ip, flags);
-	return HSL_OK;
+		"HSAI-API hsai_route_add vrf=%u prefix=0x%08x/%u nh=0x%08x "
+		"flags=0x%x ret=%d",
+		vrf_id, prefix, len, nh_ip, flags, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
 
 int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 			     uint32_t nh_ip, uint32_t flags)
 {
-	int ret = hsai_done("hsai_ipuc_fib_ipv4_default_set", 0);
+	int ret;
 
-	if (ret)
-		return HSL_ERR_SDK;
+	/* 与 add 相同的 upsert 语义（VPP 后端天然覆盖）。 */
+	ret = hsai_route_update(vrf_id, prefix, len, nh_ip,
+				(flags & HSL_ROUTE_F_BLACKHOLE)
+					? HSAI_ROUTE_TYPE_BLACKHOLE
+					: HSAI_ROUTE_TYPE_DEFAULT,
+				hsl_route_flags_to_hsai(flags));
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
-		"HSAI-API hsai_ipuc_fib_ipv4_default_set vrf=%u "
-		"prefix=0x%08x/%u nh=0x%08x flags=0x%x",
-		vrf_id, prefix, len, nh_ip, flags);
-	return HSL_OK;
+		"HSAI-API hsai_route_update vrf=%u prefix=0x%08x/%u "
+		"nh=0x%08x flags=0x%x ret=%d",
+		vrf_id, prefix, len, nh_ip, flags, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
 
 int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
 {
-	int ret = hsai_done("hsai_ipuc_fib_ipv4_del", 0);
-
-	if (ret)
-		return HSL_ERR_SDK;
+	int ret = hsai_route_del(vrf_id, prefix, len);
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
-		"HSAI-API hsai_ipuc_fib_ipv4_del vrf=%u prefix=0x%08x/%u",
-		vrf_id, prefix, len);
-	return HSL_OK;
+		"HSAI-API hsai_route_del vrf=%u prefix=0x%08x/%u ret=%d",
+		vrf_id, prefix, len, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
 
 int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,

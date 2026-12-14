@@ -93,4 +93,26 @@ int hsai_if_svi_add_addr(uint16_t vlan, const char *addr);
 int hsai_if_svi_del_addr(uint16_t vlan, const char *addr);
 int hsai_if_svi_set_admin(uint16_t vlan, bool up);
 
+/* ---- 路由模块（FIB） ---- */
+
+/*
+ * IPv4 路由下发/删除。
+ *
+ * prefix / nh_ip 为网络序 uint32（与 HSL 一致）；len 为掩码长度。
+ * type 见 enum hsai_route_type，flags 见 enum hsai_route_flag
+ * （hsai/hsai_route.h）。
+ *
+ * 语义：
+ *   - add/update 都是 upsert（VPP 后端天然覆盖）；
+ *   - 下一跳不可达不报错，后端保持递归解析；
+ *   - connected/local 由后端跳过（VPP 自动生成）。
+ */
+int hsai_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+		   uint32_t nh_ip, uint8_t type, uint8_t flags);
+int hsai_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+		      uint32_t nh_ip, uint8_t type, uint8_t flags);
+int hsai_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len);
+int hsai_route_get(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+		   bool *exists);
+
 #endif /* HSAI_H */

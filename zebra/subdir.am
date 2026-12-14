@@ -164,6 +164,7 @@ zebra_zebra_SOURCES = \
 	hsai/hsai.c \
 	hsai/hsai_vpp_vlan.c \
 	hsai/hsai_vpp_if.c \
+	hsai/hsai_vpp_route.c \
 	hsl/hsl_mirror.c \
 	hsl/hsl_laguard.c \
 	hsl/hsl_route.c \
@@ -264,6 +265,8 @@ nobase_pkginclude_HEADERS += \
 	hsai/hsai_log.h \
 	hsai/hsai_if.h \
 	hsai/hsai_vpp_if.h \
+	hsai/hsai_vpp_route.h \
+	hsai/hsai_route.h \
 	hsai/hsai_vpp_vlan.h \
 	hsl/hsl_mirror.h \
 	hsl/hsl_laguard.h \

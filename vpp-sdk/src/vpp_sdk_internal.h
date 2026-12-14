@@ -57,6 +57,7 @@
 #define VPP_ERR_ADDR_IN_USE (-105)   /* ADDRESS_IN_USE：接口地址重复 */
 #define VPP_ERR_ADDR_NOT_FOUND (-60) /* ADDRESS_NOT_FOUND_FOR_INTERFACE */
 #define VPP_ERR_NO_SUCH_BD (-3)      /* NO_SUCH_FIB：BD/表不存在 */
+#define VPP_ERR_VALUE_EXIST (-81)    /* VALUE_EXIST：IP 协议已在该接口使能 */
 
 /*
  * 一个 Linux/VPP 端口的影子状态。
