@@ -27,9 +27,11 @@
 #include <string.h>
 
 #include "hsai/hsai_nbr.h"
+#include "hsai/hsai_pkt.h"
 #include "hsai/hsai_route.h"
 #include "hsai/hsai_vpp_if.h"
 #include "hsai/hsai_vpp_nbr.h"
+#include "hsai/hsai_vpp_pkt.h"
 #include "hsai/hsai_vpp_route.h"
 #include "hsai/hsai_vpp_vlan.h"
 
@@ -387,6 +389,112 @@ int hsai_nbr_get(uint16_t vrf_id, uint32_t ip, uint32_t gport, bool *exists)
 	switch (hsai_backend()) {
 	case HSAI_BACKEND_VPP:
 		return hsai_map_rc(hsai_vpp_nbr_get(vrf_id, ip, gport, exists));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * 报文模块（L2 控制面上送/下发）
+ *
+ * 调用链：
+ *   hsl_sdk_ctc_pkt_*（HSL 边界）
+ *     -> hsai_pkt_*（本文件，后端分发）
+ *       -> hsai_vpp_pkt_*（VPP 后端 -> vpp_sdk_packet_*）
+ * ------------------------------------------------------------------------- */
+
+bool hsai_pkt_supported(void)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_vpp_pkt_supported();
+	default:
+		return false;
+	}
+}
+
+int hsai_pkt_init(hsai_pkt_rx_cb cb, void *cookie)
+{
+	int rc;
+
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		rc = hsai_vpp_pkt_init(cb, cookie);
+		/*
+		 * -EBUSY 单独透传（已有客户端占用，独占语义），
+		 * 其余按统一映射（-ENOSYS/-ENODEV -> NOTSUP）。
+		 */
+		if (rc == -EBUSY)
+			return HSAI_STATUS_EXIST;
+		return hsai_map_rc(rc);
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_global_class_set(uint8_t cls, bool enable, uint8_t action)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_pkt_global_class_set(cls, enable,
+								action));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_pkt_port_action_set(gport, cls,
+								action));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_class_dst_add(uint8_t cls, const uint8_t dst_mac[6],
+			   uint16_t ethertype)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_pkt_class_dst_add(cls, dst_mac, ethertype));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_class_dst_del(uint8_t cls, const uint8_t dst_mac[6],
+			   uint16_t ethertype)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_pkt_class_dst_del(cls, dst_mac, ethertype));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_tx(uint32_t gport, uint16_t vlan, uint32_t flags,
+		const void *data, size_t len)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_pkt_tx(gport, vlan, flags, data, len));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_set_l2_inject_if(uint32_t gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_pkt_set_l2_inject_if(gport));
 	default:
 		return HSAI_STATUS_NOTSUP;
 	}

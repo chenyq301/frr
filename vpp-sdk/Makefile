@@ -50,8 +50,10 @@ LDLIBS    = -lvppapiclient -lvapiclient -lvppinfra
 SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
        src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c \
        src/vpp_sdk_route.c src/vpp_sdk_route_prefix.c src/vpp_sdk_route_shadow.c \
+       src/vpp_sdk_packet.c src/vpp_sdk_packet_util.c \
        src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
        src/vpp_sdk_scanguard.c src/vpp_sdk_scanguard_be.c \
+       src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
        src/vpp_sdk_stats_delta.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
@@ -66,9 +68,13 @@ TEST_DDOSGUARD = tests/test_ddosguard_mock
 TEST_PORTMAP = tests/test_portmap
 TEST_IF_LIVE = tests/test_if_live
 TEST_ROUTE_LIVE = tests/test_route_live
+TEST_PACKET_LIVE = tests/test_packet_live
 TEST_SCANGUARD = tests/test_scanguard_mock
 TEST_STATS = tests/test_stats_delta
 TEST_ROUTE = tests/test_route
+TEST_PACKET = tests/test_packet
+TEST_SRCPOLICY_TYPES = tests/test_srcpolicy_types
+TEST_SRCPOLICY_MOCK = tests/test_srcpolicy_mock
 
 all: $(LIB)
 
@@ -80,11 +86,13 @@ $(TEST_UTIL): tests/test_util.c src/vpp_sdk_util.c src/vpp_sdk_util.h
 
 $(TEST_VLAN): tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
 	      src/vpp_sdk_vlan.c src/vpp_sdk_util.c \
+	      src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
 	      src/vpp_sdk_internal.h src/vpp_sdk_util.h
 	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc \
 		-DVAPI_EMIT_TYPES_ONLY -o $@ \
 		tests/test_vlan_mock.c tests/mock_vpp_sdk.c \
-		src/vpp_sdk_vlan.c src/vpp_sdk_util.c
+		src/vpp_sdk_vlan.c src/vpp_sdk_util.c \
+		src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c
 
 # laguard 单元测试：只链接业务层 + mock，不依赖 VPP 运行时。
 # 注意：laguard.api.vapi.h 是 VPP 源码生成的插件头，可能不在安装树中，
@@ -97,10 +105,21 @@ $(TEST_LAGUARD): tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 		tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 		src/vpp_sdk_laguard.c src/vpp_sdk_util.c
 
+# packet 模块 live 测试：需要 VPP 运行时 + l2-punt 插件。
+$(TEST_PACKET_LIVE): tests/test_packet_live.c $(LIB) include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_packet_live.c \
+		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
+
 # route 模块 live 测试：需要 VPP 运行时。
 $(TEST_ROUTE_LIVE): tests/test_route_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_route_live.c \
 		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
+
+# packet 模块单元测试：只链接纯逻辑（punt 解析），不依赖 VPP。
+$(TEST_PACKET): tests/test_packet.c src/vpp_sdk_packet_util.c \
+		src/vpp_sdk_packet.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ \
+		tests/test_packet.c src/vpp_sdk_packet_util.c
 
 # route 模块单元测试：只链接纯逻辑（前缀解析 + 影子表），不依赖 VPP。
 $(TEST_ROUTE): tests/test_route.c src/vpp_sdk_route_prefix.c \
@@ -145,6 +164,18 @@ $(TEST_SCANGUARD): tests/test_scanguard_mock.c tests/mock_scanguard.c \
 		tests/test_scanguard_mock.c tests/mock_scanguard.c \
 		src/vpp_sdk_scanguard.c src/vpp_sdk_util.c
 
+# srcpolicy 类型测试（T-1/T-2）：只包含 vpp_sdk_types.h，不依赖 VPP、不链接 libvppsdk。
+$(TEST_SRCPOLICY_TYPES): tests/test_srcpolicy_types.c include/vpp_sdk_types.h
+	$(CC) $(CFLAGS) -Iinclude -std=c11 -Wpedantic -Werror -o $@ tests/test_srcpolicy_types.c
+
+# srcpolicy 业务层单元测试：业务层 + 内存后端 mock，不依赖 VPP 运行时。
+$(TEST_SRCPOLICY_MOCK): tests/test_srcpolicy_mock.c tests/mock_srcpolicy.c tests/mock_srcpolicy.h \
+		src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
+		src/vpp_sdk_srcpolicy_internal.h include/vpp_sdk_srcpolicy.h include/vpp_sdk_types.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Itests -std=c11 -o $@ \
+		tests/test_srcpolicy_mock.c tests/mock_srcpolicy.c \
+		src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c
+
 # if 模块 live 测试：链接真实 libvppsdk，需要 VPP 运行时（不参加 make test）。
 $(TEST_IF_LIVE): tests/test_if_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_if_live.c \
@@ -153,7 +184,7 @@ $(TEST_IF_LIVE): tests/test_if_live.c $(LIB) include/vpp_sdk.h
 		-Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR) \
 		-lvppsdk -lvapiclient -lvlibapi -lsvm -lvppinfra
 
-test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD) $(TEST_STATS)
+test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD) $(TEST_SCANGUARD) $(TEST_STATS) $(TEST_SRCPOLICY_TYPES) $(TEST_SRCPOLICY_MOCK)
 	./$(TEST_UTIL)
 	./$(TEST_VLAN)
 	./$(TEST_LAGUARD)
@@ -161,6 +192,8 @@ test: $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) $(TEST_PORTMAP) $(TEST_DDOSGUARD
 	./$(TEST_DDOSGUARD)
 	./$(TEST_SCANGUARD)
 	./$(TEST_STATS)
+	./$(TEST_SRCPOLICY_TYPES)
+	./$(TEST_SRCPOLICY_MOCK)
 
 clean:
 	rm -f $(LIB) $(OBJS) $(TEST_UTIL) $(TEST_VLAN) $(TEST_LAGUARD) \

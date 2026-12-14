@@ -20,6 +20,7 @@
  * 本文件通过影子状态（struct vpp_port）保证重复 vtysh 配置的幂等性。
  */
 #include "vpp_sdk_internal.h"
+#include "vpp_sdk_srcpolicy.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -842,6 +843,14 @@ int vpp_sdk_reconcile(void)
 
 		if (sg_rv && sg_rv != -ENOTSUP && !first)
 			first = sg_rv;
+	}
+
+	/* srcpolicy（sgcore）：后端未就绪返回 -ENOSYS，属正常情况，不阻断其它模块。 */
+	{
+		int sp_rv = vpp_sdk_srcpolicy_reconcile();
+
+		if (sp_rv && sp_rv != -ENOSYS && !first)
+			first = sp_rv;
 	}
 
 	for (int i = 0; i < vpp_sdk_desired.nports; i++) {

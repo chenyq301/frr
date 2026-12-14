@@ -31,6 +31,7 @@
  *     vnet/binary API 错误码，例如 -119=BD 已存在）。
  */
 #include "vpp_sdk_internal.h"
+#include "vpp_sdk_srcpolicy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -2159,7 +2160,8 @@ static int vpp_sdk_init_once_locked(void)
 	 * 重连成功：如果存在期望配置，立即按期望重建 BD/子接口/成员。
 	 * 失败时保留 need_reconcile，下次 init_once 继续重试。
 	 */
-	if (vpp_sdk_desired_has_state() || vpp_sdk_scanguard_has_state()) {
+	if (vpp_sdk_desired_has_state() || vpp_sdk_scanguard_has_state() ||
+	    vpp_sdk_srcpolicy_has_state()) {
 		rv = vpp_sdk_reconcile();
 		if (rv != 0) {
 			vpp_sdk_set_error("reconcile after reconnect failed: %d",
@@ -2249,8 +2251,17 @@ static void vpp_sdk_fini_locked(void)
 }
 
 /* 公共入口：加锁后释放连接与影子状态。 */
+/*
+ * packet 模块的收包线程必须在断开 VPP 之前停掉：
+ * 它独立于 vpp_sdk_lock，不能放在 fini_locked 里（那里已持锁）。
+ */
+void vpp_sdk_packet_shutdown(void);
+
 void vpp_sdk_fini(void)
 {
+	/* 先停收包线程（不持锁），再走常规清理。 */
+	vpp_sdk_packet_shutdown();
+
 	vpp_sdk_lock();
 	vpp_sdk_fini_locked();
 	vpp_sdk_unlock();

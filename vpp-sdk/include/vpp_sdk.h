@@ -29,6 +29,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "vpp_sdk_types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -1390,6 +1392,142 @@ int vpp_sdk_if_get_table(uint32_t sw_if_index, bool ipv6, uint32_t *table_id);
  */
 int vpp_sdk_if_add_del_addr(uint32_t sw_if_index, const char *addr,
 			    bool is_add, bool del_all);
+
+/* ==================================================================
+ * packet 模块：L2 控制报文上送 / 下发
+ *
+ * 设计文档：~/opencode/vpp-sdk/packet/07、09、11
+ * 插件：~/vpp/code/vpp-26.10/src/plugins/l2-punt/
+ *
+ * 通道：
+ *   上行  VPP l2-punt 插件 -> Unix datagram -> SDK 收包线程 -> 回调
+ *   下行  模式 A（直发）/ 模式 B（VPP 正常处理），用 flags 区分
+ *
+ * 报文格式（与 core punt 一致）：
+ *   struct { u32 sw_if_index; u32 action; } (8 字节) + 完整以太帧
+ *
+ * 生命周期：
+ *   - 收包线程随进程存活，**不提供 rx_stop**（决策 2026-12-14）；
+ *   - 线程在 vpp_sdk_fini() 中随 SDK 一起回收；
+ *   - 注册由插件在客户端断连时自动清理。
+ * ================================================================== */
+
+/* 单条报文最大长度（与 HSL_PACKET_MAX_FRAME 一致）。 */
+#define VPP_SDK_PKT_MAX_FRAME 2048
+
+/* 报文分类（与 HSL hsl_pkt_class / 插件 l2_punt_class 数值一致）。 */
+enum vpp_sdk_pkt_class {
+	VPP_SDK_PKT_BPDU = 0,	/* STP/RSTP/MSTP：802.3 + LLC DSAP 0x42 */
+	VPP_SDK_PKT_LACP = 1,	/* 0x8809 */
+	VPP_SDK_PKT_EAPOL = 2,	/* 0x888E */
+	VPP_SDK_PKT_LLDP = 3,	/* 0x88CC */
+	VPP_SDK_PKT_PTP = 4,	/* 0x88F7 */
+	VPP_SDK_PKT_ARP = 5,	/* 0x0806（预留） */
+	VPP_SDK_PKT_OTHER = 6,	/* 自定义 */
+	VPP_SDK_PKT_CLASS_MAX = 7,
+};
+
+/* 处理动作（与 HSL hsl_pkt_action / 插件一致）。 */
+enum vpp_sdk_pkt_action {
+	VPP_SDK_PKT_FWD = 0,	/* 直通，不上送 */
+	VPP_SDK_PKT_REDIRECT = 1,	/* 只送 CPU，原帧不转发 */
+	VPP_SDK_PKT_COPY = 2,	/* 复制送 CPU，原帧继续转发 */
+	VPP_SDK_PKT_DROP = 3,	/* 丢弃 */
+};
+
+/*
+ * 发送标志。
+ *
+ * VPP_SDK_PKT_TX_F_BYPASS（模式 A 直发）：
+ *   - core PUNT_L2 直接投递到 interface-output；
+ *   - 跳过 l2-fwd / l2-flood / ip4-lookup，也跳过接口的 L2 rewrite；
+ *   - 不跳过 egress feature（SPAN/IPsec 仍会执行）。
+ *
+ * 不带该标志（模式 B，VPP 按数据报文处理）：
+ *   - IP 报文：PUNT_IP4_ROUTED，按 RIB 路由；
+ *   - L2 报文：注入专用 L2 设备口（见 vpp_sdk_packet_set_l2_inject_if）。
+ */
+#define VPP_SDK_PKT_TX_F_BYPASS (1u << 0)
+
+/* 上送报文的元数据。 */
+struct vpp_sdk_pkt_rx {
+	uint32_t sw_if_index;	/* 入口接口 */
+	uint8_t cls;		/* enum vpp_sdk_pkt_class */
+	uint8_t action;		/* 触发上送的动作 */
+	uint16_t len;		/* 帧长（不含 punt 描述符） */
+};
+
+/*
+ * 上送回调：每收到一帧调用一次。
+ *
+ * 注意：
+ *   - 运行在 SDK **收包线程**，不是调用者线程；
+ *   - data 指向完整以太帧，回调返回后即失效，需要保留请自行拷贝；
+ *   - 回调内**不得**调用受 vpp_sdk_lock 保护的 API（会死锁）。
+ */
+typedef void (*vpp_sdk_pkt_rx_cb_t)(const struct vpp_sdk_pkt_rx *rx,
+				    const uint8_t *data, void *arg);
+
+/** 探测 VPP 是否具备 L2 报文上送能力（l2-punt 插件是否加载）。 */
+bool vpp_sdk_packet_supported(void);
+
+/**
+ * 启动收包线程并注册回调。
+ *
+ * 独占语义：同一时刻只允许一个客户端注册；已有存活客户端时返回 -EBUSY。
+ *
+ * @return 0 成功；-ENODEV VPP 未连接；-ENOSYS 插件不支持；
+ *         -EBUSY 已有客户端；-EALREADY 本进程已启动。
+ */
+int vpp_sdk_packet_rx_start(vpp_sdk_pkt_rx_cb_t cb, void *arg);
+
+/**
+ * 设置某分类的全局默认动作。
+ *
+ * @param cls    报文分类；
+ * @param enable false=关闭（等价 FWD）；
+ * @param action enable 时生效的动作。
+ */
+int vpp_sdk_packet_global_class_set(enum vpp_sdk_pkt_class cls, bool enable,
+				    enum vpp_sdk_pkt_action action);
+
+/**
+ * 设置某接口上某分类的动作（覆盖全局）。
+ * @param action VPP_SDK_PKT_FWD 表示清除该接口规则。
+ */
+int vpp_sdk_packet_port_action_set(uint32_t sw_if_index,
+				   enum vpp_sdk_pkt_class cls,
+				   enum vpp_sdk_pkt_action action);
+
+/**
+ * 添加/删除自定义分类的匹配规则（dst MAC + ethertype）。
+ * 仅对 VPP_SDK_PKT_OTHER 有意义。
+ */
+int vpp_sdk_packet_class_dst_add(enum vpp_sdk_pkt_class cls,
+				 const uint8_t dst_mac[6], uint16_t ethertype);
+int vpp_sdk_packet_class_dst_del(enum vpp_sdk_pkt_class cls,
+				 const uint8_t dst_mac[6], uint16_t ethertype);
+
+/**
+ * 发送一个完整的以太帧。
+ *
+ * @param sw_if_index 接口索引：
+ *                      - 带 BYPASS：出接口（物理口或 SVI 的 BVI）；
+ *                      - 不带 BYPASS 且是 IP 报文：视为入接口（按 RIB 路由）；
+ * @param flags       VPP_SDK_PKT_TX_F_*；
+ * @param data        完整以太帧（从 dst MAC 开始）；
+ * @param len         长度 <= VPP_SDK_PKT_MAX_FRAME。
+ */
+int vpp_sdk_packet_tx(uint32_t sw_if_index, uint32_t flags,
+		      const void *data, size_t len);
+
+/**
+ * 设置模式 B 的专用 L2 注入接口（veth 的 VPP 侧）。
+ *
+ * 该口必须已是 VPP 接口且处于 L2 模式（BD 成员）。
+ * @param sw_if_index 接口索引；0 表示清除。
+ */
+int vpp_sdk_packet_set_l2_inject_if(uint32_t sw_if_index);
 
 #ifdef __cplusplus
 }

@@ -28,6 +28,7 @@
 #define HSAI_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* 统一返回码，与 hsl_status 一一对应。 */
@@ -125,6 +126,31 @@ int hsai_nbr_update(uint16_t vrf_id, uint32_t ip, const uint8_t mac[6],
 		    uint32_t gport);
 int hsai_nbr_del(uint16_t vrf_id, uint32_t ip, uint32_t gport);
 int hsai_nbr_get(uint16_t vrf_id, uint32_t ip, uint32_t gport, bool *exists);
+
+/* ---- 报文模块（L2 控制面上送/下发） ---- */
+
+/*
+ * 初始化 packet 模块并注册上送回调。
+ * 后端不支持（无 l2-punt 插件）返回 HSAI_STATUS_NOTSUP。
+ */
+/*
+ * 前向声明：完整定义在 hsai_pkt.h（避免 hsai.h <-> hsai_pkt.h 循环包含）。
+ */
+struct hsai_pkt_meta;
+typedef void (*hsai_pkt_rx_cb)(const struct hsai_pkt_meta *meta,
+			       const uint8_t *data, size_t len, void *cookie);
+
+bool hsai_pkt_supported(void);
+int hsai_pkt_init(hsai_pkt_rx_cb cb, void *cookie);
+int hsai_pkt_global_class_set(uint8_t cls, bool enable, uint8_t action);
+int hsai_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action);
+int hsai_pkt_class_dst_add(uint8_t cls, const uint8_t dst_mac[6],
+			   uint16_t ethertype);
+int hsai_pkt_class_dst_del(uint8_t cls, const uint8_t dst_mac[6],
+			   uint16_t ethertype);
+int hsai_pkt_tx(uint32_t gport, uint16_t vlan, uint32_t flags,
+		const void *data, size_t len);
+int hsai_pkt_set_l2_inject_if(uint32_t gport);
 
 /* ---- 路由模块（FIB） ---- */
 
