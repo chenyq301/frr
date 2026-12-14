@@ -128,7 +128,7 @@ $(TEST_ROUTE_LIVE): tests/test_route_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_route_live.c \
 		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
 
-# bond 模块 live 测试：需要 VPP 运行时 + lacp 插件。
+# bond 模块 live 测试：需要 VPP 运行时（VPP 不启用 lacp 插件，LACP 在 lacpd）。
 $(TEST_BOND_LIVE): tests/test_bond_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_bond_live.c \
 		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)

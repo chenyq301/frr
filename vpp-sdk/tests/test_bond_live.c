@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * test_bond_live.c - bond（linkagg）模块的 live 测试（需要 VPP + lacp 插件）。
+ * test_bond_live.c - bond（linkagg）模块的 live 测试（需要 VPP；不使用 lacp 插件，
+ *   LACP 协议在 FRR lacpd，VPP bond 统一 XOR）。
  *
  * 用法（在能访问 /run/vpp/api.sock 的容器里运行）：
  *   ./test_bond_live
  *
  * 覆盖：
- *   L1  能力探测（bond supported / lacp supported）
+ *   L1  能力探测（bond supported；lacp 插件不启用，lacp_supported=false）
  *   L2  创建 XOR bond → get 字段校验
  *   L3  同 id 重复 create 幂等
  *   L4  dump 包含该 bond
@@ -16,7 +17,7 @@
  *   L8  replace_members 清空（0 成员）
  *   L9  member_del 幂等
  *   L10 active-backup bond + set_weight + member_dump weight
- *   L11 LACP bond 创建（需 lacp 插件）+ lacp_dump
+ *   L11 LACP bond（VPP 不启用 lacp 插件：跳过；lacp_dump 恒 -ENOTSUP）
  *   L12 删除 bond + 重复删除幂等 + get -ENOENT
  *   L13 错误路径（成员为 bond 自身 / 不存在的 bond）
  *   L0  纯参数校验（fini 后测）
@@ -133,7 +134,8 @@ int main(void)
 
 	/* L1 能力探测 */
 	CHECK(vpp_sdk_bond_supported(), "bond supported");
-	CHECK(vpp_sdk_bond_lacp_supported(), "lacp supported");
+	CHECK(!vpp_sdk_bond_lacp_supported(),
+	      "lacp plugin disabled (LACP in lacpd)");
 
 	/* L2 创建 XOR bond */
 	rv = vpp_sdk_bond_create("test-bond", VPP_SDK_BOND_MODE_XOR,
@@ -281,7 +283,7 @@ int main(void)
 		}
 	} else {
 		g_skip++;
-		printf("SKIP LACP: lacp plugin not loaded\n");
+		printf("SKIP LACP: VPP lacp plugin disabled (LACP runs in lacpd)\n");
 	}
 
 	/* L12 删除 + 幂等 + get -ENOENT */

@@ -5,7 +5,8 @@
  *   hsl / hsai（hsai_agg_*）
  *     -> vpp_sdk_bond_*（本文件）
  *       -> vapi bond_* / sw_bond_interface_dump / sw_member_interface_dump
- *          等（VPP vnet/bonding + plugins/lacp）
+ *          等（VPP vnet/bonding；不使用 VPP lacp 插件：LACP 协议在 FRR
+ *          lacpd，VPP bond 统一 XOR 模式）
  *
  * 设计文档：~/opencode/vpp-sdk/linkagg/01、02
  *
@@ -23,23 +24,23 @@
 #include <string.h>
 
 #include <vapi/bond.api.vapi.h>
-#include <vapi/lacp.api.vapi.h>
 #include <vapi/interface.api.vapi.h>
 
 /*
- * 消息 ID 定义：bond.api / lacp.api 的消息 ID 变量需在某个 TU 内定义一次。
- * 注意：BOND_API / LACP_API 仅本文件使用，其他 TU 不重复定义。
+ * 消息 ID 定义：bond.api 的消息 ID 变量需在某个 TU 内定义一次。
+ * 注意：BOND_API 仅本文件使用，其他 TU 不重复定义。
+ * 注意：不再依赖 lacp.api（VPP 不加载 lacp 插件，LACP 在 FRR lacpd）。
  */
 DEFINE_VAPI_MSG_IDS_BOND_API_JSON;
-DEFINE_VAPI_MSG_IDS_LACP_API_JSON;
 
 /* 能力探测缓存：init 时由 vpp_sdk_bond_probe_locked() 填充。 */
 static bool bond_supported_cached;
-static bool lacp_supported_cached;
 
 /* 内部：按 sw_if_index 查询单个 bond（定义在下方）。 */
 static int bond_get_info_locked(uint32_t sw_if_index,
 				struct vpp_sdk_bond_info *info);
+/* 内部：按 bond id 从 VPP 反查（定义在下方）。 */
+static int bond_lookup_id_from_vpp_locked(uint32_t id, uint32_t *out_idx);
 
 /* ---------------------------------------------------------------- 回调 */
 
@@ -121,7 +122,8 @@ static uint8_t bond_lb_from_vapi(vapi_enum_bond_lb_algo lb)
  * 功能：
  *   - bond_supported_cached：bond 核心 6 条消息（create2/delete/
  *     add_member/detach_member/dump x2）全部可用；
- *   - lacp_supported_cached：sw_interface_lacp_dump 可用（lacp 插件加载）。
+ *   - 不探测 lacp 插件（VPP 侧不启用 lacp；LACP 协议在 FRR lacpd，
+ *     vpp_sdk_bond_lacp_supported() 恒为 false）。
  *
  * 注意：
  *   - 必须在 vpp_sdk_init 连接成功后调用（内部使用 vpp_sdk.ctx）；
@@ -141,12 +143,8 @@ void vpp_sdk_bond_probe_locked(void)
 		vapi_is_msg_available(ctx, vapi_msg_id_sw_bond_interface_dump) &&
 		vapi_is_msg_available(ctx,
 				      vapi_msg_id_sw_member_interface_dump);
-	lacp_supported_cached =
-		ctx && vapi_is_msg_available(
-			       ctx, vapi_msg_id_sw_interface_lacp_dump);
-	vpp_sdk_log("bond caps: bond=%s lacp=%s",
-		    bond_supported_cached ? "ok" : "unavailable",
-		    lacp_supported_cached ? "ok" : "unavailable");
+	vpp_sdk_log("bond caps: bond=%s (lacp plugin disabled)",
+		    bond_supported_cached ? "ok" : "unavailable");
 }
 
 bool vpp_sdk_bond_supported(void)
@@ -165,16 +163,11 @@ bool vpp_sdk_bond_supported(void)
 
 bool vpp_sdk_bond_lacp_supported(void)
 {
-	bool ok;
-
-	vpp_sdk_lock();
-	if (!vpp_sdk_is_ready()) {
-		vpp_sdk_unlock();
-		return false;
-	}
-	ok = lacp_supported_cached;
-	vpp_sdk_unlock();
-	return ok;
+	/*
+	 * VPP 侧不使用 lacp 插件（LACP 状态机在 FRR lacpd；VPP bond 统一
+	 * XOR，成员由 lacpd selected 集合驱动）。无 lacp vapi 依赖。
+	 */
+	return false;
 }
 
 /* ---------------------------------------------------------------- 内部工具 */
@@ -195,42 +188,6 @@ static int bond_find_by_id_locked(uint32_t id, uint32_t *out_idx)
 		return 0;
 	if (out_idx)
 		*out_idx = g->sw_if_index;
-	return 1;
-}
-
-/*
- * 内部：按 id 从 VPP 反查已存在的 bond，找到后补全影子表。
- *
- * 用途：VPP 侧 bond id 已被占用（例如 VPP 里有上次客户端创建的 bond
- * 而本进程影子表为空/被重置）时，create 返回 INSTANCE_IN_USE(-147)；
- * 这里用 sw_bond_interface_dump 找到同 id 的 bond，补影子表后按幂等
- * 返回其 sw_if_index，而不是让上层失败。
- *
- * 调用方已持锁；找到返回 1 并写 *out_idx，找不到返回 0。
- */
-static int bond_lookup_id_from_vpp_locked(uint32_t id, uint32_t *out_idx)
-{
-	struct bond_dump_ctx c;
-	vapi_msg_sw_bond_interface_dump *msg;
-	vapi_error_e rv;
-	int rc;
-
-	memset(&c, 0, sizeof(c));
-	c.match_id = id;
-
-	msg = vapi_alloc_sw_bond_interface_dump(vpp_sdk.ctx);
-	if (!msg)
-		return 0;
-	msg->payload.sw_if_index = 0xffffffffu;
-	rv = vapi_sw_bond_interface_dump(vpp_sdk.ctx, msg, bond_details_cb, &c);
-	if (rv != VAPI_OK)
-		return 0;
-	rc = vpp_sdk_wait(&c.call);
-	if (rc != 0 || !c.found_id)
-		return 0;
-
-	if (out_idx)
-		*out_idx = c.found_sw_if_index;
 	return 1;
 }
 
@@ -534,6 +491,42 @@ static vapi_error_e bond_details_cb(
 		}
 	}
 	return VAPI_OK;
+}
+
+/*
+ * 内部：按 id 从 VPP 反查已存在的 bond，找到后补全影子表。
+ *
+ * 用途：VPP 侧 bond id 已被占用（例如 VPP 里有上次客户端创建的 bond
+ * 而本进程影子表为空/被重置）时，create 返回 INSTANCE_IN_USE(-147)；
+ * 这里用 sw_bond_interface_dump 找到同 id 的 bond，补影子表后按幂等
+ * 返回其 sw_if_index，而不是让上层失败。
+ *
+ * 调用方已持锁；找到返回 1 并写 *out_idx，找不到返回 0。
+ */
+static int bond_lookup_id_from_vpp_locked(uint32_t id, uint32_t *out_idx)
+{
+	struct bond_dump_ctx c;
+	vapi_msg_sw_bond_interface_dump *msg;
+	vapi_error_e rv;
+	int rc;
+
+	memset(&c, 0, sizeof(c));
+	c.match_id = id;
+
+	msg = vapi_alloc_sw_bond_interface_dump(vpp_sdk.ctx);
+	if (!msg)
+		return 0;
+	msg->payload.sw_if_index = 0xffffffffu;
+	rv = vapi_sw_bond_interface_dump(vpp_sdk.ctx, msg, bond_details_cb, &c);
+	if (rv != VAPI_OK)
+		return 0;
+	rc = vpp_sdk_wait(&c.call);
+	if (rc != 0 || !c.found_id)
+		return 0;
+
+	if (out_idx)
+		*out_idx = c.found_sw_if_index;
+	return 1;
 }
 
 /*
@@ -1232,117 +1225,18 @@ int vpp_sdk_bond_replace_members(uint32_t bond_sw_if_index,
 	return 0;
 }
 
-/* sw_interface_lacp_dump 的 details 上下文。 */
-struct bond_lacp_dump_ctx {
-	struct vpp_call_ctx call;
-	vpp_sdk_lacp_cb_t cb;
-	void *cb_arg;
-	bool stop;
-};
-
-/*
- * VPP binary API：sw_interface_lacp_dump（lacp 插件）的 details 回调。
- *
- * 请求：sw_interface_lacp_dump {}（无参数，dump 全部 LACP 成员）；
- * 应答：sw_interface_lacp_details { sw_if_index, interface_name[64],
- *        rx_state, tx_state, mux_state, ptx_state, bond_interface_name[64],
- *        actor_*, partner_* }；
- * 注意：插件未加载时该消息不可用，调用前由 lacp_supported_cached 拦截。
- */
-static vapi_error_e bond_lacp_details_cb(
-	struct vapi_ctx_s *ctx, void *arg, vapi_error_e rv, bool is_last,
-	vapi_payload_sw_interface_lacp_details *reply)
-{
-	struct bond_lacp_dump_ctx *c = arg;
-
-	(void)ctx;
-	if (rv != VAPI_OK) {
-		c->call.retval = VPP_SDK_ERR;
-		c->call.done = true;
-		return VAPI_OK;
-	}
-	if (!reply) {
-		if (is_last) {
-			c->call.retval = 0;
-			c->call.done = true;
-		}
-		return VAPI_OK;
-	}
-	if (c->stop)
-		return VAPI_OK;
-	if (c->cb) {
-		struct vpp_sdk_lacp_info info;
-
-		memset(&info, 0, sizeof(info));
-		info.sw_if_index = reply->sw_if_index;
-		memcpy(info.name, reply->interface_name,
-		       sizeof(info.name) - 1);
-		memcpy(info.bond, reply->bond_interface_name,
-		       sizeof(info.bond) - 1);
-		info.rx_state = reply->rx_state;
-		info.tx_state = reply->tx_state;
-		info.mux_state = reply->mux_state;
-		info.ptx_state = reply->ptx_state;
-		info.actor_system_priority = reply->actor_system_priority;
-		memcpy(info.actor_system, reply->actor_system, 6);
-		info.actor_key = reply->actor_key;
-		info.actor_port_priority = reply->actor_port_priority;
-		info.actor_port_number = reply->actor_port_number;
-		info.actor_state = reply->actor_state;
-		info.partner_system_priority =
-			reply->partner_system_priority;
-		memcpy(info.partner_system, reply->partner_system, 6);
-		info.partner_key = reply->partner_key;
-		info.partner_port_priority = reply->partner_port_priority;
-		info.partner_port_number = reply->partner_port_number;
-		info.partner_state = reply->partner_state;
-		if (!c->cb(&info, c->cb_arg))
-			c->stop = true;
-	}
-	return VAPI_OK;
-}
-
 /*
  * 遍历 LACP 成员状态。
- * 注意：lacp 插件未加载返回 -ENOTSUP。
+ *
+ * 说明：VPP 侧不再加载 lacp 插件（LACP 协议运行在 FRR lacpd，成员
+ * selected 集合经 lacpd → zebra 上报），本 API 仅为兼容保留，
+ * 恒返回 -ENOTSUP（不依赖 lacp.api）。
  */
 int vpp_sdk_bond_lacp_dump(vpp_sdk_lacp_cb_t cb, void *arg)
 {
-	struct bond_lacp_dump_ctx c = { 0 };
-	vapi_msg_sw_interface_lacp_dump *msg;
-	vapi_error_e rv;
-	int rc;
-
+	(void)arg;
 	if (!cb)
 		return -EINVAL;
-
-	vpp_sdk_lock();
-	if (!vpp_sdk_is_ready()) {
-		vpp_sdk_unlock();
-		return -ENODEV;
-	}
-	if (!lacp_supported_cached) {
-		vpp_sdk_unlock();
-		return -ENOTSUP;
-	}
-
-	c.cb = cb;
-	c.cb_arg = arg;
-	msg = vapi_alloc_sw_interface_lacp_dump(vpp_sdk.ctx);
-	if (!msg) {
-		vpp_sdk_set_error("sw_interface_lacp_dump: alloc failed");
-		vpp_sdk_unlock();
-		return VPP_SDK_ERR;
-	}
-	rv = vapi_sw_interface_lacp_dump(vpp_sdk.ctx, msg, bond_lacp_details_cb,
-					 &c);
-	if (rv != VAPI_OK) {
-		vpp_sdk_set_error("sw_interface_lacp_dump: send failed: %d",
-				  (int)rv);
-		vpp_sdk_unlock();
-		return VPP_SDK_ERR;
-	}
-	rc = vpp_sdk_wait(&c.call);
-	vpp_sdk_unlock();
-	return rc;
+	vpp_sdk_set_error("bond_lacp_dump: lacp plugin is disabled (LACP runs in lacpd)");
+	return -ENOTSUP;
 }
