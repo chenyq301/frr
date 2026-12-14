@@ -66,6 +66,14 @@ int hsl_if_svi_delete(uint16_t vlan);
 int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex);
 struct hsl_if_entry *hsl_if_svi_lookup(uint16_t vlan);
 struct hsl_if_entry *hsl_if_lookup_ifindex(uint32_t ifindex);
+/*
+ * 按接口名查找（物理口名如 to-h1，SVI 名如 vlan10）。
+ *
+ * 为什么需要：zebra 的 NB APPLY 阶段，伪接口（vlan<N>）的
+ * struct interface.ifindex 可能还不是 HSL 记录的那个合成值
+ * （mgmtd 里显示为 0），因此不能只靠 ifindex 反查。
+ */
+struct hsl_if_entry *hsl_if_lookup_by_name(const char *name);
 
 /* Iteration / debug. */
 void hsl_if_walk(void (*cb)(const struct hsl_if_entry *entry, void *arg),

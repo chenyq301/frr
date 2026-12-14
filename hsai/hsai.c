@@ -26,8 +26,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hsai/hsai_nbr.h"
 #include "hsai/hsai_route.h"
 #include "hsai/hsai_vpp_if.h"
+#include "hsai/hsai_vpp_nbr.h"
 #include "hsai/hsai_vpp_route.h"
 #include "hsai/hsai_vpp_vlan.h"
 
@@ -255,6 +257,18 @@ int hsai_if_svi_del_addr(uint16_t vlan, const char *addr)
 	}
 }
 
+int hsai_if_addr_add_del(uint32_t gport, const char *addr, bool is_add,
+			 bool del_all)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_if_addr_add_del(gport, addr, is_add,
+							    del_all));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
 int hsai_if_svi_set_admin(uint16_t vlan, bool up)
 {
 	switch (hsai_backend()) {
@@ -319,6 +333,60 @@ int hsai_route_get(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	case HSAI_BACKEND_VPP:
 		return hsai_map_rc(
 			hsai_vpp_route_get(vrf_id, prefix, len, exists));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * 邻居模块（ARP / ND）
+ *
+ * 调用链：
+ *   hsl_sdk_ctc_host_*（HSL 边界）
+ *     -> hsai_nbr_*（本文件，后端分发）
+ *       -> hsai_vpp_nbr_*（VPP 后端 -> vpp_sdk_nbr_*）
+ * ------------------------------------------------------------------------- */
+
+int hsai_nbr_add(uint16_t vrf_id, uint32_t ip, const uint8_t mac[6],
+		 uint32_t gport, uint8_t flags, uint32_t *arp_id)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_nbr_add(vrf_id, ip, mac, gport,
+						    flags, arp_id));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_nbr_update(uint16_t vrf_id, uint32_t ip, const uint8_t mac[6],
+		    uint32_t gport)
+{
+	/* VPP 后端 add 即 upsert，update 直接复用。 */
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_nbr_add(vrf_id, ip, mac, gport,
+						    HSAI_NBR_F_STATIC, NULL));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_nbr_del(uint16_t vrf_id, uint32_t ip, uint32_t gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_nbr_del(vrf_id, ip, gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_nbr_get(uint16_t vrf_id, uint32_t ip, uint32_t gport, bool *exists)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_nbr_get(vrf_id, ip, gport, exists));
 	default:
 		return HSAI_STATUS_NOTSUP;
 	}

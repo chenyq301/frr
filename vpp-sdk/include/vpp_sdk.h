@@ -1377,6 +1377,20 @@ int vpp_sdk_if_set_table(uint32_t sw_if_index, bool ipv6, uint32_t table_id);
 /** 查询接口所属 VRF（sw_interface_get_table）。 */
 int vpp_sdk_if_get_table(uint32_t sw_if_index, bool ipv6, uint32_t *table_id);
 
+/**
+ * 给任意接口（物理口 / 子接口 / SVI）添加或删除 IP 地址。
+ *
+ * @param sw_if_index 接口索引；
+ * @param addr        CIDR 文本，如 "10.0.0.1/24"；
+ * @param is_add      true=添加，false=删除；
+ * @param del_all     true=删除该接口全部地址（忽略 addr，仅 is_add=false 时有效）。
+ *
+ * 返回：0 成功；-EINVAL 参数/格式错误；-ENODEV VPP 未连接；
+ *       重复添加按幂等成功处理（VPP 的 ADDRESS_IN_USE 被吞掉）。
+ */
+int vpp_sdk_if_add_del_addr(uint32_t sw_if_index, const char *addr,
+			    bool is_add, bool del_all);
+
 #ifdef __cplusplus
 }
 #endif

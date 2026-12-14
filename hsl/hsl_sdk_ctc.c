@@ -36,9 +36,12 @@
 /* 接口模块（port / SVI）的 HSAI 边界定义。 */
 #include "hsai/hsai_if.h"
 /* 路由模块（FIB）的 HSAI 边界定义。 */
+#include "hsai/hsai_nbr.h"
 #include "hsai/hsai_route.h"
 /* HSL_ROUTE_F_* 枚举（标志换算需要）。 */
 #include "hsl/hsl_route.h"
+/* hsl_if_entry / hsl_if_lookup_ifindex：接口地址下发时需要 ifindex->gport。 */
+#include "hsl/hsl_if.h"
 
 #ifdef HSL_USE_REAL_CTC
 /*
@@ -300,6 +303,54 @@ int hsl_sdk_ctc_if_svi_delete(uint16_t vlan)
 	default:
 		HSL_HSAI_LOG(HSL_DBG_ERROR,
 			"hsai_if_svi_delete vlan=%u failed: %d", vlan, ret);
+		return HSL_ERR_SDK;
+	}
+}
+
+int hsl_sdk_ctc_if_addr_add_del(const char *ifname, uint32_t ifindex,
+				const char *addr, bool is_add, bool del_all)
+{
+	struct hsl_if_entry *ifp = NULL;
+	uint32_t gport;
+	int ret;
+
+	if (!del_all && (!addr || !addr[0]))
+		return HSL_ERR_INVAL;
+
+	/*
+	 * 接口 -> gport 的两种解析方式：
+	 *   1) 按名字（首选）：物理口 to-h1、SVI vlan10 都在 hsl_if 表里；
+	 *   2) 按 ifindex（兜底）：物理口一定有效；伪接口在 NB APPLY
+	 *      阶段 ifindex 可能为 0，因此不能只靠它。
+	 */
+	if (ifname && ifname[0])
+		ifp = hsl_if_lookup_by_name(ifname);
+	if (!ifp && ifindex)
+		ifp = hsl_if_lookup_ifindex(ifindex);
+	if (!ifp) {
+		HSL_HSAI_LOG(HSL_DBG_IF | HSL_DBG_ERROR,
+			"if addr %s: %s(ifindex=%u) not mapped", addr,
+			ifname ? ifname : "-", ifindex);
+		return HSL_ERR_NOTSUP;
+	}
+	gport = ifp->gport;
+
+	ret = hsai_if_addr_add_del(gport, addr, is_add, del_all);
+
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
+		"HSAI-API hsai_if_addr_add_del %s(ifindex=%u) gport=%u "
+		"addr=%s add=%d all=%d ret=%d",
+		ifp->name, ifindex, gport, del_all ? "(all)" : addr, is_add,
+		del_all, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
 		return HSL_ERR_SDK;
 	}
 }
@@ -2504,20 +2555,39 @@ int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 	if (!mac || !arp_id || !nexthop_id)
 		return HSL_ERR_INVAL;
 
-	ret = hsai_done("hsai_ipuc_arp_ipv4_add", 0);
-	if (ret)
-		return HSL_ERR_SDK;
-
-	hsl_sdk_host_seq++;
-	*arp_id = 0x100 + hsl_sdk_host_seq;
-	*nexthop_id = hsl_sdk_nexthop_seq++;
+	/*
+	 * 真实下发：hsai_nbr_add -> hsai_vpp_nbr_add -> vpp_sdk_nbr_set。
+	 *
+	 * gport 就是 VPP 的 sw_if_index（由 hsl_if_svi_lookup /
+	 * hsl_if_lookup_ifindex 解析），直接作为 ip_neighbor 的接口。
+	 *
+	 * 注意：VPP 的邻居键包含接口，删除时必须带同一个 gport。
+	 */
+	ret = hsai_nbr_add(vrf_id, ip, mac, gport, HSAI_NBR_F_STATIC, arp_id);
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
-		"HSAI-API hsai_ipuc_arp_ipv4_add vrf=%u ip=0x%08x "
+		"HSAI-API hsai_nbr_add vrf=%u ip=0x%08x "
 		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u "
-		"subif=%u arp=%u nh=%u",
+		"subif=%u ret=%d",
 		vrf_id, ip, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-		vlan, gport, subif, *arp_id, *nexthop_id);
+		vlan, gport, subif, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		break;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
+
+	/*
+	 * nexthop_id 仅供 HSL 内部引用计数与日志使用；
+	 * VPP 后端不需要独立的 nexthop 对象。
+	 */
+	*nexthop_id = hsl_sdk_nexthop_seq++;
 	return HSL_OK;
 }
 
@@ -2529,29 +2599,48 @@ int hsl_sdk_ctc_host_update(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 	if (!mac)
 		return HSL_ERR_INVAL;
 
-	ret = hsai_done("hsai_ipuc_arp_ipv4_update", 0);
-	if (ret)
-		return HSL_ERR_SDK;
+	/* MAC 变化：upsert 同一邻居（VPP 键不变，只更新 MAC）。 */
+	ret = hsai_nbr_update(vrf_id, ip, mac, gport);
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
-		"HSAI-API hsai_ipuc_arp_ipv4_update vrf=%u ip=0x%08x "
-		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u",
+		"HSAI-API hsai_nbr_update vrf=%u ip=0x%08x "
+		"mac=%02x:%02x:%02x:%02x:%02x:%02x vlan=%u gport=%u ret=%d",
 		vrf_id, ip, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-		vlan, gport);
-	return HSL_OK;
+		vlan, gport, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
 
-int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip)
+int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip, uint32_t gport)
 {
-	int ret = hsai_done("hsai_ipuc_arp_ipv4_del", 0);
+	int ret;
 
-	if (ret)
-		return HSL_ERR_SDK;
+	/* 删除必须带同一个 gport（VPP 邻居键包含接口）。 */
+	ret = hsai_nbr_del(vrf_id, ip, gport);
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_HOST,
-		"HSAI-API hsai_ipuc_arp_ipv4_del vrf=%u ip=0x%08x", vrf_id,
-		ip);
-	return HSL_OK;
+		"HSAI-API hsai_nbr_del vrf=%u ip=0x%08x gport=%u ret=%d",
+		vrf_id, ip, gport, ret);
+
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
 
 int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,

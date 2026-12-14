@@ -282,6 +282,19 @@ int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex)
 	return HSL_OK;
 }
 
+struct hsl_if_entry *hsl_if_lookup_by_name(const char *name)
+{
+	if (!name || !name[0])
+		return NULL;
+	for (size_t i = 0; i < HSL_IF_MAX_ENTRIES; i++) {
+		struct hsl_if_entry *e = &if_entries[i];
+
+		if (e->used && strcmp(e->name, name) == 0)
+			return e;
+	}
+	return NULL;
+}
+
 struct hsl_if_entry *hsl_if_lookup_ifindex(uint32_t ifindex)
 {
 	return if_find_ifindex(ifindex);

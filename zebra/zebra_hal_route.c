@@ -222,17 +222,20 @@ DEFUN(show_hal_fdb, show_hal_fdb_cmd, "show hal fdb",
  * ------------------------------------------------------------------------- */
 
 DEFUN(hal_host_add, hal_host_add_cmd,
-      "hal host add A.B.C.D WORD [vlan (1-4094)]",
+      "hal host add A.B.C.D WORD [vlan (1-4094)|ifname IFNAME]",
       "HAL test commands\n"
       "Host/ARP object\n"
       "Add host\n"
       "Host IP address\n"
       "MAC address\n"
       "SVI VLAN\n"
-      "VLAN id\n")
+      "VLAN id\n"
+      "Physical L3 interface\n"
+      "Interface name\n")
 {
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_HOST, "hal host add");
 	struct hsl_host_key key = {};
+	struct interface *ifp;
 	uint8_t mac[6];
 	uint32_t ip;
 
@@ -243,8 +246,27 @@ DEFUN(hal_host_add, hal_host_add_cmd,
 	key.vrf_id = 0;
 	key.vlan = 10;
 	key.ip = ip;
-	if (argc > 6)
+
+	/*
+	 * 两种出接口写法：
+	 *   vlan N      —— SVI，gport 走 hsl_if_svi_lookup
+	 *   ifname NAME —— 物理三层口，gport 走 hsl_if_lookup_ifindex
+	 *
+	 * 注意：物理口形式要求该接口已在 VPP 中映射（port-mapping.json），
+	 * 并且 Linux ifindex 一致，否则 hsl_host_add 会停在 WAIT_SVI。
+	 */
+	if (argc > 6 && strcmp(argv[5]->arg, "ifname") == 0) {
+		ifp = if_lookup_by_name(argv[6]->arg, VRF_DEFAULT);
+		if (!ifp) {
+			vty_out(vty, "%% interface %s not found\n",
+				argv[6]->arg);
+			return CMD_WARNING;
+		}
+		key.vlan = 0;
+		key.ifindex = ifp->ifindex;
+	} else if (argc > 6) {
 		key.vlan = (uint16_t)strtoul(argv[6]->arg, NULL, 10);
+	}
 
 	if (hsl_host_add(&key, mac, HSL_HOST_SRC_STATIC,
 			 HSL_HOST_F_STATIC | HSL_HOST_F_HOST_ROUTE) !=
@@ -252,7 +274,8 @@ DEFUN(hal_host_add, hal_host_add_cmd,
 		vty_out(vty, "%% host add failed\n");
 		return CMD_WARNING;
 	}
-	vty_out(vty, "host add ok\n");
+	vty_out(vty, "host add ok (vlan=%u ifindex=%u)\n", key.vlan,
+		key.ifindex);
 	return CMD_SUCCESS;
 }
 

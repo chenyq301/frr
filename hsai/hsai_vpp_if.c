@@ -322,4 +322,29 @@ int hsai_vpp_if_svi_set_admin(uint16_t vlan, bool up)
 	return rv;
 }
 
+/*
+ * 任意接口（物理口 / SVI）的 IP 地址增删。
+ *
+ * gport 在 VPP 后端就是 sw_if_index，直接透传给
+ * vpp_sdk_if_add_del_addr()（VPP 的 sw_interface_add_del_address）。
+ */
+int hsai_vpp_if_addr_add_del(uint32_t gport, const char *addr, bool is_add,
+			     bool del_all)
+{
+	int rv;
+
+	if (!gport)
+		return -EINVAL;
+	if (!del_all && (!addr || !addr[0]))
+		return -EINVAL;
+
+	HSAI_VPP_IF_ENTER();
+	rv = hsai_vpp_if_rc(
+		vpp_sdk_if_add_del_addr(gport, addr, is_add, del_all));
+	HSAI_LOG(HSAI_DBG_IF | HSAI_DBG_COMMON,
+		 "hsai_vpp_if: gport %u addr %s %s -> %d", gport,
+		 del_all ? "(all)" : addr, is_add ? "add" : "del", rv);
+	return rv;
+}
+
 #endif /* HSL_USE_VPP_SDK */

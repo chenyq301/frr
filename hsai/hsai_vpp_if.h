@@ -43,6 +43,17 @@ static inline int hsai_vpp_if_port_set_mtu(uint32_t ifindex, uint32_t mtu)
 	return -1;
 }
 
+static inline int hsai_vpp_if_addr_add_del(uint32_t gport,
+					   const char *addr, bool is_add,
+					   bool del_all)
+{
+	(void)gport;
+	(void)addr;
+	(void)is_add;
+	(void)del_all;
+	return -1;
+}
+
 static inline int hsai_vpp_if_port_get(uint32_t ifindex,
 				       struct hsai_if_port_info *info)
 {
@@ -103,6 +114,12 @@ static inline int hsai_vpp_if_svi_set_admin(uint16_t vlan, bool up)
 int hsai_vpp_if_port_set_admin(uint32_t ifindex, bool up);
 int hsai_vpp_if_port_set_mtu(uint32_t ifindex, uint32_t mtu);
 int hsai_vpp_if_port_get(uint32_t ifindex, struct hsai_if_port_info *info);
+/*
+ * 任意接口（物理口 / SVI）的 IP 地址增删。
+ * gport 是逻辑端口（VPP 后端 = sw_if_index）。
+ */
+int hsai_vpp_if_addr_add_del(uint32_t gport, const char *addr, bool is_add,
+			     bool del_all);
 int hsai_vpp_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 			   uint32_t *gport, uint16_t *l3if_id);
 int hsai_vpp_if_svi_delete(uint16_t vlan);

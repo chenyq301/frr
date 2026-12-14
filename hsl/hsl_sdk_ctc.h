@@ -404,6 +404,26 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 int hsl_sdk_ctc_if_svi_delete(uint16_t vlan);
 
 /*
+ * 接口 IP 地址增删（物理口 / SVI 通用）。
+ *
+ * @param ifname   接口名（物理口如 to-h1，SVI 如 vlan10）；
+ * @param ifindex  Linux ifindex（物理口有效；伪接口可能为 0）；
+ * @param addr     CIDR 文本，如 "10.0.0.1/24"；
+ * @param is_add   true=添加，false=删除；
+ * @param del_all  true=删除该接口全部地址。
+ *
+ * 实现：HSL 先用接口名查 hsl_if 映射拿到 gport（比 ifindex 可靠：
+ *       NB APPLY 阶段伪接口的 ifindex 可能是 0），失败再用 ifindex 兜底；
+ * 再调用 hsai_if_addr_add_del()（VPP 后端直通 sw_if_index）。
+ *
+ * 返回 HSL_OK / HSL_ERR_NOTSUP（端口未映射或后端不可用）/
+ *      HSL_ERR_INVAL / HSL_ERR_SDK。
+ */
+int hsl_sdk_ctc_if_addr_add_del(const char *ifname, uint32_t ifindex,
+				const char *addr, bool is_add,
+				bool del_all);
+
+/*
  * VLAN / switchport SDK boundary.
  *
  * 这是 HSL 与 HSAI/VPP 后端之间的边界：
@@ -428,7 +448,13 @@ int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 			 uint32_t *arp_id, uint32_t *nexthop_id);
 int hsl_sdk_ctc_host_update(uint16_t vrf_id, uint32_t ip,
 			    const uint8_t *mac, uint16_t vlan, uint32_t gport);
-int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip);
+/*
+ * 删除邻居。
+ *
+ * 为什么需要 gport：VPP 的邻居键是 (sw_if_index, af, ip)，
+ * 删除时必须带同一接口；HSL 在 host_resolve_gport() 里已解析出 gport。
+ */
+int hsl_sdk_ctc_host_del(uint16_t vrf_id, uint32_t ip, uint32_t gport);
 int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 			  uint32_t nh_ip, uint32_t flags);
 int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,

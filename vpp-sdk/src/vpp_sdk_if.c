@@ -2586,9 +2586,13 @@ int vpp_sdk_svi_add_addr(uint16_t vlan, const char *addr)
 		return rv;
 	}
 
-	/* IPv6 地址必须先使能 IPv6，否则 ND 不生效。 */
-	if (pfx.af == 1)
-		(void)vpp_if_ip_enable(bvi_idx, true, true);
+	/*
+	 * 加地址前先使能对应地址族的 L3 处理：
+	 *   - IPv4 必须使能 ip4-input，否则 bvi0 上的报文会落进 ip4-drop
+	 *     （实测表现为 ARP 不回、ping 不通）；
+	 *   - IPv6 同理，否则 ND 不生效。
+	 */
+	(void)vpp_if_ip_enable(bvi_idx, pfx.af == 1, true);
 
 	rv = vpp_if_add_del_addr(bvi_idx, true, false, &pfx);
 	/* -105 ADDRESS_IN_USE：重复添加，按幂等处理。 */

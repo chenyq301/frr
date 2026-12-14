@@ -21,6 +21,7 @@
  */
 #include "vpp_sdk_route.h"
 #include "vpp_sdk_internal.h"
+#include "vpp_sdk_if.h"
 #include "vpp_sdk_if_vapi.h"
 
 #include <errno.h>
@@ -1339,5 +1340,63 @@ int vpp_sdk_if_get_table(uint32_t sw_if_index, bool ipv6, uint32_t *table_id)
 	}
 	rv = vpp_if_get_table(sw_if_index, ipv6, table_id);
 	vpp_sdk_unlock();
+	return rv;
+}
+
+/*
+ * 任意接口的 IP 地址增删。
+ *
+ * 为什么要这个入口：
+ *   已有的 vpp_sdk_svi_add_addr() 以 VLAN 为键（内部先解析 BVI），
+ *   而物理口 / 子接口的地址配置需要直接以 sw_if_index 为键。
+ *   两者最终都调用同一个内部封装 vpp_if_add_del_addr()。
+ *
+ * 幂等性：
+ *   - 重复添加会返回 VPP 的 ADDRESS_IN_USE(-105)，这里按成功处理
+ *     （与 svi_add_addr 的行为一致）；
+ *   - 删除不存在的地址返回 ADDRESS_NOT_FOUND(-60)，同样按成功处理。
+ */
+int vpp_sdk_if_add_del_addr(uint32_t sw_if_index, const char *addr,
+			    bool is_add, bool del_all)
+{
+	struct vpp_sdk_if_prefix pfx;
+	int rv;
+
+	if (!sw_if_index)
+		return -EINVAL;
+	if (!del_all) {
+		if (!addr || !addr[0])
+			return -EINVAL;
+		if (vpp_sdk_if_parse_prefix(addr, &pfx) != 0)
+			return -EINVAL;
+	}
+
+	vpp_sdk_lock();
+	if (!vpp_sdk_is_ready()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+
+	/*
+	 * 添加地址前使能对应地址族的 L3 处理。
+	 *
+	 * 为什么必须做：VPP 接口只有使能 ip4-input / ip6-input 之后才会
+	 * 处理三层报文。否则报文落进 ip4-drop，表现为"地址配了但 ping 不通、
+	 * ARP 不回"（实测踩到）。
+	 */
+	if (!del_all && is_add)
+		(void)vpp_if_ip_enable(sw_if_index, pfx.af == 1, true);
+
+	rv = vpp_if_add_del_addr(sw_if_index, is_add, del_all,
+				 del_all ? NULL : &pfx);
+	vpp_sdk_unlock();
+
+	if (is_add && rv == VPP_ERR_ADDR_IN_USE)
+		rv = 0;
+	if (!is_add && rv == VPP_ERR_ADDR_NOT_FOUND)
+		rv = 0;
+
+	if (rv == 0)
+		vpp_sdk_clear_error();
 	return rv;
 }

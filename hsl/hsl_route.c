@@ -552,7 +552,8 @@ int hsl_host_del(const struct hsl_host_key *key)
 	(void)hsl_route_host_remove(host);
 
 	if (host->installed) {
-		ret = hsl_sdk_ctc_host_del(host->key.vrf_id, host->key.ip);
+		ret = hsl_sdk_ctc_host_del(host->key.vrf_id, host->key.ip,
+					   host->gport);
 		if (ret != HSL_OK) {
 			host->state = HSL_HOST_ERROR;
 			host->last_error_ns = now_ns();

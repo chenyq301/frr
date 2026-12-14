@@ -30,6 +30,10 @@
 #include "zebra/zebra_routemap.h"
 #include "hsl/hsl_sdk_ctc.h"
 #include "hsai/hsai_if.h"
+/* 前置声明：接口地址同步到数据面（定义见文件末尾）。 */
+static void hal_if_addr_sync(struct interface *ifp, const struct prefix *p,
+			     bool is_add);
+
 #define ZEBRA_NB_LAG_L3_CHECK(args)                                            \
 	do {                                                                   \
 		if ((args)->event == NB_EV_VALIDATE) {                         \
@@ -978,6 +982,8 @@ int lib_interface_zebra_ipv4_addrs_create(struct nb_cb_create_args *args)
 	case NB_EV_APPLY:
 		ifp = nb_running_get_entry(args->dnode, NULL, true);
 		if_ip_address_install(ifp, &p, label, NULL);
+		/* 同步到数据面（VPP）；后端不可用时只告警。 */
+		hal_if_addr_sync(ifp, &p, true);
 
 		/* set something for checking on label modify */
 		nb_running_set_entry(args->dnode, (void *)0x1);
@@ -1006,6 +1012,7 @@ int lib_interface_zebra_ipv4_addrs_destroy(struct nb_cb_destroy_args *args)
 
 		ifp = nb_running_get_entry(args->dnode, NULL, false);
 		if_ip_address_uninstall(ifp, &p, NULL);
+		hal_if_addr_sync(ifp, &p, false);
 		break;
 	}
 
@@ -4450,4 +4457,57 @@ int lib_interface_zebra_mtu_destroy(struct nb_cb_destroy_args *args)
 	else if (ret != HSL_ERR_NOTSUP)
 		zlog_warn("HAL-PORT: %s mtu reset failed (%d)", ifp->name, ret);
 	return NB_OK;
+}
+
+/*
+ * ------------------------------------------------------------------------
+ * 接口 IP 地址下发（物理口 / SVI）
+ *
+ * 为什么放在 NB 回调里：
+ *   FRR 10.x 的 vtysh 通过 mgmtd 走 NB 提交，`interface <if> ip address`
+ *   最终落到本文件的 ipv4-addrs / ipv6-addrs 回调。KR 内核路径由
+ *   if_ip_address_install() 处理，VPP 路径需要额外调用 HSL 边界。
+ *
+ * 调用链：
+ *   NB apply -> hsl_sdk_ctc_if_addr_add_del()
+ *     -> hsai_if_addr_add_del()
+ *       -> hsai_vpp_if_addr_add_del()
+ *         -> vpp_sdk_if_add_del_addr() -> sw_interface_add_del_address
+ *
+ * 注意：
+ *   - SVI（vlan<N>）与物理口的 ifindex 都在 HSL 的接口映射表里，
+ *     HSL 用 hsl_if_lookup_ifindex() 解析出 gport（= VPP sw_if_index）；
+ *   - 端口未映射时返回 HSL_ERR_NOTSUP，只告警不阻断配置
+ *     （与 mtu 的处理保持一致）；
+ *   - 地址族由 prefix 决定，addr 文本用 %pFX 格式化。
+ */
+static void hal_if_addr_sync(struct interface *ifp, const struct prefix *p,
+			     bool is_add)
+{
+	char addrbuf[64];
+	int ret;
+
+	if (!ifp || !p)
+		return;
+	if (p->family != AF_INET && p->family != AF_INET6)
+		return;
+
+	/*
+	 * 注意：不能按 ifp->ifindex 过滤伪接口（SVI）。
+	 * NB APPLY 阶段 vlan<N> 的 ifindex 可能还是 0，但它的
+	 * 数据面端口（BVI）确实需要配地址；HSL 按接口名解析 gport。
+	 */
+	snprintfrr(addrbuf, sizeof(addrbuf), "%pFX", p);
+
+	ret = hsl_sdk_ctc_if_addr_add_del(ifp->name, ifp->ifindex, addrbuf,
+					  is_add, false);
+	if (ret == HSL_ERR_NOTSUP)
+		zlog_debug("HAL-IF-ADDR: %s %s: backend/port unavailable",
+			   ifp->name, addrbuf);
+	else if (ret != HSL_OK)
+		zlog_warn("HAL-IF-ADDR: %s %s %s failed (%d)", ifp->name,
+			  addrbuf, is_add ? "add" : "del", ret);
+	else
+		zlog_debug("HAL-IF-ADDR: %s %s %s applied", ifp->name, addrbuf,
+			   is_add ? "add" : "del");
 }

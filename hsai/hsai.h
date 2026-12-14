@@ -93,6 +93,39 @@ int hsai_if_svi_add_addr(uint16_t vlan, const char *addr);
 int hsai_if_svi_del_addr(uint16_t vlan, const char *addr);
 int hsai_if_svi_set_admin(uint16_t vlan, bool up);
 
+/*
+ * 任意接口（物理口 / SVI）的 IP 地址增删。
+ *
+ * @param gport   逻辑端口（VPP 后端 = sw_if_index）；
+ * @param addr    CIDR 文本，如 "10.0.0.1/24"；
+ * @param is_add  true=添加，false=删除；
+ * @param del_all true=删除该接口全部地址（忽略 addr）。
+ *
+ * 幂等：重复添加 / 重复删除均视为成功。
+ */
+int hsai_if_addr_add_del(uint32_t gport, const char *addr, bool is_add,
+			 bool del_all);
+
+/* ---- 邻居模块（ARP / ND） ---- */
+
+/*
+ * IPv4 邻居（ARP）下发/删除/查询。
+ *
+ * ip 为网络序 uint32（与 HSL 一致）；gport 是逻辑端口
+ * （VPP 后端 = sw_if_index），必需。
+ *
+ * 语义：
+ *   - add/update 都是 upsert；
+ *   - 删除不存在的邻居视为成功；
+ *   - 接口未使能 IPv4 时后端返回错误（映射为 HSAI_STATUS_SDK）。
+ */
+int hsai_nbr_add(uint16_t vrf_id, uint32_t ip, const uint8_t mac[6],
+		 uint32_t gport, uint8_t flags, uint32_t *arp_id);
+int hsai_nbr_update(uint16_t vrf_id, uint32_t ip, const uint8_t mac[6],
+		    uint32_t gport);
+int hsai_nbr_del(uint16_t vrf_id, uint32_t ip, uint32_t gport);
+int hsai_nbr_get(uint16_t vrf_id, uint32_t ip, uint32_t gport, bool *exists);
+
 /* ---- 路由模块（FIB） ---- */
 
 /*
