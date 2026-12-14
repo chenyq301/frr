@@ -1,1050 +1,1027 @@
-/* SPDX-License-Identifier: Apache-2.0
- * vpp_sdk_scanguard.c - scanguard 业务层
+/*
+ * vpp_sdk_scanguard.c - scanguard（扫描探测防护）SDK 业务层（v3.5）。
  *
- * 职责：影子状态、校验矩阵、幂等、多消息下发顺序与补偿、reconcile、
- *       告警队列与 poll、审计。不直接调用 vapi_*，只调用 vpp_sdk_scanguard_api_*。
- * 设计依据：~/opencode/vpp-sdk/scanguard/07-VPP-SDK接口设计.md §5–§7。
+ * 依据：scanguard/02-VPP-SDK接口设计.md（v3.5）。本文件替代 v1 实现。
+ *
+ * 职责：
+ *   - 参数校验 V-1..V-8、G-1..G-2（02 §7）；
+ *   - 影子：全局（告警限速）与按（接口、检测类）的攻击配置；
+ *     结果未知的攻击配置标记 unsure，reconcile() 幂等重发；
+ *   - 导入：影子为空时从插件导入（SDK 重启不清空插件配置）；
+ *   - 版本协商、分页 dump、告警队列（poll 中执行回调，不持锁）。
+ *
+ * 不做：持久 DROP 裁决与 BLOCK 名单（srcpolicy）；插件侧的 effective 计算（插件）。
+ * 后端通过 struct vpp_sdk_scanguard_ops 注入（见 vpp_sdk_scanguard_internal.h）。
  */
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "vpp_sdk.h"
-#include "vpp_sdk_internal.h"
-#include "vpp_sdk_util.h"
+#include "vpp_sdk_scanguard.h"
+#include "vpp_sdk_scanguard_internal.h"
 
-#define SG_FEATURE_MANUAL_BLOCK (1u << 2)
-#define SG_ACTION_MASK 0x1f
-#define SG_EXCLUSIVE_MASK (VPP_SDK_SG_ACTION_DROP | VPP_SDK_SG_ACTION_BLOCK | \
-			   VPP_SDK_SG_ACTION_LIMIT | VPP_SDK_SG_ACTION_COPY)
+#define SG_RECONCILE_REASON "sdk-reconcile"
+#define SG_ROWS_MAX 4096	/* 单次读取的插件行数上限（接口数 × 检测类） */
+#define SG_QUEUE_MAX 1024	/* 告警队列深度（满则丢弃新告警并计数） */
+#define SG_NATTACK VPP_SDK_SG_ATTACK_MAX
 
-static const char *sg_names[VPP_SDK_SG_ATTACK_MAX] = {
-	"h-addr-tcp", "h-addr-udp", "h-addr-icmp",
-	"v-port-tcp", "v-port-udp", "proto-scan",
-	"tcp-null", "tcp-fin", "tcp-xmas",
-	"tcp-synfin", "tcp-synrst", "tcp-maimon",
-	"tcp-ack-unsol", "tcp-bad-hdr", "halfopen-rst",
-	"closed-fb", "slow-h-addr", "slow-v-port",
-	"syn-flood-dst",
+struct sg_if {
+	char name[VPP_SDK_SG_IFNAME_MAX + 1];
+	bool known[SG_NATTACK];
+	bool unsure[SG_NATTACK];
+	struct vpp_sdk_scanguard_attack_cfg cfg[SG_NATTACK];
 };
 
-static struct vpp_sdk_scanguard_caps sg_caps;
-static struct sg_if_shadow sg_ifs[VPP_SDK_SG_IF_MAX];
-static struct sg_global_shadow sg_global;
-static struct sg_prefix_shadow sg_prefix[4];
-static struct sg_block_shadow sg_blocks[VPP_SDK_SG_BLOCK_MAX];
+static struct {
+	const struct vpp_sdk_scanguard_ops *ops;
 
-static vpp_sdk_scanguard_alert_cb sg_alert_cb;
-static void *sg_alert_arg;
-static vpp_sdk_scanguard_audit_cb sg_audit_cb;
-static void *sg_audit_arg;
+	bool linked;		/* 最近一次后端调用成功（或连接后握手成功） */
+	bool version_bad;	/* 插件版本与 SDK 期望不一致：写操作返回 -ENOSYS */
+	bool sgcore_avail;	/* 插件报告的 sgcore 可用性（V-6） */
+	uint32_t attack_mask;
+	uint32_t feat;		/* SG_FEAT_* */
+	uint32_t alert_rate_cached;
 
-struct sg_alert_q {
-	struct vpp_sdk_scanguard_alert buf[VPP_SDK_SG_ALERT_QUEUE];
-	unsigned head;
-	unsigned n;
+	bool global_known;
+	struct vpp_sdk_scanguard_global g;
+
+	struct sg_if *ifs;
+	size_t n_if;
+	size_t cap_if;
+
+	bool pending;
+	bool shadow_short;	/* 有写入已生效但未能记入影子（-ENOMEM），sticky */
+
+	vpp_sdk_scanguard_alert_cb alert_cb;
+	void *alert_arg;
+	bool subscribed;
+
+	struct vpp_sdk_scanguard_alert q[SG_QUEUE_MAX];
+	size_t q_head;
+	size_t q_n;
 	uint64_t dropped;
-};
-static struct sg_alert_q sg_q;
+} sg;
 
-static struct sg_attack_row sg_attack_rows[VPP_SDK_SG_IF_MAX *
-					   VPP_SDK_SG_ATTACK_MAX];
-static struct sg_stats_row sg_stats_rows[VPP_SDK_SG_IF_MAX *
-					 (VPP_SDK_SG_ATTACK_MAX + 1)];
-static struct sg_prefix_row sg_prefix_rows[VPP_SDK_SG_PREFIX_MAX];
-static struct vpp_sdk_scanguard_block sg_block_rows[VPP_SDK_SG_BLOCK_MAX];
+#ifdef VPP_SDK_SCANGUARD_TEST
+static int sg_test_fail_grow;
+
+void vpp_sdk_scanguard_test_fail_grow(int n)
+{
+	sg_test_fail_grow = n;
+}
+#endif
 
 /* ---------------- 内部工具 ---------------- */
 
-/* 把插件/传输层返回值映射为 SDK 错误码（07 §7）。 */
-static int sg_map_rv(int rv)
+static const struct vpp_sdk_scanguard_ops *ops(void)
 {
-	switch (rv) {
-	case 0:
-		return 0;
-	case -2:
-		return -ENODEV;
-	case -6:
-		return -ENOENT;
-	case -7:
+	return sg.ops ? sg.ops : &vpp_sdk_scanguard_be_ops;
+}
+
+void vpp_sdk_scanguard_set_backend(const struct vpp_sdk_scanguard_ops *o)
+{
+	sg.ops = o;
+}
+
+static int note(int rv)
+{
+	if (rv == 0)
+		sg.linked = true;
+	else if (rv == -ENODEV)
+		sg.linked = false;
+	return rv;
+}
+
+static bool connected(void)
+{
+	return ops()->connected();
+}
+
+static int wgate(void)
+{
+	return sg.version_bad ? -ENOSYS : 0;
+}
+
+static bool shadow_ok(int rv)
+{
+	return rv == 0 || rv == -ENODEV || rv == -ETIMEDOUT;
+}
+
+static void mark_pending(int rv)
+{
+	if (rv == -ENODEV || rv == -ETIMEDOUT)
+		sg.pending = true;
+}
+
+static int name_ok(const char *n)
+{
+	size_t len;
+
+	if (!n)
 		return -EINVAL;
-	case -9:
-		return -ENOTSUP;
-	case -ENOTSUP:
-		return -ENOTSUP;
-	case -ENOSPC:
-		return -ENOSPC;
-	case -165:
-		return -EAGAIN;
-	case VPP_SDK_SG_RV_NOT_PERMITTED:
-		return -EPERM;
-	case VPP_SDK_ERR:
-		return VPP_SDK_ERR;
-	case -ETIMEDOUT:
-		return -ETIMEDOUT;
-	default:
-		return -EIO;
-	}
+	len = strlen(n);
+	return (len >= 1 && len <= VPP_SDK_SG_IFNAME_MAX) ? 0 : -EINVAL;
 }
 
-static int sg_fail(const char *what, int rv)
+static int reason_ok(const char *r)
 {
-	vpp_sdk_set_error("scanguard %s: retval=%d", what, rv);
-	return sg_map_rv(rv);
+	size_t n;
+	const char *p;
+
+	if (!r)
+		return -EINVAL;
+	n = strlen(r);
+	if (n < 1 || n > VPP_SDK_SG_REASON_MAX)
+		return -EINVAL;
+	for (p = r; *p; p++)
+		if (!isprint((unsigned char)*p) || *p == ' ')
+			return -EINVAL;
+	return 0;
 }
 
-static bool sg_attack_valid(int attack)
+static int attack_ok(int attack)
 {
-	return attack >= 0 && attack < VPP_SDK_SG_ATTACK_MAX;
+	return (attack >= 0 && attack < SG_NATTACK) ? 0 : -EINVAL;
 }
 
-/*
- * 惰性探测能力。
- *
- * 能力只在 reconcile 时探测；若 SDK 通过 vpp_sdk_init 直接连接而未经过对账，
- * 第一次调用时探测一次。探测失败则保持不可用，所有 API 返回 -ENOTSUP。
- * 调用方可能已持有 vpp_sdk_lock（递归锁，可重入）。
- */
-static bool sg_ensure_caps(void)
+/* V-2、V-3：动作位图合法、DROP/BLOCK/COPY_COUNT 至多一个。 */
+int vpp_sdk_scanguard_action_validate(enum vpp_sdk_scanguard_attack attack, uint8_t actions)
 {
-	struct vpp_sdk_scanguard_caps caps;
-	int rv;
+	int n;
 
-	if (sg_caps.ok)
-		return true;
-	memset(&caps, 0, sizeof(caps));
-	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_caps_get(&caps);
-	if (rv == 0 && caps.n_attacks == VPP_SDK_SG_ATTACK_MAX) {
-		caps.ok = true;
-		sg_caps = caps;
-	}
-	vpp_sdk_unlock();
-	return sg_caps.ok;
+	if (attack_ok((int)attack))
+		return -EINVAL;
+	if (actions & ~VPP_SDK_SG_ACTION_ALL)
+		return -EINVAL;
+	n = !!(actions & VPP_SDK_SG_ACTION_DROP) + !!(actions & VPP_SDK_SG_ACTION_BLOCK) +
+	    !!(actions & VPP_SDK_SG_ACTION_COPY_COUNT);
+	return n > 1 ? -EINVAL : 0;
 }
 
-static bool sg_attack_impl(int attack)
-{
-	return sg_caps.ok && sg_attack_valid(attack) &&
-	       ((sg_caps.implemented_mask >> attack) & 1u);
-}
-
-/*
- * 未实现且未使能的检测点不下发：插件对任何配置（包括禁用）都返回 UNIMPLEMENTED，
- * SDK 只在影子中记录。使能未实现的检测点由 sg_cfg_check 返回 -ENOTSUP。
- */
-static bool sg_attack_skip_send(int attack, const struct vpp_sdk_scanguard_attack_cfg *c)
-{
-	return !c->enabled && !sg_attack_impl(attack);
-}
-
-static bool sg_cfg_eq(const struct vpp_sdk_scanguard_attack_cfg *a,
-		      const struct vpp_sdk_scanguard_attack_cfg *b)
-{
-	return a->enabled == b->enabled && a->actions == b->actions &&
-	       a->threshold == b->threshold && a->window_ms == b->window_ms &&
-	       a->block_time_s == b->block_time_s;
-}
-
-/* 收缩（关闭或去掉动作位）的变更先于增强的变更下发（07 §6.3）。 */
-static bool sg_is_closing(const struct vpp_sdk_scanguard_attack_cfg *o,
-			  const struct vpp_sdk_scanguard_attack_cfg *n)
-{
-	return (o->enabled && !n->enabled) || ((o->actions & ~n->actions) != 0);
-}
-
-static bool sg_addr_eq(const struct vpp_sdk_scanguard_addr *a,
-		       const struct vpp_sdk_scanguard_addr *b)
-{
-	return a->af == b->af && a->len == b->len &&
-	       a->table_id == b->table_id &&
-	       memcmp(a->addr, b->addr, sizeof(a->addr)) == 0;
-}
-
-static bool sg_prefix_valid(const struct vpp_sdk_scanguard_addr *p)
-{
-	if (!p)
-		return false;
-	if (p->af == 4)
-		return p->len <= 32;
-	if (p->af == 6)
-		return p->len <= 128;
-	return false;
-}
-
-static bool sg_kind_valid(int kind)
-{
-	return kind >= VPP_SDK_SG_KIND_WHITELIST_SRC &&
-	       kind <= VPP_SDK_SG_KIND_SERVICE_SRC;
-}
-
-static bool sg_ifname_valid(const char *ifname)
-{
-	return ifname && ifname[0] && strlen(ifname) < IFNAMSIZ;
-}
-
-static struct sg_if_shadow *sg_if_find(const char *ifname)
-{
-	unsigned i;
-
-	for (i = 0; i < VPP_SDK_SG_IF_MAX; i++)
-		if (sg_ifs[i].valid && !strcmp(sg_ifs[i].ifname, ifname))
-			return &sg_ifs[i];
-	return NULL;
-}
-
-static struct sg_if_shadow *sg_if_alloc(const char *ifname)
-{
-	unsigned i;
-
-	for (i = 0; i < VPP_SDK_SG_IF_MAX; i++) {
-		if (sg_ifs[i].valid)
-			continue;
-		memset(&sg_ifs[i], 0, sizeof(sg_ifs[i]));
-		sg_ifs[i].valid = true;
-		snprintf(sg_ifs[i].ifname, sizeof(sg_ifs[i].ifname), "%s",
-			 ifname);
-		return &sg_ifs[i];
-	}
-	return NULL;
-}
-
-static const char *sg_if_name_by_index(uint32_t sw_if_index)
-{
-	unsigned i;
-
-	for (i = 0; i < VPP_SDK_SG_IF_MAX; i++)
-		if (sg_ifs[i].valid && sg_ifs[i].sw_if_index == sw_if_index)
-			return sg_ifs[i].ifname;
-	return "";
-}
-
-static int sg_prefix_find(int kind, const struct vpp_sdk_scanguard_addr *p)
-{
-	unsigned i;
-
-	for (i = 0; i < sg_prefix[kind].n; i++)
-		if (sg_addr_eq(&sg_prefix[kind].p[i], p))
-			return (int)i;
-	return -1;
-}
-
-static int sg_block_find(const struct vpp_sdk_scanguard_addr *addr)
-{
-	unsigned i;
-
-	for (i = 0; i < VPP_SDK_SG_BLOCK_MAX; i++)
-		if (sg_blocks[i].used && sg_addr_eq(&sg_blocks[i].addr, addr))
-			return (int)i;
-	return -1;
-}
-
-static int sg_block_alloc(void)
-{
-	unsigned i;
-
-	for (i = 0; i < VPP_SDK_SG_BLOCK_MAX; i++)
-		if (!sg_blocks[i].used)
-			return (int)i;
-	return -1;
-}
-
-static void sg_audit(enum vpp_sdk_scanguard_audit_op op, const char *ifname,
-		     const struct vpp_sdk_scanguard_addr *addr,
-		     const char *reason, uint32_t timeout_s, int permanent,
-		     int old_value, int new_value)
-{
-	struct vpp_sdk_scanguard_audit a;
-
-	if (!sg_audit_cb)
-		return;
-	memset(&a, 0, sizeof(a));
-	a.op = op;
-	a.ts_ms = vpp_sdk_scanguard_api_now_ms();
-	a.reason = reason ? reason : "";
-	a.ifname = ifname;
-	if (addr)
-		a.addr = *addr;
-	a.timeout_s = timeout_s;
-	a.permanent = permanent;
-	a.old_value = old_value;
-	a.new_value = new_value;
-	sg_audit_cb(&a, sg_audit_arg);
-}
-
-/* 校验单个检测点配置（07 §6.2）。block_allowed 为该接口的声明值。 */
-static int sg_cfg_check(int attack,
-			const struct vpp_sdk_scanguard_attack_cfg *c,
-			bool block_allowed)
+/* V-4：仅 enabled 时检查范围。 */
+static int cfg_ok(enum vpp_sdk_scanguard_attack attack, const struct vpp_sdk_scanguard_attack_cfg *c)
 {
 	int rv;
 
-	if (!c || c->enabled > 1 || c->threshold == 0)
+	if (!c)
 		return -EINVAL;
 	rv = vpp_sdk_scanguard_action_validate(attack, c->actions);
 	if (rv)
 		return rv;
-	if (c->enabled && !sg_attack_impl(attack))
-		return -ENOTSUP;
-	if ((c->actions & VPP_SDK_SG_ACTION_BLOCK) && !block_allowed)
-		return -EPERM;
+	if (!c->enabled)
+		return 0;
+	if (c->max_rate < VPP_SDK_SG_MAX_RATE_MIN || c->max_rate > VPP_SDK_SG_MAX_RATE_MAX)
+		return -EINVAL;
+	if (c->window_ms < VPP_SDK_SG_WINDOW_MS_MIN || c->window_ms > VPP_SDK_SG_WINDOW_MS_MAX)
+		return -EINVAL;
+	if (c->block_time_min < VPP_SDK_SG_BLOCK_TIME_MIN_MIN || c->block_time_min > VPP_SDK_SG_BLOCK_TIME_MIN_MAX)
+		return -EINVAL;
 	return 0;
 }
 
-/* ---------------- 能力与生命周期 ---------------- */
-
-/*
- * 业务层是否持有需要重放的状态（供 vpp_sdk 重连时决定是否对账）。
- * 与 VLAN/端口期望状态无关：纯 scanguard 配置同样需要重放。
- */
-bool vpp_sdk_scanguard_has_state(void)
+static int page_args(uint32_t max, bool have_cb)
 {
-	unsigned i;
+	if (!have_cb || max == 0 || max > VPP_SDK_SG_DUMP_PAGE_MAX)
+		return -EINVAL;
+	return 0;
+}
 
-	if (sg_global.valid || sg_alert_cb)
-		return true;
-	for (i = 0; i < VPP_SDK_SG_IF_MAX; i++)
-		if (sg_ifs[i].valid)
-			return true;
-	for (i = 0; i < 4; i++)
-		if (sg_prefix[i].n)
-			return true;
-	for (i = 0; i < VPP_SDK_SG_BLOCK_MAX; i++)
-		if (sg_blocks[i].used)
-			return true;
+static void page_span(size_t n, uint32_t start, uint32_t max, size_t *from, size_t *cnt, uint32_t *next)
+{
+	*from = start < n ? start : n;
+	*cnt = n - *from < max ? n - *from : max;
+	if (next)
+		*next = (*from + *cnt < n) ? (uint32_t)(*from + *cnt) : 0;
+}
+
+static int vec_grow(void **arr, size_t *cap, size_t need, size_t elem)
+{
+	void *n;
+	size_t nc;
+
+	if (need <= *cap)
+		return 0;
+#ifdef VPP_SDK_SCANGUARD_TEST
+	if (sg_test_fail_grow > 0) {
+		sg_test_fail_grow--;
+		return -ENOMEM;
+	}
+#endif
+	nc = *cap ? *cap * 2 : 8;
+	while (nc < need)
+		nc *= 2;
+	n = realloc(*arr, nc * elem);
+	if (!n)
+		return -ENOMEM;
+	*arr = n;
+	*cap = nc;
+	return 0;
+}
+
+/* ---------------- 影子 ---------------- */
+
+static int if_index(const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < sg.n_if; i++)
+		if (strcmp(sg.ifs[i].name, name) == 0)
+			return (int)i;
+	return -1;
+}
+
+static struct sg_if *if_get(const char *name)
+{
+	struct sg_if *e;
+	int i = if_index(name);
+
+	if (i >= 0)
+		return &sg.ifs[i];
+	if (vec_grow((void **)&sg.ifs, &sg.cap_if, sg.n_if + 1, sizeof(*sg.ifs)))
+		return NULL;
+	e = &sg.ifs[sg.n_if++];
+	memset(e, 0, sizeof(*e));
+	strncpy(e->name, name, VPP_SDK_SG_IFNAME_MAX);
+	return e;
+}
+
+static void if_remove(size_t i)
+{
+	memmove(&sg.ifs[i], &sg.ifs[i + 1], (sg.n_if - i - 1) * sizeof(*sg.ifs));
+	sg.n_if--;
+}
+
+static bool any_unsure(void)
+{
+	size_t i;
+	int a;
+
+	for (i = 0; i < sg.n_if; i++)
+		for (a = 0; a < SG_NATTACK; a++)
+			if (sg.ifs[i].unsure[a])
+				return true;
 	return false;
 }
 
-/* 清空全部影子、告警队列与回调（vpp_sdk 关闭或单元测试复位时调用）。 */
-void vpp_sdk_scanguard_fini(void)
+static bool has_state_locked(void)
 {
-	vpp_sdk_lock();
-	memset(&sg_caps, 0, sizeof(sg_caps));
-	memset(sg_ifs, 0, sizeof(sg_ifs));
-	memset(&sg_global, 0, sizeof(sg_global));
-	memset(sg_prefix, 0, sizeof(sg_prefix));
-	memset(sg_blocks, 0, sizeof(sg_blocks));
-	memset(&sg_q, 0, sizeof(sg_q));
-	sg_alert_cb = NULL;
-	sg_alert_arg = NULL;
-	sg_audit_cb = NULL;
-	sg_audit_arg = NULL;
-	vpp_sdk_unlock();
+	return sg.global_known || sg.n_if > 0;
 }
+
+/*
+ * 攻击配置写入结果对影子的更新。
+ *   成功：记为期望值；未连接（-ENODEV）：记为期望值并 pending；
+ *   超时：记为期望值并 unsure 与 pending；其它错误：影子不变。
+ * 影子记录失败（-ENOMEM）：插件已生效时返回 -ENOMEM，置 shadow_short（sticky）。
+ */
+static int settle_cfg(const char *name, enum vpp_sdk_scanguard_attack attack,
+		      const struct vpp_sdk_scanguard_attack_cfg *c, int rv)
+{
+	struct sg_if *e;
+
+	if (!shadow_ok(rv))
+		return rv;
+	e = if_get(name);
+	if (!e) {
+		sg.shadow_short = true;
+		sg.pending = true;
+		return rv == 0 ? -ENOMEM : rv;
+	}
+	e->known[attack] = true;
+	e->cfg[attack] = *c;
+	e->unsure[attack] = rv == -ETIMEDOUT;
+	mark_pending(rv);
+	return rv;
+}
+
+/*
+ * 接口清除结果对影子的更新。成功：删除该接口。未连接或超时：两类配置记为
+ * "禁用"（enabled=false）并 unsure，reconcile() 以禁用态重发（插件侧残留为禁用态）。
+ */
+static int settle_if_clear(const char *name, int rv)
+{
+	struct sg_if *e;
+	int a;
+
+	if (rv == 0) {
+		int i = if_index(name);
+
+		if (i >= 0)
+			if_remove((size_t)i);
+		return 0;
+	}
+	if (rv != -ENODEV && rv != -ETIMEDOUT)
+		return rv;
+	e = if_get(name);
+	if (!e) {
+		sg.shadow_short = true;
+		sg.pending = true;
+		return rv;
+	}
+	for (a = 0; a < SG_NATTACK; a++) {
+		memset(&e->cfg[a], 0, sizeof(e->cfg[a]));
+		e->known[a] = true;
+		e->unsure[a] = rv == -ETIMEDOUT;
+	}
+	mark_pending(rv);
+	return rv;
+}
+
+/* ---------------- 插件读取辅助 ---------------- */
+
+static int rows_fetch(uint32_t sw, struct vpp_sdk_scanguard_row **out, size_t *n)
+{
+	struct vpp_sdk_scanguard_row *r;
+	int rv;
+
+	*out = NULL;
+	*n = 0;
+	r = calloc(SG_ROWS_MAX, sizeof(*r));
+	if (!r)
+		return -ENOMEM;
+	rv = note(ops()->attack_rows(sw, r, SG_ROWS_MAX, n));
+	if (rv) {
+		free(r);
+		return rv;
+	}
+	*out = r;
+	return 0;
+}
+
+static void name_of(uint32_t sw, char *buf, size_t len)
+{
+	if (ops()->ifname_of(sw, buf, len))
+		buf[0] = '\0';
+}
+
+static void entry_from_row(const struct vpp_sdk_scanguard_row *r, struct vpp_sdk_scanguard_attack_entry *e)
+{
+	memset(e, 0, sizeof(*e));
+	name_of(r->sw_if_index, e->ifname, sizeof(e->ifname));
+	e->attack = (enum vpp_sdk_scanguard_attack)r->attack;
+	e->cfg = r->cfg;
+	e->status = r->status;
+}
+
+static int handshake(struct vpp_sdk_scanguard_caps *out)
+{
+	struct vpp_sdk_scanguard_caps tmp;
+	struct vpp_sdk_scanguard_caps *c = out ? out : &tmp;
+	uint32_t feat = 0;
+	int rv;
+
+	rv = note(ops()->caps_get(c, &feat));
+	if (rv == -ENOTSUP)
+		rv = -ENOSYS;
+	if (rv) {
+		mark_pending(rv);
+		return rv;
+	}
+	sg.version_bad = c->version != VPP_SDK_SCANGUARD_VERSION_EXPECT;
+	sg.attack_mask = c->attack_mask;
+	sg.sgcore_avail = c->sgcore_available;
+	sg.alert_rate_cached = c->alert_rate_per_s;
+	sg.feat = feat;
+	return 0;
+}
+
+/* ---------------- 能力 ---------------- */
 
 bool vpp_sdk_scanguard_available(void)
 {
-	return sg_ensure_caps();
+	return sg.linked && !sg.version_bad && sg.attack_mask != 0;
 }
 
-bool vpp_sdk_scanguard_attack_supported(int attack)
+bool vpp_sdk_scanguard_attack_supported(enum vpp_sdk_scanguard_attack attack)
 {
-	return sg_attack_impl(attack);
+	return attack_ok((int)attack) == 0 && (sg.attack_mask & (1u << attack));
 }
 
-bool vpp_sdk_scanguard_feature(uint32_t feature_bit)
+int vpp_sdk_scanguard_caps_get(struct vpp_sdk_scanguard_caps *out)
 {
-	return sg_ensure_caps() && (sg_caps.features & feature_bit) != 0;
-}
+	int rv;
 
-/* ---------------- 接口级 ---------------- */
-
-/*
- * 整接口下发（07 §6.3）：
- *   1. interface_set（block_allowed）最先；
- *   2. 收缩类 attack_set 先于增强类；
- *   3. 任一步失败：按已执行步骤的影子旧值补偿（best effort），接口标记 dirty。
- */
-int vpp_sdk_scanguard_if_set(const char *ifname,
-			     const struct vpp_sdk_scanguard_if_cfg *cfg)
-{
-	struct vpp_sdk_scanguard_if_cfg zero;
-	struct sg_if_shadow *sh;
-	const struct vpp_sdk_scanguard_if_cfg *old;
-	unsigned order[VPP_SDK_SG_ATTACK_MAX];
-	unsigned done[VPP_SDK_SG_ATTACK_MAX];
-	unsigned i, n = 0, nd = 0;
-	uint32_t idx;
-	bool ba_send, ba_done = false;
-	int rv, old_ba;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_ifname_valid(ifname) || !cfg || cfg->block_allowed > 1)
+	if (!out)
 		return -EINVAL;
-	for (i = 0; i < VPP_SDK_SG_ATTACK_MAX; i++) {
-		rv = sg_cfg_check((int)i, &cfg->attacks[i], cfg->block_allowed);
-		if (rv)
-			return rv;
-	}
-
 	vpp_sdk_lock();
-	if (vpp_sdk_scanguard_api_resolve_if(ifname, &idx)) {
-		vpp_sdk_unlock();
-		return -ENODEV;
-	}
-	sh = sg_if_find(ifname);
-	if (!sh) {
-		unsigned free_slots = 0;
-
-		for (i = 0; i < VPP_SDK_SG_IF_MAX; i++)
-			free_slots += !sg_ifs[i].valid;
-		if (!free_slots) {
-			vpp_sdk_unlock();
-			return -ENOSPC;
-		}
-	}
-
-	memset(&zero, 0, sizeof(zero));
-	old = sh ? &sh->cfg : &zero;
-	old_ba = old->block_allowed;
-	ba_send = sh ? (cfg->block_allowed != old_ba) : (cfg->block_allowed != 0);
-
-	for (i = 0; i < VPP_SDK_SG_ATTACK_MAX; i++)
-		if (!sg_cfg_eq(&old->attacks[i], &cfg->attacks[i]) &&
-		    !sg_attack_skip_send((int)i, &cfg->attacks[i]) &&
-		    sg_is_closing(&old->attacks[i], &cfg->attacks[i]))
-			order[n++] = i;
-	for (i = 0; i < VPP_SDK_SG_ATTACK_MAX; i++)
-		if (!sg_cfg_eq(&old->attacks[i], &cfg->attacks[i]) &&
-		    !sg_attack_skip_send((int)i, &cfg->attacks[i]) &&
-		    !sg_is_closing(&old->attacks[i], &cfg->attacks[i]))
-			order[n++] = i;
-
-	rv = 0;
-	if (ba_send) {
-		rv = vpp_sdk_scanguard_api_interface_set(idx, cfg->block_allowed);
-		if (rv == 0)
-			ba_done = true;
-	}
-	for (i = 0; rv == 0 && i < n; i++) {
-		rv = vpp_sdk_scanguard_api_attack_set(idx, (int)order[i],
-						      &cfg->attacks[order[i]]);
-		if (rv == 0)
-			done[nd++] = order[i];
-	}
-
-	if (rv) {
-		/* 补偿：先恢复 block_allowed（BLOCK 依赖它），再逆序恢复已下发的检测点 */
-		if (ba_done)
-			vpp_sdk_scanguard_api_interface_set(idx, old_ba);
-		while (nd--)
-			vpp_sdk_scanguard_api_attack_set(idx, (int)done[nd],
-							 &old->attacks[done[nd]]);
-		if (sh)
-			sh->dirty = true;
-		rv = sg_fail("if_set", rv);
-		vpp_sdk_unlock();
-		return rv;
-	}
-
-	if (!sh)
-		sh = sg_if_alloc(ifname);
-	sh->sw_if_index = idx;
-	sh->cfg = *cfg;
-	for (i = 0; i < VPP_SDK_SG_ATTACK_MAX; i++)
-		sh->attack_known[i] = true;	/* 整接口下发：19 项均由 SDK 确定 */
-	sh->dirty = false;
-	if (ba_send)
-		sg_audit(VPP_SDK_SG_AUDIT_IF_BLOCK_ALLOWED, ifname, NULL, NULL,
-			 0, 0, old_ba, cfg->block_allowed);
-	vpp_sdk_unlock();
-	return 0;
-}
-
-int vpp_sdk_scanguard_if_get(const char *ifname,
-			     struct vpp_sdk_scanguard_if_cfg *out)
-{
-	uint32_t idx;
-	bool ba = false;
-	unsigned i;
-	int rv = 0;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_ifname_valid(ifname) || !out)
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	if (vpp_sdk_scanguard_api_resolve_if(ifname, &idx)) {
-		vpp_sdk_unlock();
-		return -ENODEV;
-	}
-	rv = vpp_sdk_scanguard_api_interface_get(idx, &ba);
-	if (rv) {
-		rv = sg_fail("interface_get", rv);
-		vpp_sdk_unlock();
-		return rv;
-	}
-	memset(out, 0, sizeof(*out));
-	out->block_allowed = ba ? 1 : 0;
-	for (i = 0; i < VPP_SDK_SG_ATTACK_MAX; i++) {
-		if (!sg_attack_impl((int)i)) {
-			/* 未实现：插件对查询同样返回 UNIMPLEMENTED，按禁用默认值呈现 */
-			continue;
-		}
-		rv = vpp_sdk_scanguard_api_attack_get(idx, (int)i,
-						      &out->attacks[i]);
-		if (rv) {
-			rv = sg_fail("attack_get", rv);
-			break;
-		}
-	}
+	rv = handshake(out);
 	vpp_sdk_unlock();
 	return rv;
-}
-
-/* 单个检测点：全量替换；幂等；BLOCK 依据影子中的 block_allowed 校验。 */
-int vpp_sdk_scanguard_attack_set(const char *ifname, int attack,
-				 const struct vpp_sdk_scanguard_attack_cfg *cfg)
-{
-	struct sg_if_shadow *sh;
-	bool old_ba = false;
-	uint32_t idx;
-	int rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_ifname_valid(ifname) || !sg_attack_valid(attack) || !cfg)
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	if (vpp_sdk_scanguard_api_resolve_if(ifname, &idx)) {
-		vpp_sdk_unlock();
-		return -ENODEV;
-	}
-	sh = sg_if_find(ifname);
-	if (sh)
-		old_ba = sh->cfg.block_allowed != 0;
-	rv = sg_cfg_check(attack, cfg, old_ba);
-	if (rv) {
-		vpp_sdk_unlock();
-		return rv;
-	}
-	if (sh && sh->attack_known[attack] &&
-	    sg_cfg_eq(&sh->cfg.attacks[attack], cfg)) {
-		vpp_sdk_unlock();
-		return 0;
-	}
-	if (!sh) {
-		unsigned free_slots = 0, i;
-
-		for (i = 0; i < VPP_SDK_SG_IF_MAX; i++)
-			free_slots += !sg_ifs[i].valid;
-		if (!free_slots) {
-			vpp_sdk_unlock();
-			return -ENOSPC;
-		}
-	}
-
-	if (!sg_attack_skip_send(attack, cfg)) {
-		rv = vpp_sdk_scanguard_api_attack_set(idx, attack, cfg);
-		if (rv) {
-			if (sh)
-				sh->dirty = true;
-			rv = sg_fail("attack_set", rv);
-			vpp_sdk_unlock();
-			return rv;
-		}
-	}
-	if (!sh)
-		sh = sg_if_alloc(ifname);
-	sh->sw_if_index = idx;
-	sh->cfg.attacks[attack] = *cfg;
-	sh->attack_known[attack] = true;
-	sh->dirty = false;
-	vpp_sdk_unlock();
-	return 0;
-}
-
-int vpp_sdk_scanguard_attack_get(const char *ifname, int attack,
-				 struct vpp_sdk_scanguard_attack_cfg *out)
-{
-	uint32_t idx;
-	int rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_ifname_valid(ifname) || !sg_attack_valid(attack) || !out)
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	if (vpp_sdk_scanguard_api_resolve_if(ifname, &idx)) {
-		vpp_sdk_unlock();
-		return -ENODEV;
-	}
-	rv = vpp_sdk_scanguard_api_attack_get(idx, attack, out);
-	if (rv)
-		rv = sg_fail("attack_get", rv);
-	vpp_sdk_unlock();
-	return rv;
-}
-
-int vpp_sdk_scanguard_attack_dump(vpp_sdk_scanguard_attack_cb cb, void *arg)
-{
-	unsigned i, n = 0;
-	int rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!cb)
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_attack_dump(~0u, 0xff, sg_attack_rows,
-					       VPP_SDK_SG_IF_MAX *
-					       VPP_SDK_SG_ATTACK_MAX, &n);
-	if (rv) {
-		rv = sg_fail("attack_dump", rv);
-		vpp_sdk_unlock();
-		return rv;
-	}
-	for (i = 0; i < n; i++) {
-		char name[64] = "";
-
-		vpp_sdk_scanguard_api_ifname(sg_attack_rows[i].sw_if_index,
-					     name, sizeof(name));
-		cb(name, sg_attack_rows[i].attack, &sg_attack_rows[i].cfg, arg);
-	}
-	vpp_sdk_unlock();
-	return 0;
 }
 
 /* ---------------- 全局 ---------------- */
 
-int vpp_sdk_scanguard_global_set(const struct vpp_sdk_scanguard_global *g,
-				 const char *reason)
+int vpp_sdk_scanguard_global_set(const struct vpp_sdk_scanguard_global *g, const char *reason)
 {
-	int old, rv;
+	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!g || (unsigned)g->enforce > VPP_SDK_SG_ENFORCE_FULL)
+	if (!g)
 		return -EINVAL;
-	if (g->enforce == VPP_SDK_SG_ENFORCE_FULL && (!reason || !reason[0]))
+	if (g->alert_rate_per_s < VPP_SDK_SG_ALERT_RATE_MIN || g->alert_rate_per_s > VPP_SDK_SG_ALERT_RATE_MAX)
 		return -EINVAL;
+	rv = reason_ok(reason);
+	if (rv)
+		return rv;
+	rv = wgate();
+	if (rv)
+		return rv;
 
 	vpp_sdk_lock();
-	old = sg_global.valid ? (int)sg_global.g.enforce : -1;
-	rv = vpp_sdk_scanguard_api_global_set(g);
-	if (rv) {
-		if (sg_global.valid)
-			sg_global.dirty = true;
-		rv = sg_fail("global_set", rv);
-		vpp_sdk_unlock();
-		return rv;
+	rv = connected() ? note(ops()->global_set(g->alert_rate_per_s, reason)) : -ENODEV;
+	if (shadow_ok(rv)) {
+		sg.global_known = true;
+		sg.g = *g;
 	}
-	sg_global.valid = true;
-	sg_global.g = *g;
-	sg_global.dirty = false;
-	if (old != (int)g->enforce)
-		sg_audit(VPP_SDK_SG_AUDIT_ENFORCE, NULL, NULL, reason, 0, 0,
-			 old, (int)g->enforce);
+	mark_pending(rv);
 	vpp_sdk_unlock();
-	return 0;
+	return rv;
 }
 
 int vpp_sdk_scanguard_global_get(struct vpp_sdk_scanguard_global *out)
 {
 	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
 	if (!out)
 		return -EINVAL;
-
 	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_global_get(out);
-	if (rv)
-		rv = sg_fail("global_get", rv);
+	if (!connected())
+		rv = -ENODEV;
+	else if (sg.feat & SG_FEAT_GLOBAL_GET)
+		rv = note(ops()->global_get(out));
+	else {
+		/* 插件无读取接口（P-1）：返回最近一次握手读到的值 */
+		out->alert_rate_per_s = sg.alert_rate_cached;
+		rv = 0;
+	}
 	vpp_sdk_unlock();
 	return rv;
 }
 
-/* ---------------- 前缀类 ---------------- */
+/* ---------------- 攻击配置 ---------------- */
 
-int vpp_sdk_scanguard_prefix_add(enum vpp_sdk_scanguard_kind kind,
-				 const struct vpp_sdk_scanguard_addr *p)
+int vpp_sdk_scanguard_attack_set(const char *ifname, enum vpp_sdk_scanguard_attack attack,
+				 const struct vpp_sdk_scanguard_attack_cfg *cfg, const char *reason)
 {
+	uint32_t sw = 0;
 	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_kind_valid(kind) || !sg_prefix_valid(p))
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	if (sg_prefix_find((int)kind, p) >= 0) {
-		vpp_sdk_unlock();
-		return 0;
-	}
-	if (sg_prefix[kind].n >= VPP_SDK_SG_PREFIX_MAX) {
-		vpp_sdk_unlock();
-		return -ENOSPC;
-	}
-	rv = vpp_sdk_scanguard_api_prefix_add_del(true, kind, p);
-	if (rv) {
-		rv = sg_fail("prefix_add", rv);
-		vpp_sdk_unlock();
+	rv = name_ok(ifname);
+	if (rv)
 		return rv;
-	}
-	sg_prefix[kind].p[sg_prefix[kind].n++] = *p;
-	vpp_sdk_unlock();
-	return 0;
-}
-
-int vpp_sdk_scanguard_prefix_del(enum vpp_sdk_scanguard_kind kind,
-				 const struct vpp_sdk_scanguard_addr *p)
-{
-	int i, rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_kind_valid(kind) || !sg_prefix_valid(p))
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	i = sg_prefix_find((int)kind, p);
-	if (i < 0) {
-		vpp_sdk_unlock();
-		return -ENOENT;
-	}
-	rv = vpp_sdk_scanguard_api_prefix_add_del(false, kind, p);
-	if (rv) {
-		rv = sg_fail("prefix_del", rv);
-		vpp_sdk_unlock();
+	rv = attack_ok((int)attack);
+	if (rv)
 		return rv;
-	}
-	sg_prefix[kind].p[i] = sg_prefix[kind].p[--sg_prefix[kind].n];
-	vpp_sdk_unlock();
-	return 0;
-}
-
-int vpp_sdk_scanguard_prefix_dump(enum vpp_sdk_scanguard_kind kind,
-				  vpp_sdk_scanguard_prefix_cb cb, void *arg)
-{
-	unsigned i, n = 0;
-	int rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_kind_valid(kind) || !cb)
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_prefix_dump((int)kind, sg_prefix_rows,
-					       VPP_SDK_SG_PREFIX_MAX, &n);
-	if (rv) {
-		rv = sg_fail("prefix_dump", rv);
-		vpp_sdk_unlock();
+	rv = cfg_ok(attack, cfg);
+	if (rv)
 		return rv;
-	}
-	for (i = 0; i < n; i++)
-		cb(sg_prefix_rows[i].kind, &sg_prefix_rows[i].p, arg);
-	vpp_sdk_unlock();
-	return 0;
-}
-
-/* ---------------- 人工封禁 ---------------- */
-
-int vpp_sdk_scanguard_block_add(const struct vpp_sdk_scanguard_addr *addr,
-				uint32_t timeout_s, bool permanent,
-				const char *reason)
-{
-	struct sg_block_shadow *b;
-	int i, rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!addr || !reason || !reason[0])
-		return -EINVAL;
-	if ((addr->af == 4 && addr->len != 32) ||
-	    (addr->af == 6 && addr->len != 128) ||
-	    (addr->af != 4 && addr->af != 6))
-		return -EINVAL;
-	if (permanent && timeout_s)
-		return -EINVAL;
-	if (!permanent && !timeout_s)
-		timeout_s = VPP_SDK_SG_DEFAULT_BLOCK_S;
-	if (!(sg_caps.features & SG_FEATURE_MANUAL_BLOCK))
-		return -ENOTSUP;
+	rv = reason_ok(reason);
+	if (rv)
+		return rv;
+	rv = wgate();
+	if (rv)
+		return rv;
 
 	vpp_sdk_lock();
-	i = sg_block_find(addr);
-	if (i < 0) {
-		i = sg_block_alloc();
-		if (i < 0) {
+	/* V-6：含 DROP 或 BLOCK 且 sgcore 不可用（插件报告的状态，连接后有效） */
+	if (sg.linked && !sg.sgcore_avail && (cfg->actions & (VPP_SDK_SG_ACTION_DROP | VPP_SDK_SG_ACTION_BLOCK))) {
+		vpp_sdk_unlock();
+		return -ENOSYS;
+	}
+	/* V-5：含 BLOCK 且 sgcore 的 auto_block 未许可（影子预检；读取失败时交给插件判定） */
+	if (cfg->actions & VPP_SDK_SG_ACTION_BLOCK) {
+		bool allowed = false;
+
+		if (ops()->block_allowed(&allowed) == 0 && !allowed) {
 			vpp_sdk_unlock();
-			return -ENOSPC;
+			return -EPERM;
 		}
 	}
-	rv = vpp_sdk_scanguard_api_block_add_del(true, addr, timeout_s,
-						 permanent);
-	if (rv) {
-		rv = sg_fail("block_add", rv);
+	if (!connected()) {
+		rv = settle_cfg(ifname, attack, cfg, -ENODEV);
 		vpp_sdk_unlock();
 		return rv;
 	}
-	b = &sg_blocks[i];
-	b->used = true;
-	b->addr = *addr;
-	b->timeout_s = timeout_s;
-	b->permanent = permanent;
-	b->deadline_ms = permanent ? 0 :
-		vpp_sdk_scanguard_api_now_ms() + (uint64_t)timeout_s * 1000u;
-	snprintf(b->reason, sizeof(b->reason), "%s", reason);
-	sg_audit(VPP_SDK_SG_AUDIT_BLOCK_ADD, NULL, addr, reason, timeout_s,
-		 permanent, 0, 0);
+	rv = ops()->resolve_if(ifname, &sw);
+	if (rv) {
+		vpp_sdk_unlock();
+		return rv;
+	}
+	rv = note(ops()->attack_set(sw, (int)attack, cfg, reason));
+	rv = settle_cfg(ifname, attack, cfg, rv);
 	vpp_sdk_unlock();
-	return 0;
+	return rv;
 }
 
-int vpp_sdk_scanguard_block_del(const struct vpp_sdk_scanguard_addr *addr,
-				const char *reason)
+int vpp_sdk_scanguard_attack_get(const char *ifname, enum vpp_sdk_scanguard_attack attack,
+				 struct vpp_sdk_scanguard_attack_cfg *out)
 {
-	int i, rv;
+	struct vpp_sdk_scanguard_row *rows = NULL;
+	size_t n = 0, i;
+	uint32_t sw = 0;
+	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!addr)
+	rv = name_ok(ifname);
+	if (rv)
+		return rv;
+	if (attack_ok((int)attack) || !out)
 		return -EINVAL;
 
 	vpp_sdk_lock();
-	i = sg_block_find(addr);
-	if (i < 0) {
+	if (!connected()) {
 		vpp_sdk_unlock();
-		return -ENOENT;
+		return -ENODEV;
 	}
-	rv = vpp_sdk_scanguard_api_block_add_del(false, addr, 0, false);
-	if (rv) {
-		rv = sg_fail("block_del", rv);
-		vpp_sdk_unlock();
-		return rv;
+	rv = ops()->resolve_if(ifname, &sw);
+	if (!rv)
+		rv = rows_fetch(sw, &rows, &n);
+	if (!rv) {
+		rv = -ENOENT;
+		for (i = 0; i < n; i++)
+			if (rows[i].attack == (int)attack) {
+				*out = rows[i].cfg;
+				rv = 0;
+				break;
+			}
 	}
-	sg_blocks[i].used = false;
-	sg_audit(VPP_SDK_SG_AUDIT_BLOCK_DEL, NULL, addr, reason, 0, 0, 0, 0);
+	free(rows);
 	vpp_sdk_unlock();
-	return 0;
+	return rv;
 }
 
-int vpp_sdk_scanguard_block_clear(const char *reason)
+int vpp_sdk_scanguard_attack_status_get(const char *ifname, enum vpp_sdk_scanguard_attack attack,
+					struct vpp_sdk_scanguard_attack_status *out)
 {
+	struct vpp_sdk_scanguard_row *rows = NULL;
+	size_t n = 0, i;
+	uint32_t sw = 0;
 	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-
-	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_block_clear();
-	if (rv) {
-		rv = sg_fail("block_clear", rv);
-		vpp_sdk_unlock();
+	rv = name_ok(ifname);
+	if (rv)
 		return rv;
-	}
-	memset(sg_blocks, 0, sizeof(sg_blocks));
-	sg_audit(VPP_SDK_SG_AUDIT_BLOCK_CLEAR, NULL, NULL, reason, 0, 0, 0, 0);
-	vpp_sdk_unlock();
-	return 0;
-}
-
-int vpp_sdk_scanguard_block_dump(vpp_sdk_scanguard_block_cb cb, void *arg)
-{
-	unsigned i, n = 0;
-	int rv;
-
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!cb)
+	if (attack_ok((int)attack) || !out)
 		return -EINVAL;
 
 	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_block_dump(sg_block_rows,
-					      VPP_SDK_SG_BLOCK_MAX, &n);
-	if (rv) {
-		rv = sg_fail("block_dump", rv);
+	if (!connected()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+	if (!(sg.feat & SG_FEAT_STATUS_FULL)) {
+		vpp_sdk_unlock();
+		return -ENOSYS;
+	}
+	rv = ops()->resolve_if(ifname, &sw);
+	if (!rv)
+		rv = rows_fetch(sw, &rows, &n);
+	if (!rv) {
+		rv = -ENOENT;
+		for (i = 0; i < n; i++)
+			if (rows[i].attack == (int)attack) {
+				*out = rows[i].status;
+				rv = 0;
+				break;
+			}
+	}
+	free(rows);
+	vpp_sdk_unlock();
+	return rv;
+}
+
+int vpp_sdk_scanguard_attack_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard_attack_cb cb, void *arg,
+				  uint32_t *next)
+{
+	struct vpp_sdk_scanguard_row *rows = NULL;
+	struct vpp_sdk_scanguard_attack_entry e;
+	size_t n = 0, from = 0, cnt = 0, i;
+	uint32_t nx = 0;
+	int rv = page_args(max, cb != NULL);
+
+	if (rv)
+		return rv;
+	vpp_sdk_lock();
+	if (!connected()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+	rv = rows_fetch(~0u, &rows, &n);
+	if (rv == 0) {
+		page_span(n, start, max, &from, &cnt, &nx);
+		for (i = 0; i < cnt; i++) {
+			entry_from_row(&rows[from + i], &e);
+			cb(&e, arg);
+		}
+		if (next)
+			*next = nx;
+	}
+	free(rows);
+	vpp_sdk_unlock();
+	return rv;
+}
+
+int vpp_sdk_scanguard_if_clear(const char *ifname, const char *reason)
+{
+	uint32_t sw = 0;
+	int rv;
+
+	rv = name_ok(ifname);
+	if (rv)
+		return rv;
+	rv = reason_ok(reason);
+	if (rv)
+		return rv;
+	rv = wgate();
+	if (rv)
+		return rv;
+
+	vpp_sdk_lock();
+	if (!connected()) {
+		rv = settle_if_clear(ifname, -ENODEV);
 		vpp_sdk_unlock();
 		return rv;
 	}
-	for (i = 0; i < n; i++)
-		cb(&sg_block_rows[i], arg);
+	rv = ops()->resolve_if(ifname, &sw);
+	if (rv) {
+		vpp_sdk_unlock();
+		return rv;
+	}
+	rv = note(ops()->if_clear(sw, reason));
+	rv = settle_if_clear(ifname, rv);
 	vpp_sdk_unlock();
-	return 0;
+	return rv;
 }
 
 /* ---------------- 统计 ---------------- */
 
-int vpp_sdk_scanguard_stats_get(const char *ifname, int attack,
+int vpp_sdk_scanguard_stats_get(const char *ifname, enum vpp_sdk_scanguard_attack attack,
 				struct vpp_sdk_scanguard_stats *out)
 {
-	uint32_t idx;
-	unsigned i, n = 0;
+	uint32_t sw = 0;
 	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!sg_ifname_valid(ifname) || !sg_attack_valid(attack) || !out)
+	rv = name_ok(ifname);
+	if (rv)
+		return rv;
+	if (attack_ok((int)attack) || !out)
 		return -EINVAL;
 
 	vpp_sdk_lock();
-	if (vpp_sdk_scanguard_api_resolve_if(ifname, &idx)) {
-		vpp_sdk_unlock();
-		return -ENODEV;
-	}
-	rv = vpp_sdk_scanguard_api_stats_dump(idx, attack, sg_stats_rows,
-					      sizeof(sg_stats_rows) /
-					      sizeof(sg_stats_rows[0]), &n);
-	if (rv) {
-		rv = sg_fail("stats_dump", rv);
-		vpp_sdk_unlock();
-		return rv;
-	}
-	rv = -ENOENT;
-	for (i = 0; i < n; i++)
-		if (sg_stats_rows[i].sw_if_index == idx &&
-		    sg_stats_rows[i].attack == attack) {
-			*out = sg_stats_rows[i].s;
-			rv = 0;
-			break;
-		}
+	if (!connected())
+		rv = -ENODEV;
+	else
+		rv = ops()->resolve_if(ifname, &sw);
+	if (!rv)
+		rv = note(ops()->stats_get(sw, (int)attack, out));
 	vpp_sdk_unlock();
 	return rv;
 }
 
-int vpp_sdk_scanguard_stats_dump(vpp_sdk_scanguard_stats_cb cb, void *arg)
+int vpp_sdk_scanguard_stats_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard_stats_cb cb, void *arg,
+				 uint32_t *next)
 {
-	unsigned i, n = 0;
-	int rv;
+	struct vpp_sdk_scanguard_row *rows = NULL;
+	struct vpp_sdk_scanguard_stats_entry e;
+	size_t n = 0, from = 0, cnt = 0, i;
+	uint32_t nx = 0;
+	int rv = page_args(max, cb != NULL);
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-	if (!cb)
-		return -EINVAL;
-
-	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_stats_dump(~0u, 0xff, sg_stats_rows,
-					      sizeof(sg_stats_rows) /
-					      sizeof(sg_stats_rows[0]), &n);
-	if (rv) {
-		rv = sg_fail("stats_dump", rv);
-		vpp_sdk_unlock();
+	if (rv)
 		return rv;
+	vpp_sdk_lock();
+	if (!connected()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
 	}
-	for (i = 0; i < n; i++) {
-		char name[64] = "";
+	rv = rows_fetch(~0u, &rows, &n);
+	if (rv == 0) {
+		page_span(n, start, max, &from, &cnt, &nx);
+		for (i = 0; i < cnt && rv == 0; i++) {
+			const struct vpp_sdk_scanguard_row *r = &rows[from + i];
 
-		if (sg_stats_rows[i].attack < VPP_SDK_SG_ATTACK_MAX)
-			vpp_sdk_scanguard_api_ifname(sg_stats_rows[i].sw_if_index,
-						     name, sizeof(name));
-		cb(name, sg_stats_rows[i].attack, &sg_stats_rows[i].s, arg);
+			memset(&e, 0, sizeof(e));
+			name_of(r->sw_if_index, e.ifname, sizeof(e.ifname));
+			e.attack = (enum vpp_sdk_scanguard_attack)r->attack;
+			rv = note(ops()->stats_get(r->sw_if_index, r->attack, &e.s));
+			if (rv == 0)
+				cb(&e, arg);
+		}
+		if (rv == 0 && next)
+			*next = nx;
 	}
+	free(rows);
 	vpp_sdk_unlock();
-	return 0;
+	return rv;
 }
 
 /* ---------------- 告警与审计 ---------------- */
 
 int vpp_sdk_scanguard_alert_register(vpp_sdk_scanguard_alert_cb cb, void *arg)
 {
-	int rv;
+	int rv = 0;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
+	if (!cb)
+		return -EINVAL;
+	vpp_sdk_lock();
+	sg.alert_cb = cb;
+	sg.alert_arg = arg;
+	if (connected()) {
+		if (!sg.subscribed) {
+			rv = note(ops()->want_alerts(true));
+			if (rv) {
+				sg.alert_cb = NULL;
+				sg.alert_arg = NULL;
+			} else {
+				sg.subscribed = true;
+			}
+		}
+	} else {
+		/* 未连接：保留回调，连接后 reconcile() 恢复订阅 */
+		sg.pending = true;
+	}
+	vpp_sdk_unlock();
+	return rv;
+}
+
+int vpp_sdk_scanguard_alert_unregister(void)
+{
+	int rv = 0;
 
 	vpp_sdk_lock();
-	rv = vpp_sdk_scanguard_api_want_alerts(cb != NULL);
-	if (rv) {
-		rv = sg_fail("want_alerts", rv);
-		vpp_sdk_unlock();
-		return rv;
-	}
-	sg_alert_cb = cb;
-	sg_alert_arg = arg;
+	if (connected() && sg.subscribed)
+		rv = note(ops()->want_alerts(false));
+	sg.alert_cb = NULL;
+	sg.alert_arg = NULL;
+	sg.subscribed = false;
+	sg.q_head = 0;
+	sg.q_n = 0;
 	vpp_sdk_unlock();
-	return 0;
+	return rv;
 }
 
-int vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg)
-{
-	vpp_sdk_lock();
-	sg_audit_cb = cb;
-	sg_audit_arg = arg;
-	vpp_sdk_unlock();
-	return 0;
-}
-
-/*
- * 告警入队（后端事件回调调用）。
- * 不加锁：事件在 vapi_wait/poll 的同一线程中触发，且可能发生在持锁的
- * 业务调用内部，加锁会自死锁。
- */
-void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a)
-{
-	struct vpp_sdk_scanguard_alert *slot;
-	const char *name;
-
-	if (!a)
-		return;
-	if (sg_q.n == VPP_SDK_SG_ALERT_QUEUE) {
-		sg_q.head = (sg_q.head + 1) % VPP_SDK_SG_ALERT_QUEUE;
-		sg_q.n--;
-		sg_q.dropped++;
-	}
-	slot = &sg_q.buf[(sg_q.head + sg_q.n) % VPP_SDK_SG_ALERT_QUEUE];
-	*slot = *a;
-	name = sg_if_name_by_index(a->sw_if_index);
-	snprintf(slot->ifname, sizeof(slot->ifname), "%s", name);
-	sg_q.n++;
-}
-
-/*
- * 轮询：等待后端事件（超时向上取整为秒，0 为非阻塞），然后在调用方线程
- * 逐条调用告警回调。回调内禁止调用 vpp_sdk_*。
- */
 int vpp_sdk_scanguard_poll(uint32_t timeout_ms)
 {
-	uint32_t wait_sec;
 	int rv;
 
-	if (!sg_ensure_caps())
-		return -ENOTSUP;
-
-	wait_sec = timeout_ms ? (timeout_ms + 999u) / 1000u : 0;
-	rv = vpp_sdk_scanguard_api_dispatch(wait_sec);
+	vpp_sdk_lock();
+	if (!connected()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+	rv = note(ops()->dispatch(timeout_ms));
+	vpp_sdk_unlock();
 	if (rv)
-		return sg_fail("poll", rv);
+		return rv;
 
-	while (sg_q.n) {
-		struct vpp_sdk_scanguard_alert a = sg_q.buf[sg_q.head];
+	/* 回调在锁外执行（02 §5.6） */
+	for (;;) {
+		struct vpp_sdk_scanguard_alert a;
+		vpp_sdk_scanguard_alert_cb cb;
+		void *arg;
 
-		sg_q.head = (sg_q.head + 1) % VPP_SDK_SG_ALERT_QUEUE;
-		sg_q.n--;
-		if (sg_alert_cb)
-			sg_alert_cb(&a, sg_alert_arg);
+		vpp_sdk_lock();
+		if (sg.q_n == 0) {
+			vpp_sdk_unlock();
+			break;
+		}
+		a = sg.q[sg.q_head];
+		sg.q_head = (sg.q_head + 1) % SG_QUEUE_MAX;
+		sg.q_n--;
+		cb = sg.alert_cb;
+		arg = sg.alert_arg;
+		vpp_sdk_unlock();
+		if (cb)
+			cb(&a, arg);
 	}
 	return 0;
+}
+
+void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a)
+{
+	size_t idx;
+
+	if (!a || !sg.alert_cb)
+		return;
+	if (sg.q_n == SG_QUEUE_MAX) {
+		sg.dropped++;
+		return;
+	}
+	idx = (sg.q_head + sg.q_n) % SG_QUEUE_MAX;
+	sg.q[idx] = *a;
+	sg.q_n++;
 }
 
 uint64_t vpp_sdk_scanguard_alert_dropped(void)
 {
-	return sg_q.dropped;
+	uint64_t v;
+
+	vpp_sdk_lock();
+	v = sg.dropped;
+	vpp_sdk_unlock();
+	return v;
+}
+
+int vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg)
+{
+	(void)arg;
+	if (!cb)
+		return -EINVAL;
+	return -ENOSYS;
+}
+
+/* ---------------- 导入与对账 ---------------- */
+
+int vpp_sdk_scanguard_import(void)
+{
+	struct vpp_sdk_scanguard_row *rows = NULL;
+	size_t n = 0, i;
+	int rv;
+
+	vpp_sdk_lock();
+	if (has_state_locked()) {
+		vpp_sdk_unlock();
+		return -EBUSY;
+	}
+	if (!connected()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+	rv = handshake(NULL);
+	if (rv) {
+		vpp_sdk_unlock();
+		return rv;
+	}
+	if (sg.version_bad) {
+		vpp_sdk_unlock();
+		return -ENOSYS;
+	}
+	rv = rows_fetch(~0u, &rows, &n);
+	if (rv == 0) {
+		for (i = 0; i < n; i++) {
+			char name[VPP_SDK_SG_IFNAME_MAX + 1];
+			struct sg_if *e;
+
+			name_of(rows[i].sw_if_index, name, sizeof(name));
+			if (name[0] == '\0')
+				continue;	/* 无 SDK 端口名的接口不导入 */
+			e = if_get(name);
+			if (!e) {
+				sg.shadow_short = true;
+				sg.pending = true;
+				break;
+			}
+			e->known[rows[i].attack] = true;
+			e->unsure[rows[i].attack] = false;
+			e->cfg[rows[i].attack] = rows[i].cfg;
+		}
+		if (sg.feat & SG_FEAT_GLOBAL_GET) {
+			struct vpp_sdk_scanguard_global g;
+
+			rv = note(ops()->global_get(&g));
+			if (rv == 0) {
+				sg.global_known = true;
+				sg.g = g;
+			}
+		} else {
+			sg.global_known = true;
+			sg.g.alert_rate_per_s = sg.alert_rate_cached;
+		}
+	}
+	free(rows);
+	vpp_sdk_unlock();
+	return rv;
+}
+
+static bool any_pending_retry(void)
+{
+	return any_unsure() || sg.shadow_short;
+}
+
+int vpp_sdk_scanguard_reconcile(void)
+{
+	bool lost = false;
+	int first = 0, rv;
+	size_t i;
+	int a;
+
+	vpp_sdk_lock();
+	rv = handshake(NULL);
+	if (rv) {
+		mark_pending(rv);
+		vpp_sdk_unlock();
+		return rv;
+	}
+	if (sg.version_bad) {
+		vpp_sdk_unlock();
+		return -ENOSYS;
+	}
+
+	if (sg.global_known) {
+		rv = note(ops()->global_set(sg.g.alert_rate_per_s, SG_RECONCILE_REASON));
+		if (rv) {
+			if (!first)
+				first = rv;
+			if (rv == -ENODEV || rv == -ETIMEDOUT)
+				lost = true;
+		}
+	}
+	for (i = 0; i < sg.n_if; i++) {
+		struct sg_if *e = &sg.ifs[i];
+
+		for (a = 0; a < SG_NATTACK; a++) {
+			uint32_t sw = 0;
+
+			if (!e->known[a])
+				continue;
+			rv = ops()->resolve_if(e->name, &sw);
+			if (rv) {
+				/* 接口已不存在：不算连接问题，保留影子项 */
+				if (!first)
+					first = rv;
+				continue;
+			}
+			rv = note(ops()->attack_set(sw, a, &e->cfg[a], SG_RECONCILE_REASON));
+			if (rv == 0) {
+				e->unsure[a] = false;
+			} else {
+				if (!first)
+					first = rv;
+				if (rv == -ENODEV || rv == -ETIMEDOUT)
+					lost = true;
+			}
+		}
+	}
+	if (sg.alert_cb) {
+		rv = note(ops()->want_alerts(true));
+		sg.subscribed = rv == 0;
+		if (rv) {
+			if (!first)
+				first = rv;
+			if (rv == -ENODEV || rv == -ETIMEDOUT)
+				lost = true;
+		}
+	}
+	sg.pending = lost || any_pending_retry();
+	vpp_sdk_unlock();
+	return first;
+}
+
+bool vpp_sdk_scanguard_has_state(void)
+{
+	return has_state_locked();
+}
+
+bool vpp_sdk_scanguard_pending(void)
+{
+	return sg.pending;
+}
+
+int vpp_sdk_scanguard_reset_shadow(bool confirm)
+{
+	if (!confirm)
+		return -EINVAL;
+	vpp_sdk_lock();
+	vpp_sdk_scanguard_fini();
+	vpp_sdk_unlock();
+	return 0;
+}
+
+void vpp_sdk_scanguard_fini(void)
+{
+	const struct vpp_sdk_scanguard_ops *keep = sg.ops;
+
+	free(sg.ifs);
+	memset(&sg, 0, sizeof(sg));
+	sg.ops = keep;
 }
 
 /* ---------------- 工具 ---------------- */
 
-const char *vpp_sdk_scanguard_attack_name(int attack)
+const char *vpp_sdk_scanguard_attack_name(enum vpp_sdk_scanguard_attack attack)
 {
-	return sg_attack_valid(attack) ? sg_names[attack] : "unknown";
+	switch (attack) {
+	case VPP_SDK_SG_IP_SWEEP:
+		return "ip-sweep";
+	case VPP_SDK_SG_PORT_SCAN:
+		return "port-scan";
+	default:
+		return NULL;
+	}
 }
 
-int vpp_sdk_scanguard_attack_from_name(const char *name)
+int vpp_sdk_scanguard_attack_from_name(const char *name, enum vpp_sdk_scanguard_attack *out)
 {
-	int i;
-
-	if (!name)
+	if (!name || !out)
 		return -EINVAL;
-	for (i = 0; i < VPP_SDK_SG_ATTACK_MAX; i++)
-		if (!strcmp(name, sg_names[i]))
-			return i;
+	if (strcmp(name, "ip-sweep") == 0) {
+		*out = VPP_SDK_SG_IP_SWEEP;
+		return 0;
+	}
+	if (strcmp(name, "port-scan") == 0) {
+		*out = VPP_SDK_SG_PORT_SCAN;
+		return 0;
+	}
 	return -EINVAL;
 }
 
@@ -1053,184 +1030,54 @@ const char *vpp_sdk_scanguard_action_str(uint8_t actions, char *buf, size_t len)
 	static const struct {
 		uint8_t bit;
 		const char *name;
-	} tab[] = {
+	} names[] = {
 		{ VPP_SDK_SG_ACTION_ALERT, "alert" },
 		{ VPP_SDK_SG_ACTION_DROP, "drop" },
 		{ VPP_SDK_SG_ACTION_BLOCK, "block" },
-		{ VPP_SDK_SG_ACTION_LIMIT, "limit" },
-		{ VPP_SDK_SG_ACTION_COPY, "copy" },
+		{ VPP_SDK_SG_ACTION_COPY_COUNT, "copy-count" },
 	};
 	size_t i, used = 0;
-	bool first = true;
 
-	if (!buf || !len)
+	if (!buf || len == 0)
 		return NULL;
 	buf[0] = '\0';
-	if (!actions) {
+	if (actions == 0) {
 		snprintf(buf, len, "none");
 		return buf;
 	}
-	for (i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
-		if (!(actions & tab[i].bit))
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		int w;
+
+		if (!(actions & names[i].bit))
 			continue;
-		used += snprintf(buf + used, len > used ? len - used : 0,
-				 "%s%s", first ? "" : ",", tab[i].name);
-		first = false;
+		w = snprintf(buf + used, len - used, "%s%s", used ? " " : "", names[i].name);
+		if (w < 0 || (size_t)w >= len - used)
+			break;
+		used += (size_t)w;
 	}
 	return buf;
 }
 
-/*
- * 纯语法校验（与接口无关）：未知位、去向互斥、S14/S19 限制（07 §6.2）。
- */
-int vpp_sdk_scanguard_action_validate(int attack, uint8_t actions)
+const char *vpp_sdk_scanguard_suspend_reason_str(enum vpp_sdk_scanguard_suspend_reason r)
 {
-	uint8_t excl;
-
-	if (!sg_attack_valid(attack))
-		return -EINVAL;
-	if (actions & ~SG_ACTION_MASK)
-		return -EINVAL;
-	excl = actions & SG_EXCLUSIVE_MASK;
-	if (excl & (excl - 1))
-		return -EINVAL;
-	if (attack == VPP_SDK_SG_TCP_BAD_HDR &&
-	    (actions & VPP_SDK_SG_ACTION_BLOCK))
-		return -EINVAL;
-	if (attack == VPP_SDK_SG_SYN_FLOOD_DST &&
-	    (actions & (VPP_SDK_SG_ACTION_DROP | VPP_SDK_SG_ACTION_LIMIT |
-			VPP_SDK_SG_ACTION_BLOCK)))
-		return -EINVAL;
-	return 0;
-}
-
-/* ---------------- reconcile（07 §6.5） ---------------- */
-
-/*
- * VPP 重连或 SDK 重启后按影子重放。enforce 最后开启；任一步失败则保持 OFF。
- *
- * 调用约定：调用方（vpp_sdk_reconcile）已持有 vpp_sdk_lock()，本函数不再加锁。
- */
-int vpp_sdk_scanguard_reconcile(void)
-{
-	struct vpp_sdk_scanguard_global off;
-	struct vpp_sdk_scanguard_caps caps;
-	unsigned i, k, j;
-	uint64_t now;
-	int rv;
-
-	memset(&caps, 0, sizeof(caps));
-	rv = vpp_sdk_scanguard_api_caps_get(&caps);
-	if (rv) {
-		sg_caps.ok = false;
-		rv = sg_fail("caps_get", rv);
-		goto out;
+	switch (r) {
+	case VPP_SDK_SG_SUSPEND_NONE:
+		return "none";
+	case VPP_SDK_SG_SUSPEND_AUTO_MITIGATION_OFF:
+		return "auto-mitigation-off";
+	case VPP_SDK_SG_SUSPEND_AUTO_BLOCK_OFF:
+		return "auto-block-off";
+	case VPP_SDK_SG_SUSPEND_GATE_DENIED:
+		return "gate-denied";
+	case VPP_SDK_SG_SUSPEND_URPF_DENIED:
+		return "urpf-denied";
+	case VPP_SDK_SG_SUSPEND_POLICY_SKIP:
+		return "policy-skip";
+	case VPP_SDK_SG_SUSPEND_TABLE_FULL:
+		return "table-full";
+	case VPP_SDK_SG_SUSPEND_SGCORE_UNAVAILABLE:
+		return "sgcore-unavailable";
+	default:
+		return "unknown";
 	}
-	if (caps.n_attacks != VPP_SDK_SG_ATTACK_MAX) {
-		sg_caps.ok = false;
-		rv = -ENOTSUP;
-		goto out;
-	}
-	caps.ok = true;
-	sg_caps = caps;
-
-	if (sg_global.valid) {
-		off = sg_global.g;
-		off.enforce = VPP_SDK_SG_ENFORCE_OFF;
-		rv = vpp_sdk_scanguard_api_global_set(&off);
-		if (rv) {
-			rv = sg_fail("reconcile global off", rv);
-			goto out;
-		}
-	}
-
-	for (k = 0; k < 4; k++)
-		for (j = 0; j < sg_prefix[k].n; j++) {
-			rv = vpp_sdk_scanguard_api_prefix_add_del(true, k,
-							&sg_prefix[k].p[j]);
-			if (rv) {
-				rv = sg_fail("reconcile prefix", rv);
-				goto out;
-			}
-		}
-
-	for (i = 0; i < VPP_SDK_SG_IF_MAX; i++) {
-		struct sg_if_shadow *sh = &sg_ifs[i];
-		uint32_t idx;
-		int a;
-
-		if (!sh->valid)
-			continue;
-		if (vpp_sdk_scanguard_api_resolve_if(sh->ifname, &idx)) {
-			rv = -ENODEV;
-			goto out;
-		}
-		sh->sw_if_index = idx;
-		rv = vpp_sdk_scanguard_api_interface_set(idx,
-						sh->cfg.block_allowed);
-		if (rv) {
-			rv = sg_fail("reconcile interface", rv);
-			goto out;
-		}
-		/* 先关后开：enabled=0 的检测点先下发 */
-		for (a = 0; a < 2; a++)
-			for (j = 0; j < VPP_SDK_SG_ATTACK_MAX; j++) {
-				struct vpp_sdk_scanguard_attack_cfg *c =
-					&sh->cfg.attacks[j];
-
-				if ((a == 0) == (c->enabled != 0))
-					continue;
-				if (!sh->attack_known[j] || sg_attack_skip_send((int)j, c))
-					continue;
-				rv = vpp_sdk_scanguard_api_attack_set(idx,
-							(int)j, c);
-				if (rv) {
-					rv = sg_fail("reconcile attack", rv);
-					sh->dirty = true;
-					goto out;
-				}
-			}
-		sh->dirty = false;
-	}
-
-	now = vpp_sdk_scanguard_api_now_ms();
-	for (i = 0; i < VPP_SDK_SG_BLOCK_MAX; i++) {
-		struct sg_block_shadow *b = &sg_blocks[i];
-		uint32_t remain = 0;
-
-		if (!b->used)
-			continue;
-		if (!b->permanent) {
-			if (now >= b->deadline_ms) {
-				b->used = false;
-				continue;
-			}
-			remain = (uint32_t)((b->deadline_ms - now + 999) / 1000);
-		}
-		rv = vpp_sdk_scanguard_api_block_add_del(true, &b->addr,
-							 remain, b->permanent);
-		if (rv) {
-			rv = sg_fail("reconcile block", rv);
-			goto out;
-		}
-	}
-
-	if (sg_global.valid) {
-		rv = vpp_sdk_scanguard_api_global_set(&sg_global.g);
-		if (rv) {
-			rv = sg_fail("reconcile global", rv);
-			goto out;
-		}
-		sg_global.dirty = false;
-	}
-	if (sg_alert_cb) {
-		rv = vpp_sdk_scanguard_api_want_alerts(true);
-		if (rv) {
-			rv = sg_fail("reconcile want_alerts", rv);
-			goto out;
-		}
-	}
-	rv = 0;
-out:
-	return rv;
 }

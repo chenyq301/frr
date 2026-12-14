@@ -239,4 +239,157 @@ typedef void (*vpp_sdk_srcpolicy_verdict_cb)(const struct vpp_sdk_srcpolicy_verd
 typedef void (*vpp_sdk_srcpolicy_alert_cb)(const struct vpp_sdk_srcpolicy_alert *a, void *arg);
 typedef void (*vpp_sdk_srcpolicy_audit_cb)(const struct vpp_sdk_srcpolicy_audit_entry *e, void *arg);
 
+/* ---------------- scanguard：扫描探测防护公共类型（v3.5） ---------------- */
+
+/* 动作位图（与插件 SG_ACT_* 数值一致）。0x08 保留（原 LIMIT，扫描类不使用）。 */
+#define VPP_SDK_SG_ACTION_ALERT		0x01
+#define VPP_SDK_SG_ACTION_DROP		0x02
+#define VPP_SDK_SG_ACTION_BLOCK		0x04
+#define VPP_SDK_SG_ACTION_COPY_COUNT	0x10
+#define VPP_SDK_SG_ACTION_ALL		0x17
+
+/* 取值范围（02 §3、§7）。 */
+#define VPP_SDK_SG_IFNAME_MAX		63	/* 不含结尾 NUL */
+#define VPP_SDK_SG_REASON_MAX		63	/* 不含结尾 NUL；1..63 字节，无空白（C-16） */
+#define VPP_SDK_SG_MAX_RATE_MIN		1
+#define VPP_SDK_SG_MAX_RATE_MAX		10000
+#define VPP_SDK_SG_WINDOW_MS_MIN	100
+#define VPP_SDK_SG_WINDOW_MS_MAX	60000
+#define VPP_SDK_SG_WINDOW_MS_DEFAULT	1000
+#define VPP_SDK_SG_BLOCK_TIME_MIN_MIN	1
+#define VPP_SDK_SG_BLOCK_TIME_MIN_MAX	1000
+#define VPP_SDK_SG_BLOCK_TIME_MIN_DEFAULT 20
+#define VPP_SDK_SG_ALERT_RATE_MIN	1
+#define VPP_SDK_SG_ALERT_RATE_MAX	100000
+#define VPP_SDK_SG_ALERT_RATE_DEFAULT	100
+#define VPP_SDK_SG_DUMP_PAGE_MAX	256	/* 分页 dump 单次上限 */
+
+/* 检测类（与插件 attack 字段一致：0 ip-sweep，1 port-scan）。 */
+enum vpp_sdk_scanguard_attack {
+	VPP_SDK_SG_IP_SWEEP = 0,
+	VPP_SDK_SG_PORT_SCAN = 1,
+	VPP_SDK_SG_ATTACK_MAX = 2,
+};
+
+/* 地址（网络序）。 */
+struct vpp_sdk_scanguard_ip4 {
+	uint8_t addr[4];
+};
+
+/* 攻击配置（configured）。 */
+struct vpp_sdk_scanguard_attack_cfg {
+	bool     enabled;
+	uint8_t  actions;		/* VPP_SDK_SG_ACTION_* 位图 */
+	uint32_t max_rate;		/* 窗口内不同目的数 */
+	uint32_t window_ms;
+	uint32_t block_time_min;
+};
+
+/* 挂起原因（effective 与 configured 的差异，02 §5.1）。 */
+enum vpp_sdk_scanguard_suspend_reason {
+	VPP_SDK_SG_SUSPEND_NONE = 0,
+	VPP_SDK_SG_SUSPEND_AUTO_MITIGATION_OFF,	/* 紧急停用（SG-3） */
+	VPP_SDK_SG_SUSPEND_AUTO_BLOCK_OFF,
+	VPP_SDK_SG_SUSPEND_GATE_DENIED,
+	VPP_SDK_SG_SUSPEND_URPF_DENIED,
+	VPP_SDK_SG_SUSPEND_POLICY_SKIP,
+	VPP_SDK_SG_SUSPEND_TABLE_FULL,
+	VPP_SDK_SG_SUSPEND_SGCORE_UNAVAILABLE,
+};
+
+/* 攻击状态（effective，只读）。插件未提供 P-3 字段时，suspend_reason 等为 0。 */
+struct vpp_sdk_scanguard_attack_status {
+	uint8_t  effective_actions;
+	bool     block_suspended;
+	enum vpp_sdk_scanguard_suspend_reason suspend_reason;
+	uint64_t degraded_since_ms;	/* 0 表示未降级 */
+	uint64_t last_trigger_ms;	/* 0 表示从未触发 */
+};
+
+/* attack dump 条目：配置与状态。ifname 为插件接口名（SDK 端口表中的名称）。 */
+struct vpp_sdk_scanguard_attack_entry {
+	char     ifname[VPP_SDK_SG_IFNAME_MAX + 1];
+	enum vpp_sdk_scanguard_attack attack;
+	struct vpp_sdk_scanguard_attack_cfg cfg;
+	struct vpp_sdk_scanguard_attack_status status;
+};
+
+/* 全局参数（scanguard 侧）。裁决上限与迟滞属于 srcpolicy（02 §1.1）。 */
+struct vpp_sdk_scanguard_global {
+	uint32_t alert_rate_per_s;
+};
+
+/* 能力（只读）。 */
+struct vpp_sdk_scanguard_caps {
+	uint32_t version;		/* 应等于 VPP_SDK_SCANGUARD_VERSION_EXPECT */
+	uint32_t attack_mask;		/* bit0 ip-sweep，bit1 port-scan */
+	uint32_t workers;
+	bool     sgcore_available;
+	uint32_t alert_rate_per_s;	/* 插件当前值 */
+};
+
+/* 统计（快照，无清零；口径见 01 §3.7）。 */
+struct vpp_sdk_scanguard_stats {
+	uint64_t triggered;
+	uint64_t matched;
+	uint64_t dropped;
+	uint64_t copied;
+	uint64_t alerted;
+	uint64_t alert_dropped;
+	uint64_t block_requested;
+	uint64_t block_denied;		/* 子计数 */
+	uint64_t table_full;
+	uint64_t skipped_allow;
+	uint64_t skipped_detected;
+};
+
+struct vpp_sdk_scanguard_stats_entry {
+	char     ifname[VPP_SDK_SG_IFNAME_MAX + 1];
+	enum vpp_sdk_scanguard_attack attack;
+	struct vpp_sdk_scanguard_stats s;
+};
+
+/* 告警。kind 为 DETECT（scanguard 产生）或 VERDICT_*（sgcore 产生，02 §5.4）。 */
+enum vpp_sdk_scanguard_alert_kind {
+	VPP_SDK_SG_ALERT_DETECT = 0,
+	VPP_SDK_SG_ALERT_VERDICT_FULL = 1,
+	VPP_SDK_SG_ALERT_VERDICT_RECOVERED = 2,
+};
+
+struct vpp_sdk_scanguard_alert {
+	enum vpp_sdk_scanguard_alert_kind kind;
+	char     ifname[VPP_SDK_SG_IFNAME_MAX + 1];	/* DETECT 有效 */
+	enum vpp_sdk_scanguard_attack attack;		/* DETECT 有效 */
+	uint8_t  action;		/* DETECT：实际去向，VPP_SDK_SG_ACTION_* 位图 */
+	struct vpp_sdk_scanguard_ip4 src;
+	struct vpp_sdk_scanguard_ip4 dst;
+	uint16_t dport;
+	uint32_t count;
+	uint32_t cap;			/* VERDICT_* 有效 */
+	uint32_t hyst_pct;		/* VERDICT_* 有效：C-21 当前值 */
+	uint64_t ts_ms;
+	uint64_t degraded_since_ms;
+};
+
+/* 审计（接口预留，C-20；插件侧待实现）。 */
+enum vpp_sdk_scanguard_audit_op {
+	VPP_SDK_SG_AUDIT_ATTACK_SET = 1,
+	VPP_SDK_SG_AUDIT_IF_CLEAR,
+	VPP_SDK_SG_AUDIT_GLOBAL_SET,
+};
+
+struct vpp_sdk_scanguard_audit {
+	enum vpp_sdk_scanguard_audit_op op;
+	uint64_t ts_ms;
+	char     ifname[VPP_SDK_SG_IFNAME_MAX + 1];
+	int      attack;		/* ATTACK_SET 有效，其它为 -1 */
+	char     reason[VPP_SDK_SG_REASON_MAX + 1];
+};
+
+/* 回调（dump 持锁只读；alert 在 poll 中执行，不持锁）。 */
+typedef void (*vpp_sdk_scanguard_attack_cb)(const struct vpp_sdk_scanguard_attack_entry *e, void *arg);
+typedef void (*vpp_sdk_scanguard_stats_cb)(const struct vpp_sdk_scanguard_stats_entry *e, void *arg);
+typedef void (*vpp_sdk_scanguard_alert_cb)(const struct vpp_sdk_scanguard_alert *a, void *arg);
+typedef void (*vpp_sdk_scanguard_audit_cb)(const struct vpp_sdk_scanguard_audit *a, void *arg);
+
 #endif /* VPP_SDK_TYPES_H */

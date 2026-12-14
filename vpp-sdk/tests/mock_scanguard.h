@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * mock_scanguard.h - scanguard 后端 mock（仅测试使用）。
+ * mock_scanguard.h - scanguard 后端内存实现（仅测试使用，v3.5）。
  *
- * mock 替换 vpp_sdk_scanguard_api_* 与 vpp_sdk_lock/unlock，记录每次后端调用
- * 的字符串形式，供测试断言顺序与次数；支持按"第 N 次变更调用"注入失败。
+ * 通过 vpp_sdk_scanguard_set_backend() 注入。模拟插件的接口表、攻击配置与计数，
+ * 支持：断线（disconnected，读写均 -ENODEV）、一次性写错误注入（next_rv）、
+ * 版本注入（caps_version）、能力缺失（caps_missing、feat）、告警事件注入。
  */
 #ifndef MOCK_SCANGUARD_H
 #define MOCK_SCANGUARD_H
@@ -10,38 +11,71 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SGM_MAX_CALLS 4096
-#define SGM_CALL_LEN 48
+#include "vpp_sdk_types.h"
+#include "vpp_sdk_scanguard_internal.h"
+
+#define SGM_MAX_CALLS 1024
+#define SGM_CALL_LEN 96
+#define SGM_MAX_IFS 8
+#define SGM_MAX_ROWS 32
+#define SGM_MAX_EV 2048
+
+struct sgm_if {
+	char name[VPP_SDK_SG_IFNAME_MAX + 1];
+	uint32_t sw;
+};
 
 struct sgm_state {
-	/* 能力 */
-	bool caps_ok;		/* caps_get 成功 */
-	uint32_t implemented_mask;
-	uint32_t features;
-	uint32_t max_blocks;
-	uint32_t n_attacks;
-	bool urpf_strict;	/* 插件 uRPF 是否 STRICT；否则 block_allowed=1 被拒 */
+	/* 插件能力 */
+	uint32_t version;		/* 0 表示默认（VPP_SDK_SCANGUARD_VERSION_EXPECT） */
+	uint32_t attack_mask;		/* 默认 3 */
+	uint32_t workers;
+	bool sgcore_available;		/* 默认 true */
+	uint32_t alert_rate;		/* 默认 100 */
+	uint32_t feat;			/* SG_FEAT_* 位图，默认 0 */
+	bool caps_missing;		/* true：caps 消息不可用（-ENOTSUP） */
 
-	/* 故障注入：第 fail_at 次变更调用（1 起）返回 fail_rv；0 表示关闭 */
-	int fail_at;
-	int fail_rv;
-	int mutations;
+	/* srcpolicy 读取 */
+	bool block_ok;			/* false：block_allowed 返回 -ENOSYS */
+	bool block_allowed;		/* sgcore auto_block */
 
-	uint64_t now_ms;
+	/* 接口与攻击配置 */
+	struct sgm_if ifs[SGM_MAX_IFS];
+	int n_ifs;
+	struct vpp_sdk_scanguard_row rows[SGM_MAX_ROWS];
+	struct vpp_sdk_scanguard_stats st[SGM_MAX_ROWS];	/* 与 rows 同下标 */
+	int n_rows;
+
+	/* 告警 */
+	bool want_alerts;
+	struct vpp_sdk_scanguard_alert ev[SGM_MAX_EV];
+	int n_ev;
+
+	/* 注入 */
+	int next_rv;			/* 下一次写调用返回该值（一次性）；0 关闭 */
+	bool disconnected;		/* true：读写均返回 -ENODEV */
 
 	/* 调用记录 */
 	char calls[SGM_MAX_CALLS][SGM_CALL_LEN];
 	int ncalls;
+	int lock_depth;
 };
 
 extern struct sgm_state sgm;
+extern const struct vpp_sdk_scanguard_ops sgm_ops;
 
+/* 复位插件状态（保留能力默认值）。 */
 void sgm_reset(void);
-/* 返回从 from 起第一个以 prefix 开头的调用下标；找不到返回 -1 */
+/* 添加接口（sw 从 1 起）。 */
+void sgm_add_if(const char *name, uint32_t sw);
+/* 直接在插件中放置一行配置（模拟插件已有状态）。 */
+void sgm_put_row(uint32_t sw, int attack, const struct vpp_sdk_scanguard_attack_cfg *cfg);
+/* 设置某行的计数（模拟计数增长）。 */
+void sgm_set_stats(uint32_t sw, int attack, uint64_t triggered);
+/* 排队一个告警事件，由下一次 dispatch 投递。 */
+void sgm_emit(const struct vpp_sdk_scanguard_alert *a);
+
 int sgm_find(const char *prefix, int from);
-/* 统计以 prefix 开头的调用次数 */
 int sgm_count(const char *prefix);
-/* 模拟后端告警事件（经 vpp_sdk_scanguard_alert_ingest 入队） */
-void sgm_emit_alert(uint32_t sw_if_index, int attack, int action);
 
 #endif /* MOCK_SCANGUARD_H */

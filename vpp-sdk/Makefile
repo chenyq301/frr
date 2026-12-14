@@ -170,9 +170,8 @@ $(TEST_DDOSGUARD): tests/test_ddosguard_mock.c tests/mock_vpp_sdk.c \
 		tests/test_ddosguard_mock.c tests/mock_vpp_sdk.c \
 		src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c
 
-# scanguard 单元测试：业务层 + mock 后端，不依赖 VPP 运行时。
-# 后端 vpp_sdk_scanguard_api_* 由 tests/mock_scanguard.c 提供，
-# 真实 vapi 后端尚未接入 libvppsdk（见 09 设计说明 M2b），因此不进入 SRCS。
+# scanguard 单元测试（v3.5）：业务层 + mock 后端（tests/mock_scanguard.c），不依赖 VPP 运行时。
+# 真实 vapi 后端 src/vpp_sdk_scanguard_be.c 仅在 VPP_SDK_ENABLE_SCANGUARD=1 时编入 libvppsdk。
 # P2-1：单测直接链接产品实现 src/vpp_sdk_stats_delta.c
 $(TEST_STATS): tests/test_stats_delta.c src/vpp_sdk_stats_delta.c \
 	       src/vpp_sdk_stats_delta.h include/vpp_sdk.h
@@ -181,11 +180,13 @@ $(TEST_STATS): tests/test_stats_delta.c src/vpp_sdk_stats_delta.c \
 
 $(TEST_SCANGUARD): tests/test_scanguard_mock.c tests/mock_scanguard.c \
 		   tests/mock_scanguard.h src/vpp_sdk_scanguard.c \
+		   src/vpp_sdk_scanguard_internal.h include/vpp_sdk_scanguard.h \
+		   include/vpp_sdk_types.h \
 		   src/vpp_sdk_util.c src/vpp_sdk_internal.h src/vpp_sdk_util.h \
 		   include/vpp_sdk.h
-	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc -Itests \
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -DVPP_SDK_SCANGUARD_TEST -Isrc -Itests \
 		-o $@ \
-		tests/test_scanguard_mock.c tests/mock_scanguard.c \
+		tests/test_scanguard_mock.c tests/mock_scanguard.c tests/scanguard_be_stub.c \
 		src/vpp_sdk_scanguard.c src/vpp_sdk_util.c
 
 # srcpolicy 类型测试（T-1/T-2）：只包含 vpp_sdk_types.h，不依赖 VPP、不链接 libvppsdk。
