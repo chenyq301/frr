@@ -281,9 +281,10 @@ void hsl_route_host_ready(struct hsl_host_entry *host)
 		route->host = host;
 		route->nexthop_id = host->nexthop_id;
 		host->refcnt++;
-		ret = hsl_sdk_ctc_route_add(route->vrf_id, route->prefix,
-					    route->prefix_len,
-					    host->key.ip, 0);
+		ret = hsl_sdk_ctc_route_add_gport(route->vrf_id, route->prefix,
+						  route->prefix_len,
+						  host->key.ip, 0,
+						  host->gport);
 		if (ret != HSL_OK) {
 			host->refcnt--;
 			route->host = NULL;
@@ -755,7 +756,8 @@ int hsl_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	route->nexthop_id = host->nexthop_id;
 	host->refcnt++;
 
-	ret = hsl_sdk_ctc_route_add(vrf_id, prefix, len, nh_ip, flags);
+	ret = hsl_sdk_ctc_route_add_gport(vrf_id, prefix, len, nh_ip, flags,
+					  host->gport);
 	if (ret != HSL_OK) {
 		host->refcnt--;
 		route->host = NULL;
@@ -845,10 +847,11 @@ int hsl_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	}
 
 	ret = route->installed
-		      ? hsl_sdk_ctc_route_update(vrf_id, prefix, len, nh_ip,
-						 flags)
-		      : hsl_sdk_ctc_route_add(vrf_id, prefix, len, nh_ip,
-					      flags);
+		      ? hsl_sdk_ctc_route_update_gport(vrf_id, prefix, len,
+						      nh_ip, flags,
+						      host->gport)
+		      : hsl_sdk_ctc_route_add_gport(vrf_id, prefix, len, nh_ip,
+						    flags, host->gport);
 	if (ret != HSL_OK) {
 		route->state = HSL_ROUTE_ERROR;
 		route->last_error = ret;

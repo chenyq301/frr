@@ -318,6 +318,32 @@ int hsai_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	}
 }
 
+int hsai_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			 uint32_t nh_ip, uint8_t type, uint8_t flags,
+			 uint32_t gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_route_add_gport(
+			vrf_id, prefix, len, nh_ip, type, flags, gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_route_update_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			    uint32_t nh_ip, uint8_t type, uint8_t flags,
+			    uint32_t gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_route_add_gport(
+			vrf_id, prefix, len, nh_ip, type, flags, gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
 int hsai_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
 {
 	switch (hsai_backend()) {

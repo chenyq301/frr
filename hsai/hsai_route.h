@@ -79,6 +79,22 @@ int hsai_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 int hsai_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		      uint32_t nh_ip, uint8_t type, uint8_t flags);
 
+/*
+ * 带下一跳出接口（gport）的路由下发。
+ *
+ * 为什么需要 gport：VPP 的 ip_route_add_del 路径里 sw_if_index=0 时，
+ * 下一跳解析到 local0 并 dpo-drop；传入下一跳所在接口（邻居的 sw_if_index）
+ * 后 VPP 才能关联邻居 adjacency（含 rewrite MAC）。
+ *
+ * @param gport 下一跳出接口（VPP = sw_if_index）；0 等价于不带 gport。
+ */
+int hsai_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			 uint32_t nh_ip, uint8_t type, uint8_t flags,
+			 uint32_t gport);
+int hsai_route_update_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			    uint32_t nh_ip, uint8_t type, uint8_t flags,
+			    uint32_t gport);
+
 /* 删除路由。不存在视为成功。 */
 int hsai_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len);
 

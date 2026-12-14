@@ -39,6 +39,16 @@ static inline int hsai_vpp_route_add(uint16_t vrf_id, uint32_t prefix,
 	return -1;
 }
 
+static inline int hsai_vpp_route_add_gport(uint16_t vrf_id, uint32_t prefix,
+					   uint8_t len, uint32_t nh_ip,
+					   uint8_t type, uint8_t flags,
+					   uint32_t gport)
+{
+	(void)vrf_id; (void)prefix; (void)len; (void)nh_ip;
+	(void)type; (void)flags; (void)gport;
+	return -1;
+}
+
 static inline int hsai_vpp_route_del(uint16_t vrf_id, uint32_t prefix,
 				     uint8_t len)
 {
@@ -62,6 +72,9 @@ static inline int hsai_vpp_route_get(uint16_t vrf_id, uint32_t prefix,
 
 int hsai_vpp_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		       uint32_t nh_ip, uint8_t type, uint8_t flags);
+int hsai_vpp_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			     uint32_t nh_ip, uint8_t type, uint8_t flags,
+			     uint32_t gport);
 int hsai_vpp_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len);
 int hsai_vpp_route_get(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		       bool *exists);

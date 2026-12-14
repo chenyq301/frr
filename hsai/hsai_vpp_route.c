@@ -49,7 +49,8 @@ static const char *ip4_str(uint32_t net_ip, char *buf, size_t len)
  *   3) 其余 -> 单路径 NORMAL + 下一跳文本。
  */
 static int vpp_route_apply(uint16_t vrf_id, uint32_t prefix, uint8_t len,
-			   uint32_t nh_ip, uint8_t type, uint8_t flags)
+			   uint32_t nh_ip, uint8_t type, uint8_t flags,
+			   uint32_t gport)
 {
 	struct vpp_sdk_route_path p;
 	char pfx[64], nh[32];
@@ -107,17 +108,42 @@ static int vpp_route_apply(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	p.type = VPP_SDK_PATH_NORMAL;
 	p.weight = 1;
 	snprintf(p.nh, sizeof(p.nh), "%s", ip4_str(nh_ip, nh, sizeof(nh)));
+	/*
+	 * 下一跳出接口（sw_if_index）。
+	 *
+	 * 为什么必须填：VPP 的 ip_route_add_del 在 path.sw_if_index == 0 时
+	 * 只看 nh 地址，下一跳会解析成 local0（dpo-drop），即使同表有
+	 * 覆盖该地址的 connected 路由与邻居也不会被挂上；填入出接口后
+	 * VPP 直接关联该接口的邻居 adjacency（rewrite MAC 自动带出）。
+	 *
+	 * 0 = 由 VPP 递归解析（调用方不关心出接口时的兼容路径）。
+	 */
+	p.sw_if_index = gport;
 
 	rv = vpp_sdk_route_set(vrf_id, false, pfx, &p, 1);
-	HSAI_LOG(HSL_HSAI_DBG_ROUTE, "vpp_route: %s via %s table=%u rv=%d",
-		 pfx, p.nh, vrf_id, rv);
+	HSAI_LOG(HSL_HSAI_DBG_ROUTE,
+		 "vpp_route: %s via %s sw_if=%u table=%u rv=%d",
+		 pfx, p.nh, p.sw_if_index, vrf_id, rv);
 	return rv;
 }
 
 int hsai_vpp_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		       uint32_t nh_ip, uint8_t type, uint8_t flags)
 {
-	return vpp_route_apply(vrf_id, prefix, len, nh_ip, type, flags);
+	return vpp_route_apply(vrf_id, prefix, len, nh_ip, type, flags, 0);
+}
+
+/*
+ * 带下一跳出接口的路由下发（gport = VPP sw_if_index，0=递归解析）。
+ *
+ * HSL 在 host READY 后调用：host->gport 就是邻居所在接口，
+ * 传给 VPP path 的 sw_if_index 后可正确解析到邻居 adjacency。
+ */
+int hsai_vpp_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			     uint32_t nh_ip, uint8_t type, uint8_t flags,
+			     uint32_t gport)
+{
+	return vpp_route_apply(vrf_id, prefix, len, nh_ip, type, flags, gport);
 }
 
 int hsai_vpp_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)

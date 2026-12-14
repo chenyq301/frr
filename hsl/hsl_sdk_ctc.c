@@ -2863,6 +2863,59 @@ int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 	}
 }
 
+int hsl_sdk_ctc_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+				uint32_t nh_ip, uint32_t flags, uint32_t gport)
+{
+	int ret;
+
+	ret = hsai_route_add_gport(vrf_id, prefix, len, nh_ip,
+				   (flags & HSL_ROUTE_F_BLACKHOLE)
+					   ? HSAI_ROUTE_TYPE_BLACKHOLE
+					   : HSAI_ROUTE_TYPE_DEFAULT,
+				   hsl_route_flags_to_hsai(flags), gport);
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_route_add_gport vrf=%u prefix=0x%08x/%u "
+		"nh=0x%08x gport=%u flags=0x%x ret=%d",
+		vrf_id, prefix, len, nh_ip, gport, flags, ret);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
+int hsl_sdk_ctc_route_update_gport(uint16_t vrf_id, uint32_t prefix,
+				   uint8_t len, uint32_t nh_ip,
+				   uint32_t flags, uint32_t gport)
+{
+	int ret;
+
+	ret = hsai_route_update_gport(vrf_id, prefix, len, nh_ip,
+				      (flags & HSL_ROUTE_F_BLACKHOLE)
+					      ? HSAI_ROUTE_TYPE_BLACKHOLE
+					      : HSAI_ROUTE_TYPE_DEFAULT,
+				      hsl_route_flags_to_hsai(flags), gport);
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
+		"HSAI-API hsai_route_update_gport vrf=%u prefix=0x%08x/%u "
+		"nh=0x%08x gport=%u flags=0x%x ret=%d",
+		vrf_id, prefix, len, nh_ip, gport, flags, ret);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
 int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 			     uint32_t nh_ip, uint32_t flags)
 {

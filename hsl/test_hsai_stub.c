@@ -59,6 +59,16 @@ int hsai_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 		      uint32_t nh_ip, uint8_t type, uint8_t flags)
 { (void)vrf_id; (void)prefix; (void)len; (void)nh_ip; (void)type;
   (void)flags; return HSAI_STATUS_OK; }
+int hsai_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			 uint32_t nh_ip, uint8_t type, uint8_t flags,
+			 uint32_t gport)
+{ (void)vrf_id; (void)prefix; (void)len; (void)nh_ip; (void)type;
+  (void)flags; (void)gport; return HSAI_STATUS_OK; }
+int hsai_route_update_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+			    uint32_t nh_ip, uint8_t type, uint8_t flags,
+			    uint32_t gport)
+{ (void)vrf_id; (void)prefix; (void)len; (void)nh_ip; (void)type;
+  (void)flags; (void)gport; return HSAI_STATUS_OK; }
 int hsai_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
 { (void)vrf_id; (void)prefix; (void)len; return HSAI_STATUS_OK; }
 int hsai_route_get(uint16_t vrf_id, uint32_t prefix, uint8_t len, bool *exists)

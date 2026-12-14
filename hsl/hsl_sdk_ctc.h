@@ -459,6 +459,16 @@ int hsl_sdk_ctc_route_add(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 			  uint32_t nh_ip, uint32_t flags);
 int hsl_sdk_ctc_route_update(uint16_t vrf_id, uint32_t prefix, uint8_t len,
 			     uint32_t nh_ip, uint32_t flags);
+/*
+ * 带下一跳出接口（gport）的路由下发/更新。
+ * HSL 在下一跳 host READY 后把 host->gport 传入，VPP 才能把 path 关联
+ * 到该接口的邻居 adjacency（否则 path sw_if_index=0 → local0/dpo-drop）。
+ */
+int hsl_sdk_ctc_route_add_gport(uint16_t vrf_id, uint32_t prefix, uint8_t len,
+				uint32_t nh_ip, uint32_t flags, uint32_t gport);
+int hsl_sdk_ctc_route_update_gport(uint16_t vrf_id, uint32_t prefix,
+				   uint8_t len, uint32_t nh_ip,
+				   uint32_t flags, uint32_t gport);
 int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len);
 int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,
 			       uint32_t gport, const uint8_t *mac,
