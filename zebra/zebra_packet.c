@@ -133,14 +133,19 @@ static void zebra_packet_arp_rx(const struct hsl_pkt_meta *meta,
 {
 	struct interface *ifp;
 
-	/* ARP has two consumers: the kernel stack and zebra's internal ARP
-	 * module.  The kernel copy is injected through pkt-kernel; the zebra
-	 * copy updates the neighbor table and the /32 HOST route. */
-	(void)hsl_packet_linux_inject_kernel(data, len);
-	if (IS_ZEBRA_DEBUG_PACKET)
-		zlog_debug("packet: ARP kernel copy ifindex=%u len=%zu",
-			   meta->port_index, len);
-
+	/*
+	 * ARP 动态学习完全走 zebra 自己的 ARP 模块（zebra_arp.c），
+	 * 不再把 ARP 帧注入内核 TAP：否则内核 ARP/邻居模块会参与学习，
+	 * 与 zebra ARP 表产生两条不同步的路径（内核邻居表 → netlink →
+	 * zebra_neigh_add）。
+	 *
+	 * 动态学习链路：
+	 *   VPP l2-punt(ARP class, COPY) → SDK 收包线程 → hsl_packet
+	 *   → zebra_packet_arp_rx → zebra_arp_rx_frame
+	 *   → zebra_neigh_add → zebra_arp_neigh_add
+	 *       → zebra_hal_host_add（HSL host → VPP neighbor）
+	 *       → zebra_arp_host_route_add（/32 host route → RIB → dplane → 内核）
+	 */
 	ifp = if_lookup_by_index(meta->port_index, VRF_DEFAULT);
 	if (ifp) {
 		zebra_arp_rx_frame(ifp, data, len);

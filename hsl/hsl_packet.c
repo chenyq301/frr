@@ -66,9 +66,24 @@ static uint64_t pkt_now_ns(void)
 
 static uint8_t hsl_cls_to_sdk(uint8_t cls)
 {
-	if (cls >= HSL_PKT_CLASS_BPDU && cls <= HSL_PKT_CLASS_PTP)
-		return (uint8_t)(cls - 1);
-	return HSL_SDK_PKT_CLASS_MAX;
+	switch (cls) {
+	case HSL_PKT_CLASS_BPDU:
+		return HSL_SDK_PKT_BPDU;
+	case HSL_PKT_CLASS_LACP:
+		return HSL_SDK_PKT_LACP;
+	case HSL_PKT_CLASS_EAPOL:
+		return HSL_SDK_PKT_EAPOL;
+	case HSL_PKT_CLASS_LLDP:
+		return HSL_SDK_PKT_LLDP;
+	case HSL_PKT_CLASS_PTP:
+		return HSL_SDK_PKT_PTP;
+	case HSL_PKT_CLASS_ARP:
+		return HSL_SDK_PKT_ARP;
+	case HSL_PKT_CLASS_OTHER:
+		return HSL_SDK_PKT_OTHER;
+	default:
+		return HSL_SDK_PKT_CLASS_MAX;
+	}
 }
 
 static void hsl_packet_sdk_rx(const struct hsl_sdk_pkt_meta *meta,

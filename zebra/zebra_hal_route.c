@@ -113,9 +113,18 @@ static void show_host_cb(const struct hsl_host_entry *h, void *arg)
 	else
 		snprintf(fdb, sizeof(fdb), "-");
 
-	vty_out(vty, "%-3u %-15s %-17s %-5u %-8u %-10s %-7s %-5u %s\n",
-		h->key.vrf_id, ip, mac, h->key.vlan, h->gport,
-		hsl_host_state_str(h->state), "static", h->refcnt, fdb);
+	{
+		const char *src = "arpd";
+
+		if (h->source == HSL_HOST_SRC_STATIC)
+			src = "static";
+		else if (h->source == HSL_HOST_SRC_KERNEL)
+			src = "dynamic";
+		vty_out(vty,
+			"%-3u %-15s %-17s %-5u %-8u %-10s %-7s %-5u %s\n",
+			h->key.vrf_id, ip, mac, h->key.vlan, h->gport,
+			hsl_host_state_str(h->state), src, h->refcnt, fdb);
+	}
 }
 
 static void show_route_cb(const struct hsl_route_entry *r, void *arg)

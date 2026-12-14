@@ -14,6 +14,7 @@
 #include "hsai/hsai.h"
 #include "hsai/hsai_log.h"
 #include "hsai/hsai_vpp_pkt.h"
+#include "hsai/hsai_vpp_vlan.h"
 
 #ifdef HSL_USE_VPP_SDK
 
@@ -124,8 +125,18 @@ static void vpp_pkt_cb(const struct vpp_sdk_pkt_rx *rx, const uint8_t *frame,
 	g_hsai_pkt_cb(&meta, frame, rx->len, g_hsai_pkt_cookie);
 }
 
+/*
+ * 探测 VPP 是否支持 L2 报文上送（l2-punt 插件已加载）。
+ *
+ * 必须先通过 hsai_vpp_ready() 懒连接 VPP SDK：zebra 启动时 packet
+ * 模块可能比任何 VLAN/接口调用先初始化，此时 SDK 尚未连接，
+ * vpp_sdk_packet_supported() 会因 vpp_sdk_is_ready()==false 返回 false
+ * （日志里表现为 "l2-punt plugin not available"）。
+ */
 bool hsai_vpp_pkt_supported(void)
 {
+	if (hsai_vpp_ready() != 0)
+		return false;
 	return vpp_sdk_packet_supported();
 }
 
@@ -135,6 +146,8 @@ int hsai_vpp_pkt_init(hsai_pkt_rx_cb cb, void *cookie)
 
 	if (!cb)
 		return -EINVAL;
+	if (hsai_vpp_ready() != 0)
+		return -ENODEV;
 	if (!vpp_sdk_packet_supported())
 		return -ENOSYS;
 

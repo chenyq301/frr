@@ -334,6 +334,7 @@ enum hsl_sdk_pkt_class {
 	HSL_SDK_PKT_EAPOL,
 	HSL_SDK_PKT_LLDP,
 	HSL_SDK_PKT_PTP,
+	HSL_SDK_PKT_ARP,	/* 0x0806：动态 ARP 学习需要上送 */
 	HSL_SDK_PKT_OTHER,
 	HSL_SDK_PKT_CLASS_MAX
 };

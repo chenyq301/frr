@@ -2272,6 +2272,8 @@ static uint8_t pkt_cls_to_hsai(uint8_t cls)
 		return HSAI_PKT_CLASS_LLDP;
 	case HSL_SDK_PKT_PTP:
 		return HSAI_PKT_CLASS_PTP;
+	case HSL_SDK_PKT_ARP:
+		return HSAI_PKT_CLASS_ARP;
 	case HSL_SDK_PKT_OTHER:
 		return HSAI_PKT_CLASS_OTHER;
 	default:
