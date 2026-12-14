@@ -89,6 +89,12 @@ int hsl_lag_port_map_add(const char *ifname, uint32_t ifindex,
 			 uint32_t port_index, uint32_t gport);
 uint32_t hsl_lag_port_index_by_ifindex(uint32_t ifindex);
 uint32_t hsl_lag_gport_by_ifindex(uint32_t ifindex);
+/*
+ * HSAI 边界使用 uint8_t port_index（板卡合成索引），VPP 后端需要 gport
+ * （= sw_if_index）；这两个函数做双向转换。找不到返回 0 / INVALID。
+ */
+uint32_t hsl_lag_gport_by_port_index(uint32_t port_index);
+uint32_t hsl_lag_port_index_by_gport(uint32_t gport);
 
 /* Group lifecycle. */
 int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,

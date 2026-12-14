@@ -164,6 +164,24 @@ uint32_t hsl_lag_gport_by_ifindex(uint32_t ifindex)
 	return HSL_LAG_INVALID_GPORT;
 }
 
+/* port_index -> gport（VPP 后端把 uint8_t port_index 转成 sw_if_index 用）。 */
+uint32_t hsl_lag_gport_by_port_index(uint32_t port_index)
+{
+	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++)
+		if (lag_ports[i].used && lag_ports[i].port_index == port_index)
+			return lag_ports[i].gport;
+	return HSL_LAG_INVALID_GPORT;
+}
+
+/* gport -> port_index（VPP 后端把 bond 成员 sw_if_index 转回 port_index）。 */
+uint32_t hsl_lag_port_index_by_gport(uint32_t gport)
+{
+	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++)
+		if (lag_ports[i].used && lag_ports[i].gport == gport)
+			return lag_ports[i].port_index;
+	return 0;
+}
+
 /* -------------------------------------------------------------------------
  * Member helpers
  * ------------------------------------------------------------------------- */
@@ -191,6 +209,11 @@ static int lag_sync_selected(struct hsl_lag_group *g)
 	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++) {
 		struct hsl_lag_member *m = &g->members[i];
 
+		/*
+		 * 只把 selected（由 FRR lacpd 的 LACP 状态机判定可启用）的
+		 * 成员写进转发面：板卡与 VPP 一致。VPP 的 bond 用 XOR 模式
+		 * 承载，成员集合 = lacpd 选中的成员集合，VPP 不跑自己的 LACP。
+		 */
 		if (!m->used || !m->selected || !m->port_index)
 			continue;
 		if (count >= HSL_LAG_MAX_MEMBERS)
@@ -254,14 +277,30 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 
 	memset(&sdk, 0, sizeof(sdk));
 	sdk.tid = g->tid;
-	/* LACP is a FRR control-plane concept; the SDK hardware group is
-	 * STATIC and only the selected member set is programmed into it. */
+	/*
+	 * 板卡/CTC 的 linkagg 没有 LACP 模式：硬件组固定 STATIC，只编程选中
+	 * 的成员集合（LACP 控制面在 FRR lacpd）。VPP 后端有原生 LACP，需要
+	 * 把 HSL 的聚合模式透传下去（hsl_mode）并带上 hash（VPP 创建时定 lb）。
+	 */
 	sdk.mode = HSL_CTC_LAG_MODE_STATIC;
+	sdk.hsl_mode = g->mode;
+	sdk.hash = hash;
 	sdk.member_num = g->max_members;
 	if (hsl_sdk_ctc_lag_group_create(&sdk, &port_index, &gport) != 0) {
 		memset(g, 0, sizeof(*g));
 		return HSL_ERR_SDK;
 	}
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：没有板卡的合成 port_index（恒 0），句柄是 gport
+	 * （bond sw_if_index）；因此只校验 gport，且不做 port_index 冲突检测。
+	 */
+	if (!gport) {
+		(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
+		memset(g, 0, sizeof(*g));
+		return HSL_ERR_SDK;
+	}
+#else
 	if (!port_index || !gport) {
 		(void)hsl_sdk_ctc_lag_group_destroy(g->tid);
 		memset(g, 0, sizeof(*g));
@@ -279,6 +318,7 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 			return HSL_ERR_EXIST;
 		}
 	}
+#endif
 	g->port_index = port_index;
 	g->gport = gport;
 	g->created = true;

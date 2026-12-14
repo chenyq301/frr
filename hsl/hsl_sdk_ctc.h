@@ -697,11 +697,21 @@ enum hsl_ctc_lag_hash {
 
 struct hsl_ctc_lag_group {
 	uint8_t tid;       /* HSAI/SDK LAG group id, 1..64 */
-	uint8_t mode;      /* hsl_ctc_lag_mode */
+	uint8_t mode;      /* hsl_ctc_lag_mode（板卡/CTC 语义） */
 	uint16_t member_num;
 	uint16_t flag;
 	uint32_t flow_num;
 	uint8_t port_index; /* HSAI synthetic LAG port index */
+	/*
+	 * VPP 后端专用字段（板卡后端忽略）：
+	 *   hsl_mode: HSL 聚合模式（0=STATIC, 1=LACP，enum hsl_lag_mode）；
+	 *   hash    : HSL 负载均衡算法（enum hsl_lag_hash），VPP 在创建时
+	 *             收缩成 3 档 bond lb（L2/L34/L23）。
+	 * 为什么单独加字段：HSL 的 STATIC/LACP 与 CTC 的 hsl_ctc_lag_mode
+	 * 数值冲突（CTC 1=STATIC_FAILOVER），不能复用 mode。
+	 */
+	uint8_t hsl_mode;
+	uint8_t hash;
 };
 
 struct hsl_ctc_lag_member {

@@ -90,3 +90,35 @@ int hsai_laguard_alert_register(hsai_laguard_alert_cb_t cb, void *arg)
 { (void)cb; (void)arg; return HSAI_STATUS_OK; }
 int hsai_laguard_alert_poll(void) { return 0; }
 const char *hsai_backend_name(void) { return "vpp"; }
+
+/* ---- ads: hsai_agg_*（linkagg ADK 边界，VPP 边界测试用桩） ---- */
+#include "hsai/hsai_agg.h"
+int hsai_agg_module_init(void) { return HSAI_STATUS_OK; }
+bool hsai_agg_lacp_supported(void) { return false; }
+int hsai_agg_group_create_ex(uint8_t tid, uint8_t mode, uint8_t lb,
+			     uint8_t *pi, uint32_t *gp)
+{ (void)tid; (void)mode; (void)lb; if (pi) *pi = 0; if (gp) *gp = 0;
+  return HSAI_STATUS_OK; }
+int hsai_agg_group_destroy(uint8_t tid) { (void)tid; return HSAI_STATUS_OK; }
+int hsai_agg_group_get(uint8_t tid, struct hsai_agg_group_info *out)
+{ (void)tid; if (out) out->tid = tid; return HSAI_STATUS_OK; }
+int hsai_agg_group_gport_get(uint8_t tid, uint32_t *g) { (void)tid; if (g) *g = 0; return HSAI_STATUS_OK; }
+int hsai_agg_group_member_port_add(uint8_t tid, uint32_t g) { (void)tid; (void)g; return HSAI_STATUS_OK; }
+int hsai_agg_group_member_port_add_ex(uint8_t tid, uint32_t g, bool p, bool l)
+{ (void)tid; (void)g; (void)p; (void)l; return HSAI_STATUS_OK; }
+int hsai_agg_group_member_port_del(uint8_t tid, uint32_t g) { (void)tid; (void)g; return HSAI_STATUS_OK; }
+int hsai_agg_group_replace_ports(uint8_t tid, const uint32_t *g, uint16_t c)
+{ (void)tid; (void)g; (void)c; return HSAI_STATUS_OK; }
+int hsai_agg_group_get_ports(uint8_t tid, uint32_t *g, uint16_t *c)
+{ (void)tid; (void)g; if (c) *c = 0; return HSAI_STATUS_OK; }
+int hsai_agg_group_member_dump(uint8_t tid, hsai_agg_member_cb cb, void *a)
+{ (void)tid; (void)cb; (void)a; return HSAI_STATUS_OK; }
+int hsai_agg_group_mtu_set(uint8_t tid, uint32_t m) { (void)tid; (void)m; return HSAI_STATUS_OK; }
+int hsai_agg_group_member_weight_set(uint8_t tid, uint32_t g, uint32_t w)
+{ (void)tid; (void)g; (void)w; return HSAI_STATUS_OK; }
+int hsai_agg_group_mac_set(uint8_t tid, const uint8_t mac[6]) { (void)tid; (void)mac; return HSAI_STATUS_OK; }
+int hsai_agg_group_load_balance_set(uint8_t tid, uint8_t lb) { (void)tid; (void)lb; return HSAI_STATUS_OK; }
+int hsai_agg_group_load_balance_get(uint8_t tid, uint8_t *lb) { (void)tid; if (lb) *lb = 0; return HSAI_STATUS_OK; }
+int hsai_agg_group_global_load_balance_set(uint8_t lb) { (void)lb; return HSAI_STATUS_OK; }
+int hsai_agg_group_global_load_balance_get(uint8_t *lb) { if (lb) *lb = 0; return HSAI_STATUS_OK; }
+int hsai_agg_group_get_max_members(uint16_t *m) { if (m) *m = 32; return HSAI_STATUS_OK; }

@@ -2056,6 +2056,9 @@ static int vpp_sdk_init_locked(const char *api_socket)
 	/* 可选能力：ddosguard（抗 DoS/DDoS）。插件缺失不阻断 VLAN。 */
 	vpp_sdk_ddosguard_caps_probe(vpp_sdk.ctx);
 
+	/* 可选能力：bond（linkagg）与 lacp 插件。缺失不阻断初始化。 */
+	vpp_sdk_bond_probe_locked();
+
 	/* 建立端口映射；失败则清理连接。
 	 * 注意：vapi_disconnect/vapi_ctx_free 只释放客户端资源。 */
 	if (vpp_sdk_reload_ports() != 0) {
@@ -2239,6 +2242,8 @@ static void vpp_sdk_fini_locked(void)
 	vpp_sdk_laguard_fini();
 	/* 清理 ddosguard 连接级状态（caps/订阅），保留影子配置。 */
 	vpp_sdk_ddosguard_fini();
+	/* bond 影子表的 sw_if_index 连接失效后不再有效，清空。 */
+	vpp_bond_shadow_reset();
 
 	/* 显式 fini 表示进程退出：清空期望配置，避免下次 init 误 reconcile。 */
 	vpp_sdk_desired_clear();

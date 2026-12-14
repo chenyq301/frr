@@ -58,6 +58,9 @@
 #define VPP_ERR_ADDR_NOT_FOUND (-60) /* ADDRESS_NOT_FOUND_FOR_INTERFACE */
 #define VPP_ERR_NO_SUCH_BD (-3)      /* NO_SUCH_FIB：BD/表不存在 */
 #define VPP_ERR_VALUE_EXIST (-81)    /* VALUE_EXIST：IP 协议已在该接口使能 */
+#define VPP_ERR_INVALID_INTERFACE (-71) /* INVALID_INTERFACE：不是成员/无效接口 */
+#define VPP_ERR_FEATURE_DISABLED (-30) /* FEATURE_DISABLED：插件未加载（如 LACP） */
+#define VPP_ERR_INSTANCE_IN_USE (-147) /* INSTANCE_IN_USE：bond id 已被占用 */
 
 /*
  * 一个 Linux/VPP 端口的影子状态。
@@ -478,6 +481,9 @@ int vpp_sdk_laguard_api_want_alert(bool enable);
 /* ---------------- 生命周期（vpp_sdk.c 调用） ---------------- */
 /* 连接成功后探测 laguard 消息能力。 */
 void vpp_sdk_laguard_caps_probe(vapi_ctx_t ctx);
+/* bond 模块能力探测与影子表复位（vpp_sdk_bond.c / vpp_sdk_bond_util.c）。 */
+void vpp_sdk_bond_probe_locked(void);
+void vpp_bond_shadow_reset(void);
 /* 断开/释放时清理连接级状态（保留影子配置）。 */
 void vpp_sdk_laguard_fini(void);
 

@@ -28,10 +28,12 @@
 
 #include "hsai/hsai_nbr.h"
 #include "hsai/hsai_pkt.h"
+#include "hsai/hsai_agg.h"
 #include "hsai/hsai_route.h"
 #include "hsai/hsai_vpp_if.h"
 #include "hsai/hsai_vpp_nbr.h"
 #include "hsai/hsai_vpp_pkt.h"
+#include "hsai/hsai_vpp_agg.h"
 #include "hsai/hsai_vpp_route.h"
 #include "hsai/hsai_vpp_vlan.h"
 
@@ -115,6 +117,7 @@ static int hsai_map_rc(int rc)
 	case -ENOENT:
 		return HSAI_STATUS_NOT_EXIST;
 	case -ENOSYS:
+	case -ENOTSUP:
 		return HSAI_STATUS_NOTSUP;
 	default:
 		return HSAI_STATUS_SDK;
@@ -521,6 +524,231 @@ int hsai_pkt_set_l2_inject_if(uint32_t gport)
 	switch (hsai_backend()) {
 	case HSAI_BACKEND_VPP:
 		return hsai_map_rc(hsai_vpp_pkt_set_l2_inject_if(gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * 链路聚合（linkagg / LAG）
+ *
+ * 调用链：
+ *   hsl_sdk_ctc_lag_*（HSL 边界）
+ *     -> hsai_agg_*（本文件，后端分发）
+ *       -> hsai_vpp_agg_*（VPP 后端 -> vpp_sdk_bond_*）
+ * ------------------------------------------------------------------------- */
+
+int hsai_agg_module_init(void)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_module_init());
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+bool hsai_agg_lacp_supported(void)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_vpp_agg_lacp_supported();
+	default:
+		return false;
+	}
+}
+
+int hsai_agg_group_create_ex(uint8_t tid, uint8_t mode,
+			     uint8_t load_balance, uint8_t *port_index,
+			     uint32_t *gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_create_ex(
+			tid, mode, load_balance, port_index, gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_destroy(uint8_t tid)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_destroy(tid));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_get(uint8_t tid, struct hsai_agg_group_info *out)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_get(tid, out));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_gport_get(uint8_t tid, uint32_t *gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_gport_get(tid, gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_member_port_add(uint8_t tid, uint32_t gport)
+{
+	return hsai_agg_group_member_port_add_ex(tid, gport, false, false);
+}
+
+int hsai_agg_group_member_port_add_ex(uint8_t tid, uint32_t gport,
+				      bool passive, bool long_timeout)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_member_port_add_ex(
+			tid, gport, passive, long_timeout));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_member_port_del(uint8_t tid, uint32_t gport)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_member_port_del(tid, gport));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_replace_ports(uint8_t tid, const uint32_t *gports,
+				 uint16_t count)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_replace_ports(
+			tid, gports, count));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_get_ports(uint8_t tid, uint32_t *gports,
+			     uint16_t *count)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_get_ports(tid, gports, count));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_member_dump(uint8_t tid, hsai_agg_member_cb cb,
+			       void *arg)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_member_dump(tid, cb, arg));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_mtu_set(uint8_t tid, uint32_t mtu)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_mtu_set(tid, mtu));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_member_weight_set(uint8_t tid, uint32_t gport,
+				     uint32_t weight)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_member_weight_set(
+			tid, gport, weight));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_mac_set(uint8_t tid, const uint8_t mac[6])
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_mac_set(tid, mac));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_load_balance_set(uint8_t tid, uint8_t load_balance)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_load_balance_set(tid, load_balance));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_load_balance_get(uint8_t tid, uint8_t *load_balance)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_load_balance_get(tid, load_balance));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_global_load_balance_set(uint8_t load_balance)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_global_load_balance_set(
+				load_balance));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_global_load_balance_get(uint8_t *load_balance)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_global_load_balance_get(
+				load_balance));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_agg_group_get_max_members(uint16_t *max_members)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_agg_group_get_max_members(max_members));
 	default:
 		return HSAI_STATUS_NOTSUP;
 	}

@@ -61,6 +61,7 @@ SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosgu
        src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c \
        src/vpp_sdk_route.c src/vpp_sdk_route_prefix.c src/vpp_sdk_route_shadow.c \
        src/vpp_sdk_packet.c src/vpp_sdk_packet_util.c \
+       src/vpp_sdk_bond.c src/vpp_sdk_bond_util.c \
        src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
        $(SCANGUARD_SRCS) \
        src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
@@ -83,6 +84,8 @@ TEST_SCANGUARD = tests/test_scanguard_mock
 TEST_STATS = tests/test_stats_delta
 TEST_ROUTE = tests/test_route
 TEST_PACKET = tests/test_packet
+TEST_BOND = tests/test_bond
+TEST_BOND_LIVE = tests/test_bond_live
 TEST_SRCPOLICY_TYPES = tests/test_srcpolicy_types
 TEST_SRCPOLICY_MOCK = tests/test_srcpolicy_mock
 
@@ -124,6 +127,17 @@ $(TEST_PACKET_LIVE): tests/test_packet_live.c $(LIB) include/vpp_sdk.h
 $(TEST_ROUTE_LIVE): tests/test_route_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_route_live.c \
 		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
+
+# bond 模块 live 测试：需要 VPP 运行时 + lacp 插件。
+$(TEST_BOND_LIVE): tests/test_bond_live.c $(LIB) include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_bond_live.c \
+		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
+
+# bond 模块单元测试：只链接纯逻辑（mode/lb 校验、成员 diff、影子表），不依赖 VPP。
+$(TEST_BOND): tests/test_bond.c src/vpp_sdk_bond_util.c \
+		src/vpp_sdk_bond.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ \
+		tests/test_bond.c src/vpp_sdk_bond_util.c
 
 # packet 模块单元测试：只链接纯逻辑（punt 解析），不依赖 VPP。
 $(TEST_PACKET): tests/test_packet.c src/vpp_sdk_packet_util.c \

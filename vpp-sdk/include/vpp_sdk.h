@@ -1529,6 +1529,183 @@ int vpp_sdk_packet_tx(uint32_t sw_if_index, uint32_t flags,
  */
 int vpp_sdk_packet_set_l2_inject_if(uint32_t sw_if_index);
 
+/* ==================================================================
+ * bond（linkagg）模块：VPP vnet/bonding 封装
+ *
+ * 设计文档：~/opencode/vpp-sdk/linkagg/01、02
+ *
+ * 与 CTC agg 语义差异（详见设计文档 §4.5）：
+ *   - 句柄是 bond 的 sw_if_index（不是 tid/port_index/gport）；
+ *   - LACP 状态机由 VPP lacp 插件实现（需插件加载），控制面无需下发
+ *     selected set，只维护"配置成员集合"；
+ *   - lb 只有 3 档（L2/L34/L23），且只能在创建时指定（无运行期 set lb）；
+ *   - bond 接口名由 VPP 生成（BondEthernetN），无 sw_interface_rename。
+ * ================================================================== */
+
+/* 单聚合组成员上限（与 HSL_LAG_MAX_MEMBERS=16 留余量）。 */
+#define VPP_SDK_BOND_MAX_MEMBERS 32
+/* 接口名缓冲区长度（含 NUL）。 */
+#define VPP_SDK_BOND_NAME_LEN 64
+/* bond_create2 的 id 默认值：~0 表示由 VPP 自动分配。 */
+#define VPP_SDK_BOND_ID_AUTO 0xffffffffu
+
+/* 聚合模式（数值与 VPP bond.api 的 bond_mode 一致）。 */
+enum vpp_sdk_bond_mode {
+	VPP_SDK_BOND_MODE_ROUND_ROBIN = 1,	/* 轮询 */
+	VPP_SDK_BOND_MODE_ACTIVE_BACKUP = 2,	/* 主备 */
+	VPP_SDK_BOND_MODE_XOR = 3,		/* 异或（静态聚合常用） */
+	VPP_SDK_BOND_MODE_BROADCAST = 4,	/* 广播 */
+	VPP_SDK_BOND_MODE_LACP = 5,		/* 802.3ad LACP（需 lacp 插件） */
+};
+
+/* 负载均衡算法（数值与 VPP bond.api 的 bond_lb_algo 一致）。 */
+enum vpp_sdk_bond_lb {
+	VPP_SDK_BOND_LB_L2 = 0,		/* 二层 hash */
+	VPP_SDK_BOND_LB_L34 = 1,		/* 三层+四层 hash */
+	VPP_SDK_BOND_LB_L23 = 2,		/* 二层+三层 hash */
+};
+
+/* 聚合组成员信息（bond_member_dump 回填）。 */
+struct vpp_sdk_bond_member {
+	uint32_t sw_if_index;			/* 成员 sw_if_index */
+	char name[VPP_SDK_BOND_NAME_LEN];	/* 成员接口名 */
+	bool is_passive;			/* LACP 被动 */
+	bool is_long_timeout;			/* LACP 慢超时 */
+	bool is_local_numa;			/* 本地 numa */
+	uint32_t weight;			/* active-backup 权重 */
+};
+
+/* 聚合组信息（bond_get / bond_dump 回填）。 */
+struct vpp_sdk_bond_info {
+	uint32_t sw_if_index;			/* bond 的 sw_if_index */
+	uint32_t id;				/* bond id（创建时指定或 VPP 分配） */
+	char name[VPP_SDK_BOND_NAME_LEN];	/* BondEthernetN */
+	uint8_t mode;				/* enum vpp_sdk_bond_mode */
+	uint8_t lb;				/* enum vpp_sdk_bond_lb */
+	bool numa_only;				/* 仅本地 numa */
+	bool gso;				/* GSO 使能 */
+	uint32_t member_count;			/* 配置成员数 */
+	uint32_t active_members;		/* 当前 active 成员数 */
+};
+
+/* LACP 成员状态（lacp 插件 sw_interface_lacp_details；无插件时 -ENOTSUP）。 */
+struct vpp_sdk_lacp_info {
+	uint32_t sw_if_index;			/* 成员 sw_if_index */
+	char name[VPP_SDK_BOND_NAME_LEN];	/* 成员接口名 */
+	char bond[VPP_SDK_BOND_NAME_LEN];	/* 所属 bond 名 */
+	uint32_t rx_state, tx_state, mux_state, ptx_state;
+	uint16_t actor_system_priority;
+	uint8_t actor_system[6];
+	uint16_t actor_key, actor_port_priority, actor_port_number;
+	uint8_t actor_state;
+	uint16_t partner_system_priority;
+	uint8_t partner_system[6];
+	uint16_t partner_key, partner_port_priority, partner_port_number;
+	uint8_t partner_state;
+};
+
+typedef bool (*vpp_sdk_bond_cb_t)(const struct vpp_sdk_bond_info *info,
+				  void *arg);
+typedef bool (*vpp_sdk_bond_member_cb_t)(const struct vpp_sdk_bond_member *m,
+					 void *arg);
+typedef bool (*vpp_sdk_lacp_cb_t)(const struct vpp_sdk_lacp_info *info,
+				  void *arg);
+
+/** 探测 VPP 是否支持 bond（bond 相关消息可用）。 */
+bool vpp_sdk_bond_supported(void);
+
+/** 探测 LACP 是否可用（lacp 插件已加载，sw_interface_lacp_dump 可用）。 */
+bool vpp_sdk_bond_lacp_supported(void);
+
+/**
+ * 创建 bond。
+ *
+ * @param name       提示名（VPP 接口名固定 BondEthernetN；可为 NULL）；
+ * @param mode       enum vpp_sdk_bond_mode；
+ * @param lb         enum vpp_sdk_bond_lb（仅 XOR/LACP 模式生效）；
+ * @param id         bond id；VPP_SDK_BOND_ID_AUTO 表示自动分配；
+ *                   指定 id 且已存在同 id 时幂等返回已有 sw_if_index；
+ * @param mac        自定义 MAC；NULL 表示由 VPP 随机生成；
+ * @param numa_only  仅本地 numa TX（LACP 模式）；
+ * @param sw_if_index 输出：新 bond 的 sw_if_index。
+ * @return 0 成功；-EINVAL 参数非法；-ENODEV 未连接；-ENOSYS 不支持；
+ *         VNET_API_ERROR_FEATURE_DISABLED（-72）LACP 插件未加载；
+ *         其它 VPP retval。
+ */
+int vpp_sdk_bond_create(const char *name, uint8_t mode, uint8_t lb,
+			uint32_t id, const uint8_t *mac, bool numa_only,
+			uint32_t *sw_if_index);
+
+/**
+ * 删除 bond。不存在的 sw_if_index 视为成功（幂等）。
+ */
+int vpp_sdk_bond_delete(uint32_t sw_if_index);
+
+/**
+ * 查询单个 bond 信息。
+ * @return 0 成功；-ENOENT 不是 bond 或不存在。
+ */
+int vpp_sdk_bond_get(uint32_t sw_if_index, struct vpp_sdk_bond_info *out);
+
+/**
+ * 遍历所有 bond。回调返回 false 可提前停止。
+ */
+int vpp_sdk_bond_dump(vpp_sdk_bond_cb_t cb, void *arg);
+
+/**
+ * 成员加入 bond。
+ *
+ * 幂等：成员已在同一 bond 内视为成功；已在其他 bond 返回 VPP retval
+ * （VALUE_EXIST）；成员不能是另一个 bond。
+ * @param bond_sw_if_index   bond 的 sw_if_index；
+ * @param member_sw_if_index 成员的 sw_if_index；
+ * @param passive            LACP 被动；
+ * @param long_timeout       LACP 慢超时（90s）。
+ */
+int vpp_sdk_bond_member_add(uint32_t bond_sw_if_index,
+			    uint32_t member_sw_if_index, bool passive,
+			    bool long_timeout);
+
+/**
+ * 成员移出 bond。幂等：成员不在任何 bond 时返回 0。
+ */
+int vpp_sdk_bond_member_del(uint32_t member_sw_if_index);
+
+/**
+ * 遍历某 bond 的成员。回调返回 false 可提前停止。
+ */
+int vpp_sdk_bond_member_dump(uint32_t bond_sw_if_index,
+			     vpp_sdk_bond_member_cb_t cb, void *arg);
+
+/**
+ * 设置成员权重（active-backup 模式）。
+ */
+int vpp_sdk_bond_set_weight(uint32_t member_sw_if_index, uint32_t weight);
+
+/**
+ * 设置 bond 接口 MTU（sw_interface_set_mtu，复用 if 模块封装）。
+ */
+int vpp_sdk_bond_set_mtu(uint32_t bond_sw_if_index, uint32_t mtu);
+
+/**
+ * 设置 bond 接口 MAC（sw_interface_set_mac_address）。
+ */
+int vpp_sdk_bond_set_mac(uint32_t bond_sw_if_index, const uint8_t mac[6]);
+
+/**
+ * 原子替换成员集合（对齐 CTC agg replace_ports）。
+ *
+ * 实现：dump 当前成员 → 计算差集 → 先 add 后 del；失败时回滚已做操作。
+ * @param members 成员 sw_if_index 数组（count=0 表示清空成员）。
+ */
+int vpp_sdk_bond_replace_members(uint32_t bond_sw_if_index,
+				 const uint32_t *members, uint32_t count);
+
+/**
+ * 遍历 LACP 成员状态（需 lacp 插件；缺失返回 -ENOTSUP）。
+ */
+int vpp_sdk_bond_lacp_dump(vpp_sdk_lacp_cb_t cb, void *arg);
+
 #ifdef __cplusplus
 }
 #endif

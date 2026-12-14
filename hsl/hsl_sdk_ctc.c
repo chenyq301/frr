@@ -40,6 +40,10 @@
 #include "hsai/hsai_route.h"
 /* 报文模块（L2 控制面上送/下发）的 HSAI 边界定义。 */
 #include "hsai/hsai_pkt.h"
+/* 链路聚合（linkagg）的 HSAI 边界（hsai_agg_* -> VPP: hsai_vpp_agg_*）。 */
+#include "hsai/hsai_agg.h"
+/* hsl_lag_gport_by_port_index / hsl_lag_port_index_by_gport（port_index<->gport）。 */
+#include "hsl/hsl_lag.h"
 /* HSL_ROUTE_F_* 枚举（标志换算需要）。 */
 #include "hsl/hsl_route.h"
 /* hsl_if_entry / hsl_if_lookup_ifindex：接口地址下发时需要 ifindex->gport。 */
@@ -1826,11 +1830,38 @@ int hsl_hsai_ext_qos_get_domain_map(uint8_t domain)
 #define HSL_SDK_LAG_MAX_GROUPS 64
 #define HSL_SDK_LAG_MAX_PORTS 256
 
+/*
+ * HSAI_STATUS_* -> HSL_ERR_* 映射（VPP 后端用，与 pkt_map_hsai_rc 同构）。
+ * 板卡分支的 sdk_done 返回 0 / 负数，不经此函数。
+ */
+static int hsai_status_to_hsl(int rc)
+{
+	switch (rc) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	case HSAI_STATUS_EXIST:
+		return HSL_ERR_EXIST;
+	case HSAI_STATUS_NOT_EXIST:
+		return HSL_ERR_NOENT;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
 static bool hsl_sdk_lag_member[HSL_SDK_LAG_MAX_GROUPS + 1]
 			       [HSL_SDK_LAG_MAX_PORTS];
 
 int hsl_sdk_ctc_lag_init(void)
 {
+#ifdef HSL_USE_VPP_SDK
+	/* VPP 后端：hsai_agg_module_init（探测 bond 能力，重置 tid 表）。 */
+	return hsai_status_to_hsl(hsai_agg_module_init());
+#else
+
 	/*
 	 * HSAI initialization is normally done by the NOS/SDK platform layer:
 	 *   hsai_agg_module_init(hsai_master);
@@ -1842,11 +1873,42 @@ int hsl_sdk_ctc_lag_init(void)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK,
 		"HSAI-API hsai_agg_module_init");
 	return sdk_done("hsai_agg_module_init", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
 				 uint8_t *port_index, uint32_t *gport)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：hsai_agg_group_create_ex(tid, hsl_mode, hash, &port_index, &gport)
+	 *   -> vpp_sdk_bond_create(mode, lb, id=tid, ...)
+	 * hsl_mode 缺省 0=STATIC；hash 缺省 0=DST_MAC。
+	 * port_index 在 VPP 下不使用（填 0）；gport 返回 bond 的 sw_if_index。
+	 */
+	{
+		uint8_t mode203 = g ? g->hsl_mode : 0;
+		uint8_t lb203 = g ? g->hash : 0;
+		uint8_t pi = 0;
+		uint32_t gp = 0;
+		int rc;
+
+		if (!g || !port_index || !gport || g->tid == 0 ||
+		    g->tid > HSL_SDK_LAG_MAX_GROUPS)
+			return HSL_ERR_INVAL;
+		rc = hsai_agg_group_create_ex(g->tid, mode203, lb203, &pi,
+					      &gp);
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		*port_index = pi;
+		*gport = gp;
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_create_ex tid=%u mode=%u lb=%u gport=%u",
+			g->tid, mode203, lb203, gp);
+		return HSL_OK;
+	}
+#else
+
 	if (!g || !port_index || !gport || g->tid == 0 ||
 	    g->tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
@@ -1901,10 +1963,18 @@ int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
 		"HSAI-API hsai_agg_group_create_ex tid=%u mode=%u members=%u port_index=%u gport=0x%x logic_port=0x%x",
 		g->tid, g->mode, g->member_num, *port_index, *gport, *gport);
 	return sdk_done("hsai_agg_group_create_ex", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
 {
+#ifdef HSL_USE_VPP_SDK
+	/* VPP 后端：hsai_agg_group_destroy(tid)。 */
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+	return hsai_status_to_hsl(hsai_agg_group_destroy(tid));
+#else
+
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
 
@@ -1931,10 +2001,38 @@ int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"HSAI-API hsai_agg_group_destroy tid=%u", tid);
 	return sdk_done("hsai_agg_group_destroy", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：hsai_agg_group_get(tid, &info)。
+	 * 读回实际 mode/lb/member_num；VPP 的 port_index 恒 0。
+	 */
+	{
+		struct hsai_agg_group_info info;
+		int rc;
+
+		if (!g || !tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+			return HSL_ERR_INVAL;
+		rc = hsai_agg_group_get(tid, &info);
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		memset(g, 0, sizeof(*g));
+		g->tid = tid;
+		g->mode = info.mode == HSAI_AGG_MODE_LACP
+				  ? HSL_CTC_LAG_MODE_STATIC
+				  : HSL_CTC_LAG_MODE_STATIC;
+		g->hsl_mode = info.mode;
+		g->hash = info.load_balance;
+		g->port_index = 0;
+		g->member_num = info.member_count;
+		return HSL_OK;
+	}
+#else
+
 	if (!g || !tid || tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
 
@@ -1967,10 +2065,34 @@ int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG group get: tid=%u", tid);
 	return sdk_done("xnt_tl_linkagg_group_get", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：port_index（u8）先换成 gport（sw_if_index），再调
+	 * hsai_agg_group_member_port_add(tid, gport)。
+	 */
+	{
+		uint32_t gp = hsl_lag_gport_by_port_index(port_index);
+		int rc;
+
+		if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+			return HSL_ERR_INVAL;
+		if (gp == HSL_LAG_INVALID_GPORT || !gp)
+			return HSL_ERR_INVAL;
+		rc = hsai_agg_group_member_port_add(tid, gp);
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_add tid=%u port_index=%u gport=%u",
+			tid, port_index, gp);
+		return HSL_OK;
+	}
+#else
+
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
 
@@ -1994,10 +2116,34 @@ int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index)
 		"HSAI-API hsai_agg_group_member_port_add tid=%u port_index=%u",
 		tid, port_index);
 	return sdk_done("hsai_agg_group_member_port_add", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：port_index -> gport，调用
+	 * hsai_agg_group_member_port_del(tid, gport)。
+	 */
+	{
+		uint32_t gp = hsl_lag_gport_by_port_index(port_index);
+		int rc;
+
+		if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+			return HSL_ERR_INVAL;
+		if (gp == HSL_LAG_INVALID_GPORT || !gp)
+			return HSL_ERR_INVAL;
+		rc = hsai_agg_group_member_port_del(tid, gp);
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_del tid=%u port_index=%u gport=%u",
+			tid, port_index, gp);
+		return HSL_OK;
+	}
+#else
+
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
 
@@ -2021,11 +2167,43 @@ int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
 		"HSAI-API hsai_agg_group_member_port_del tid=%u port_index=%u",
 		tid, port_index);
 	return sdk_done("hsai_agg_group_member_port_del", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
 				  uint16_t count)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：把 uint8_t port_index 数组换成 gport 数组，调
+	 * hsai_agg_group_replace_ports(tid, gports, count)（原子 diff）。
+	 */
+	{
+		uint32_t gp203[HSAI_AGG_MAX_MEMBERS];
+		uint16_t i;
+		int rc;
+
+		if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || (count && !ports))
+			return HSL_ERR_INVAL;
+		if (count > HSAI_AGG_MAX_MEMBERS)
+			return HSL_ERR_NOMEM;
+		for (i = 0; i < count; i++) {
+			uint32_t gp = hsl_lag_gport_by_port_index(ports[i]);
+
+			if (gp == HSL_LAG_INVALID_GPORT || !gp)
+				return HSL_ERR_INVAL;
+			gp203[i] = gp;
+		}
+		rc = hsai_agg_group_replace_ports(tid, gp203, count);
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_replace tid=%u count=%u",
+			tid, count);
+		return HSL_OK;
+	}
+#else
+
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || (count && !ports))
 		return HSL_ERR_INVAL;
 
@@ -2079,10 +2257,40 @@ int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
 		"HSAI-API hsai_agg_group_member_port_replace tid=%u count=%u",
 		tid, count);
 	return 0;
+#endif
 }
 
 int hsl_sdk_ctc_lag_get_ports(uint8_t tid, uint8_t *ports, uint16_t *count)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：hsai_agg_group_get_ports(tid, gports, &n)，把 gport
+	 * 转回 port_index 填进 ports。
+	 */
+	{
+		uint32_t gp203[HSAI_AGG_MAX_MEMBERS];
+		uint16_t n = HSAI_AGG_MAX_MEMBERS;
+		uint16_t i;
+		int rc;
+
+		if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !count)
+			return HSL_ERR_INVAL;
+		rc = hsai_agg_group_get_ports(tid, gp203, &n);
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		for (i = 0; i < n; i++) {
+			uint32_t pi = hsl_lag_port_index_by_gport(gp203[i]);
+
+			if (ports && i < *count)
+				ports[i] = (uint8_t)pi;
+		}
+		*count = n;
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"LAG member get: tid=%u count=%u", tid, n);
+		return HSL_OK;
+	}
+#else
+
 	uint16_t found = 0;
 
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !count)
@@ -2116,10 +2324,18 @@ int hsl_sdk_ctc_lag_get_ports(uint8_t tid, uint8_t *ports, uint16_t *count)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"LAG member get: tid=%u count=%u", tid, found);
 	return sdk_done("xnt_tl_linkagg_group_get_ports", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_set_mtu(uint8_t tid, uint32_t mtu)
 {
+#ifdef HSL_USE_VPP_SDK
+	/* VPP 后端：hsai_agg_group_mtu_set(tid, mtu)。 */
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !mtu)
+		return HSL_ERR_INVAL;
+	return hsai_status_to_hsl(hsai_agg_group_mtu_set(tid, mtu));
+#else
+
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !mtu)
 		return HSL_ERR_INVAL;
 
@@ -2138,10 +2354,23 @@ int hsl_sdk_ctc_lag_set_mtu(uint8_t tid, uint32_t mtu)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"HSAI-API hsai_agg_group_mtu_set tid=%u mtu=%u", tid, mtu);
 	return sdk_done("hsai_agg_group_mtu_set", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：VPP 没有全局 lb API；hsai_agg_group_global_load_balance_set
+	 * 记录默认值供后续 create 使用（VPP 后端 create 时用的是单组 hash，
+	 * 这里调用仅保持语义与日志一致）。
+	 */
+	if (hash >= HSL_CTC_LAG_HASH_L4_DST_PORT + 1)
+		return HSL_ERR_INVAL;
+	return hsai_status_to_hsl(
+		hsai_agg_group_global_load_balance_set(hash));
+#else
+
 	if (hash >= HSL_CTC_LAG_HASH_L4_DST_PORT + 1)
 		return HSL_ERR_INVAL;
 
@@ -2171,10 +2400,36 @@ int hsl_sdk_ctc_lag_set_global_hash(uint8_t hash)
 		"HSAI-API hsai_agg_group_global_load_balance_set hash=%u",
 		hash);
 	return sdk_done("hsai_agg_group_global_load_balance_set", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash)
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：VPP bond 的 lb 在创建时确定（创建时已按 hash 设定），
+	 * 运行期不可改；hsai_agg_group_load_balance_set 返回 NOTSUP。
+	 * 这里把 NOTSUP 视为“已生效（与创建时一致）”，返回 HSL_OK，
+	 * 避免上层因为 VPP 不支持运行期改 hash 而报配置失败。
+	 */
+	{
+		int rc;
+
+		if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+			return HSL_ERR_INVAL;
+		rc = hsai_agg_group_load_balance_set(tid, hash);
+		if (rc == HSAI_STATUS_NOTSUP) {
+			HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK |
+					     HSL_DBG_LAG,
+				     "VPP: group lb is fixed at create; "
+				     "set_group_hash tid=%u hash=%u ignored",
+				     tid, hash);
+			return HSL_OK;
+		}
+		return hsai_status_to_hsl(rc);
+	}
+#else
+
 	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
 		return HSL_ERR_INVAL;
 
@@ -2193,10 +2448,21 @@ int hsl_sdk_ctc_lag_set_group_hash(uint8_t tid, uint8_t hash)
 		"HSAI-API hsai_agg_group_load_balance_set tid=%u hash=%u",
 		tid, hash);
 	return sdk_done("hsai_agg_group_load_balance_set", 0);
+#endif
 }
 
 int hsl_sdk_ctc_lag_set_mac(uint8_t tid, const uint8_t mac[6])
 {
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：hsai_agg_group_mac_set(tid, mac)
+	 *   -> vpp_sdk_bond_set_mac(sw_if_index, mac)。
+	 */
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !mac)
+		return HSL_ERR_INVAL;
+	return hsai_status_to_hsl(hsai_agg_group_mac_set(tid, mac));
+#else
+
 	(void)tid;
 	(void)mac;
 
@@ -2214,10 +2480,19 @@ int hsl_sdk_ctc_lag_set_mac(uint8_t tid, const uint8_t mac[6])
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG | HSL_DBG_ERROR,
 		"LAG MAC set unsupported by linkagg SDK");
 	return HSL_ERR_NOTSUP;
+#endif
 }
 
 int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members)
 {
+#ifdef HSL_USE_VPP_SDK
+	/* VPP 后端：hsai_agg_group_get_max_members（VPP_SDK_BOND_MAX_MEMBERS=32）。 */
+	if (!max_members)
+		return HSL_ERR_INVAL;
+	return hsai_status_to_hsl(
+		hsai_agg_group_get_max_members(max_members));
+#else
+
 	if (!max_members)
 		return HSL_ERR_INVAL;
 
@@ -2236,6 +2511,7 @@ int hsl_sdk_ctc_lag_get_max_members(uint16_t *max_members)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
 		"HSAI-API hsai_agg_group_get_max_members %u", *max_members);
 	return sdk_done("hsai_agg_group_get_max_members", 0);
+#endif
 }
 
 /* =========================================================================
