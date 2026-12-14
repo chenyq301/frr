@@ -12,6 +12,7 @@
 
 #include "zebra/rtadv.h"
 #include "zebra/zebra_mirror.h"
+#include "zebra/zebra_lacp.h"
 #include "zebra/zebra_switch_policy.h"
 #include "zebra_cli.h"
 #include "zebra/zebra_cli_clippy.c"
@@ -3626,6 +3627,10 @@ const struct frr_yang_module_info frr_zebra_cli_info = {
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/switchport/trunk/allow-vlan",
 			.cbs.cli_show = zebra_switch_cli_show_allow_vlan,
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/lag/group-id",
+			.cbs.cli_show = zebra_lag_cli_show,
 		},
 		{
 			.xpath = NULL,

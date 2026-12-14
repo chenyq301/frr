@@ -63,6 +63,28 @@ struct hsl_lag_group *hsl_lag_group_lookup(uint32_t lag_id)
 	return g && g->used ? g : NULL;
 }
 
+/* 登记聚合口的 zebra 合成 ifindex（zebra 创建 aggN 接口后调用）。 */
+int hsl_lag_group_set_ifindex(const char *name, uint32_t ifindex)
+{
+	struct hsl_lag_group *g = hsl_lag_group_find(name);
+
+	if (!g)
+		return HSL_ERR_NOENT;
+	g->ifindex = ifindex;
+	return HSL_OK;
+}
+
+/* 按聚合口 ifindex 查组（hsl_vlan_port_apply 用）。 */
+struct hsl_lag_group *hsl_lag_group_by_ifindex(uint32_t ifindex)
+{
+	if (!ifindex)
+		return NULL;
+	for (uint32_t i = 0; i < HSL_LAG_MAX_GROUPS; i++)
+		if (lag_groups[i].used && lag_groups[i].ifindex == ifindex)
+			return &lag_groups[i];
+	return NULL;
+}
+
 struct hsl_lag_group *hsl_lag_group_find(const char *name)
 {
 	if (!name)
@@ -237,6 +259,33 @@ static int lag_sync_selected(struct hsl_lag_group *g)
  * Group lifecycle
  * ------------------------------------------------------------------------- */
 
+/*
+ * 聚合口命名规则：只允许 "agg<N>"（N 为 1..4096 的十进制，无前导 0）。
+ *
+ * 为什么强制：linkagg 端口名由 channel-group 号派生（lacpd 生成
+ * agg%u），不允许其它名字，避免接口名与 FRR/HAL/config 不一致
+ * （如历史上的 Po1/Port-channel1 等别名）。
+ * 返回 true 合法；false 非法。
+ */
+bool hsl_lag_name_valid(const char *name)
+{
+	uint32_t v = 0;
+
+	if (!name || strncmp(name, "agg", 3) != 0)
+		return false;
+	name += 3;
+	if (!*name || (*name == '0'))
+		return false;
+	for (; *name; name++) {
+		if (*name < '0' || *name > '9')
+			return false;
+		v = v * 10 + (uint32_t)(*name - '0');
+		if (v > 4096)
+			return false;
+	}
+	return v >= 1 && v <= 4096;
+}
+
 int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 			 uint32_t mtu, uint32_t *lag_id)
 {
@@ -251,6 +300,12 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 		return HSL_ERR_INVAL;
 	if (!name || !name[0] || strlen(name) >= HSL_LAG_NAME_LEN)
 		return HSL_ERR_INVAL;
+	/* 聚合口名只允许 agg<N>（见 hsl_lag_name_valid）。 */
+	if (!hsl_lag_name_valid(name)) {
+		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+			"LAG name '%s' rejected: must be agg<N>", name);
+		return HSL_ERR_INVAL;
+	}
 	if (mode != HSL_LAG_MODE_STATIC && mode != HSL_LAG_MODE_LACP)
 		return HSL_ERR_INVAL;
 

@@ -2298,6 +2298,38 @@ module frr-zebra {
         }
       }
 
+      container lag {
+        presence
+          "Channel-group (link aggregation) configuration for this member port.";
+
+        description
+          "LAG channel-group membership of a member port.
+
+           The aggregation port name is always derived from the group id:
+           agg<N> (N = group-id); no other agg port name is allowed.
+           The agg port itself is created/deleted by zebra (not lacpd).";
+
+        leaf group-id {
+          type uint16 {
+            range "1..4096";
+          }
+          mandatory true;
+          description
+            "Channel-group number; the agg port name is agg<group-id>.";
+        }
+
+        leaf mode {
+          type enumeration {
+            enum on;
+            enum active;
+            enum passive;
+          }
+          default active;
+          description
+            "LACP mode: on=static, active=LACP active, passive=LACP passive.";
+        }
+      }
+
       container service-policy {
         description
           "Dataplane policy-map binding for this interface.";

@@ -5,8 +5,12 @@
 
 #include <zebra.h>
 
+#include "command.h"
 #include "if.h"
 #include "log.h"
+#include "vty.h"
+#include "northbound.h"
+#include "northbound_cli.h"
 #include "memory.h"
 #include "stream.h"
 #include "vrf.h"
@@ -15,9 +19,14 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_lacp.h"
 #include "zebra/zebra_switch.h"
+#include "zebra/redistribute.h"
+#include "zebra/zebra_dplane.h"
+#include "zebra/zebra_lldp.h"
 #include "zebra/zserv.h"
 #include "zebra/zapi_msg.h"
+#include "hsl/hsl_lag.h"
 #include "hsl/hsl_packet_linux.h"
+
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LACP_GROUP, "zebra LACP group");
 DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LACP_MEMBER, "zebra LACP member");
@@ -362,12 +371,26 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	group = zebra_lacp_group_get(msg->group);
 	group->mode = msg->mode;
 
+	/* 确保数据面组已存在：配置阶段 GROUP_CREATE 失败时在这里补建。 */
 	if (msg->member_count && !group->created) {
 		if (zebra_switch_hal_lag_apply(
 			    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, group->mode,
 			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0) {
 			group->created = true;
 			zlog_info("zebra: LACP aggregator %s created",
+				  group->name);
+		}
+	} else if (msg->member_count && !hsl_lag_group_find(group->name)) {
+		if (zebra_switch_hal_lag_apply(
+			    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, group->mode,
+			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0) {
+			struct interface *agg_if =
+				if_lookup_by_name(group->name, VRF_DEFAULT);
+
+			if (agg_if && agg_if->ifindex != IFINDEX_INTERNAL)
+				(void)hsl_lag_group_set_ifindex(
+					group->name, agg_if->ifindex);
+			zlog_info("zebra: LACP aggregator %s created (retry)",
 				  group->name);
 		}
 	}
@@ -422,6 +445,11 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 		 * without a down/up transition after LACP has synchronized.
 		 * Only the bond itself is brought up after negotiation. */
 		if (!member->enslaved) {
+			/*
+			 * 成员尚未成功加入过数据面：首次加入。若 enabled
+			 * （selected）则按当前状态直接下发，否则以未选中
+			 * 状态加入（后续 update 再下发 selected 变更）。
+			 */
 			if (zebra_switch_hal_lag_apply(
 				    ZEBRA_SWITCH_HAL_LACP_MEMBER_ADD,
 				    group->mode, group->name, member->name,
@@ -453,13 +481,32 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	if (any_enabled && !group->up) {
 		if (zebra_switch_hal_lag_apply(
 			    ZEBRA_SWITCH_HAL_LACP_GROUP_UP, group->mode,
-			    group->name, NULL, 0, true, 0, 0, NULL, NULL) == 0)
+			    group->name, NULL, 0, true, 0, 0, NULL, NULL) == 0) {
+			struct interface *agg_if =
+				if_lookup_by_name(group->name, VRF_DEFAULT);
+
 			group->up = true;
+			/* agg 端口 up：通知协议模块（L2 协议运行在 agg 上）。 */
+			if (agg_if) {
+				agg_if->flags |= IFF_UP | IFF_RUNNING;
+				zebra_interface_up_update(agg_if);
+				zebra_lldp_port_update(agg_if);
+			}
+		}
 	} else if (!any_enabled && group->up) {
 		if (zebra_switch_hal_lag_apply(
 			    ZEBRA_SWITCH_HAL_LACP_GROUP_DOWN, group->mode,
-			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0)
+			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0) {
+			struct interface *agg_if =
+				if_lookup_by_name(group->name, VRF_DEFAULT);
+
 			group->up = false;
+			if (agg_if) {
+				agg_if->flags &= ~(uint64_t)(IFF_UP | IFF_RUNNING);
+				zebra_interface_down_update(agg_if);
+				zebra_lldp_port_update(agg_if);
+			}
+		}
 	}
 
 	for (member = group->members; member; member = next) {
@@ -553,13 +600,497 @@ void zread_lacp_update(ZAPI_HANDLER_ARGS)
 	zebra_lacp_apply(&lacp_msg);
 }
 
+/* -------------------------------------------------------------------------
+ * channel-group 配置（zebra 侧）
+ *
+ * 职责划分：
+ *   - zebra : channel-group CLI、成员校验、agg<N> 端口创建/删除、HSL/VPP
+ *             数据面（hsl_lag_* -> vpp_sdk_bond_*）；
+ *   - lacpd : 只做 LACP 协议（LACPDU 收发/状态机），向 zebra 汇报 selected；
+ *             不创建/删除 agg 端口（以前 lacpd 建 TAP/bond 的做法已废弃）。
+ *
+ * 聚合口名称固定 agg<N>（N=channel-group 号），不允许其它名字。
+ * ------------------------------------------------------------------------- */
+
+DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LAG_CFG, "zebra LAG channel-group cfg");
+
+static struct zebra_lag_cfg *zebra_lag_cfgs;
+
+/* agg 端口（zebra 伪接口）合成 ifindex 基址（与 SVI 的 0x80000000|vlan 区分）。 */
+#define ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE 0x10000000u
+
+const char *zebra_lag_group_name(uint16_t group_id, char *buf, size_t len)
+{
+	if (!buf || !len)
+		return NULL;
+	if (group_id == 0 || group_id > 4096) {
+		if (len)
+			buf[0] = '\0';
+		return buf;
+	}
+	snprintf(buf, len, "agg%u", (unsigned)group_id);
+	return buf;
+}
+
+static const char *zebra_lag_mode_name(uint8_t mode)
+{
+	switch (mode) {
+	case 0:
+		return "on";
+	case 2:
+		return "passive";
+	case 1:
+	default:
+		return "active";
+	}
+}
+
+static struct zebra_lag_cfg *zebra_lag_cfg_find(const char *member)
+{
+	struct zebra_lag_cfg *c;
+
+	for (c = zebra_lag_cfgs; c; c = c->next)
+		if (!strcmp(c->member, member))
+			return c;
+	return NULL;
+}
+
+const struct zebra_lag_cfg *zebra_lacp_cfg_first(void)
+{
+	return zebra_lag_cfgs;
+}
+
+const struct zebra_lag_cfg *zebra_lacp_cfg_next(const struct zebra_lag_cfg *c)
+{
+	return c ? c->next : NULL;
+}
+
+uint16_t zebra_lag_cfg_group_id(const struct zebra_lag_cfg *c)
+{
+	return c ? c->group_id : 0;
+}
+
+uint8_t zebra_lag_cfg_mode(const struct zebra_lag_cfg *c)
+{
+	return c ? c->mode : 0;
+}
+
+const char *zebra_lag_cfg_member(const struct zebra_lag_cfg *c)
+{
+	return c ? c->member : "";
+}
+
+/*
+ * 通知 lacpd 成员口的 channel-group 配置（ZAPI ZEBRA_LACP_CFG）。
+ *
+ * 消息体：op(u8: 0=set 1=del) + mode(u8) + glen(u16) + group + mlen(u16) + member。
+ * lacpd 收到后只更新自己的 LACP 协议状态（端口 -> 聚合组映射），不建接口。
+ */
+static void zebra_lacp_cfg_send(uint8_t op, uint8_t mode, const char *group,
+				const char *member)
+{
+	struct zserv *client = zserv_find_client(ZEBRA_ROUTE_SYSTEM, 0);
+	struct stream *s;
+	uint16_t glen, mlen;
+
+	if (!client || !group || !member)
+		return;
+
+	s = stream_new(256);
+	zclient_create_header(s, ZEBRA_LACP_CFG, VRF_DEFAULT);
+	glen = strlen(group);
+	mlen = strlen(member);
+	stream_putc(s, op);
+	stream_putc(s, mode);
+	stream_putw(s, glen);
+	stream_put(s, group, glen);
+	stream_putw(s, mlen);
+	stream_put(s, member, mlen);
+	stream_putw_at(s, 0, stream_get_endp(s));
+	(void)zserv_send_message(client, s);
+}
+
+/* 某 group 当前有几个已配置的成员。 */
+static unsigned int zebra_lag_cfg_member_count(uint16_t group_id)
+{
+	struct zebra_lag_cfg *c;
+	unsigned int n = 0;
+
+	for (c = zebra_lag_cfgs; c; c = c->next)
+		if (c->group_id == group_id)
+			n++;
+	return n;
+}
+
+/*
+ * 同步 agg 接口到内核与各协议模块（ZAPI 客户端）。
+ *
+ * agg 端口由 zebra 创建（伪接口），需要像普通接口一样：
+ *   - 设置 zif_type=ZEBRA_IF_BOND、hw_addr_len=6（ZAPI 编码需要），
+ *     供各协议模块识别为聚合口；
+ *   - lldp（L2 协议）在聚合口上运行：通知 lldp 端口信息（zebra_lldp_port_update）；
+ *   - 广播 ZEBRA_INTERFACE_ADD 给所有 zserv 客户端（zebra_interface_add_update），
+ *     使协议模块/ns 侧知道有 aggN 接口（name/ifindex/status/hw_addr）。
+ * 删除时对称：zebra_lldp_port_delete + zebra_interface_delete_update。
+ */
+static void zebra_lag_sync_if_prepare(struct interface *ifp)
+{
+	struct zebra_if *zif;
+
+	if (!ifp)
+		return;
+	zif = ifp->info;
+	if (zif) {
+		zif->zif_type = ZEBRA_IF_BOND;
+		zif->zif_slave_type = ZEBRA_IF_SLAVE_NONE;
+	}
+	ifp->zif_type = ZEBRA_IF_BOND;
+	if (!ifp->hw_addr_len) {
+		/* 合成 MAC（locally-administered）；ZAPI 编码要求非零长度。 */
+		ifp->hw_addr_len = 6;
+		ifp->hw_addr[0] = 0x02;
+		ifp->hw_addr[1] = 0xaa;
+		ifp->hw_addr[2] = 0x00;
+		ifp->hw_addr[3] = 0x00;
+		ifp->hw_addr[4] = (uint8_t)((ifp->ifindex >> 8) & 0xff);
+		ifp->hw_addr[5] = (uint8_t)(ifp->ifindex & 0xff);
+	}
+	SET_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE);
+}
+
+/* 广播 agg 接口 ADD/UP 给协议模块，并通知 L2（lldp）端口。 */
+static void zebra_lag_sync_if_send(struct interface *ifp)
+{
+	if (!ifp)
+		return;
+	zebra_lag_sync_if_prepare(ifp);
+	/* 日志留痕：便于确认 ADD 已发给 zserv 客户端（包括 lacpd 之外的协议模块）。 */
+	zlog_info("zebra: agg port %s synced to zserv clients (ZEBRA_INTERFACE_ADD/ZEBRA_LLDP_PORT)",
+		  ifp->name);
+	zebra_interface_add_update(ifp);
+	zebra_lldp_port_update(ifp);
+}
+
+static void zebra_lag_sync_if_del(struct interface *ifp)
+{
+	if (!ifp)
+		return;
+	zlog_info("zebra: agg port %s removed from zserv clients (ZEBRA_INTERFACE_DELETE)",
+		  ifp->name);
+	zebra_lldp_port_delete(ifp);
+	zebra_interface_delete_update(ifp);
+}
+
+/*
+ * 设置成员口的 channel-group。
+ *
+ * 步骤：
+ *   1) 成员不能是 agg 端口本身；不能配到非法的组号；
+ *   2) 若成员已在其它组：先撤销旧组（移出成员；组空了删 agg 端口）；
+ *   3) 创建/复用 agg<N> 端口（zebra 接口对象）—— 仅首次建组时建；
+ *   4) HSL/VPP：GROUP_CREATE + MEMBER_ADD；
+ *   5) 通知 lacpd（ZEBRA_LACP_CFG set）。
+ */
+int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
+				 uint8_t mode)
+{
+	struct zebra_lag_cfg *c;
+	struct zebra_lacp_group *group;
+	struct interface *agg;
+	char gname[IFNAMSIZ];
+	unsigned int members_before;
+
+	if (!ifp || !ifp->name[0])
+		return -EINVAL;
+	if (group_id == 0 || group_id > 4096)
+		return -EINVAL;
+	if (hsl_lag_group_find(ifp->name) ||
+	    !strncmp(ifp->name, "agg", 3))
+		return -EINVAL; /* agg 端口不能再作为成员 */
+
+	zebra_lag_group_name(group_id, gname, sizeof(gname));
+
+	/* 成员已在别的组：先撤销旧配置。 */
+	c = zebra_lag_cfg_find(ifp->name);
+	if (c && c->group_id != group_id)
+		(void)zebra_lacp_channel_group_unset(ifp);
+
+	/*
+	 * 3) agg 端口：由 zebra 创建（不是 lacpd 的 TAP）。
+	 *
+	 * FRR 的 agg 端口是伪接口（无 Linux ifindex，ifindex=IFINDEX_INTERNAL）；
+	 * 给它分配一个合成 ifindex（0x80010000 | group_id，与 SVI 的
+	 * 0x80000000|vlan 区分子段），供 HSL 识别聚合口的 switchport 下发。
+	 * 注意：先设置 ifindex 再让 NB/if_add 完整创建接口对象，避免
+	 * if_set_index 在未挂接的状态树上做 NB 更新（zebra 下会断言）。
+	 */
+	agg = if_lookup_by_name(gname, VRF_DEFAULT);
+	if (!agg) {
+		agg = if_get_by_name(gname, VRF_DEFAULT, NULL);
+		if (!agg) {
+			zlog_warn("zebra: cannot create agg port %s", gname);
+			return -ENOMEM;
+		}
+		/*
+		 * 合成 ifindex 不能带符号位：ifindex_t 是有符号 int，值 >= 2^31
+		 * 会让 NB 状态通知的 if-index 变成负数（libyang:
+		 * -2147418111 out of range），反复触发 oper_walk_done 失败。
+		 * 这里用 0x10000000 起的专用区间（int32 正数范围，避开内核
+		 * ifindex 与 SVI 的 0x80000000|vlan 区间）。
+		 */
+		if (agg->ifindex == IFINDEX_INTERNAL) {
+			agg->ifindex = ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE |
+				       (ifindex_t)group_id;
+			if (agg->state) {
+				lyd_free_all(agg->state);
+				agg->state = NULL;
+			}
+		}
+		zlog_info("zebra: created agg port %s (ifindex=%u)", gname,
+			  agg->ifindex);
+		/* 新 agg 接口：同步给内核/协议模块（AGG 为 L2 端口）。 */
+		zebra_lag_sync_if_send(agg);
+	}
+
+	/* 4) HSL/VPP 数据面：建组（幂等）+ 加成员（初始未选中）。 */
+	members_before = zebra_lag_cfg_member_count(group_id);
+	/*
+	 * 数据面下发失败（如 VPP 侧建组失败）只告警、不拒绝 NB 事务：
+	 * 配置/接口/协议状态仍保留，lacpd 上报 selected 时会再次尝试
+	 * MEMBER_UPDATE（幂等），避免一次瞬时失败让 CLI 配置不生效或
+	 * 触发 NB 反复重试。
+	 */
+	if (zebra_switch_hal_lag_apply(
+		    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, mode, gname, NULL, 0,
+		    false, 0, 0, NULL, NULL) != HSL_OK)
+		zlog_warn("zebra: LAG %s create failed in HAL (deferred to LACP update)",
+			  gname);
+	group = zebra_lacp_group_get(gname);
+	group->mode = mode;
+	/* 记录组配置/接口（group->created 仅表示配置已下发过）。 */
+	group->created = true;
+	/* 把 agg 端口的合成 ifindex 登记到 HSL 聚合组（switchport 用）。 */
+	if (agg && agg->ifindex != IFINDEX_INTERNAL)
+		(void)hsl_lag_group_set_ifindex(gname, agg->ifindex);
+
+	if (zebra_switch_hal_lag_apply(
+		    ZEBRA_SWITCH_HAL_LACP_MEMBER_ADD, mode, gname, ifp->name,
+		    ifp->ifindex, false, 0, 0, NULL, NULL) != HSL_OK)
+		zlog_warn("zebra: LAG %s member %s add failed in HAL",
+			  gname, ifp->name);
+	/* 同步 zebra 侧 LACP 成员簿记：成员已加入组（enabled 等 lacpd 上报）。 */
+	{
+		struct zebra_lacp_member *lm =
+			zebra_lacp_member_get(group, ifp->name);
+
+		if (lm) {
+			lm->ifindex = ifp->ifindex;
+			lm->enslaved = true;
+		}
+	}
+
+	/* 记录 zebra 侧配置（重复配置同一组 = 覆盖更新）。 */
+	if (!c) {
+		c = XCALLOC(MTYPE_ZEBRA_LAG_CFG, sizeof(*c));
+		snprintf(c->member, sizeof(c->member), "%s", ifp->name);
+		c->next = zebra_lag_cfgs;
+		zebra_lag_cfgs = c;
+	}
+	c->group_id = group_id;
+	c->mode = mode;
+
+	/* 5) 通知 lacpd（只更新协议状态）。 */
+	zebra_lacp_cfg_send(0, mode, gname, ifp->name);
+	zlog_info("zebra: channel-group %s member %s mode %s (members %u->%u)",
+		  gname, ifp->name, zebra_lag_mode_name(mode), members_before,
+		  members_before + (c ? 1 : 0));
+	return 0;
+}
+
+/*
+ * 撤销成员口的 channel-group：
+ *   1) 通知 lacpd（del）；
+ *   2) HSL/VPP：MEMBER_DEL；若组已无成员则 GROUP_DELETE，并删除 agg<N> 接口。
+ */
+int zebra_lacp_channel_group_unset(struct interface *ifp)
+{
+	struct zebra_lag_cfg *c, **prev;
+	struct zebra_lacp_group *group;
+	char gname[IFNAMSIZ];
+	uint16_t gid;
+	uint8_t mode;
+
+	if (!ifp)
+		return -EINVAL;
+	c = zebra_lag_cfg_find(ifp->name);
+	if (!c)
+		return 0; /* 幂等 */
+	gid = c->group_id;
+	mode = c->mode;
+	zebra_lag_group_name(gid, gname, sizeof(gname));
+
+	zebra_lacp_cfg_send(1, mode, gname, ifp->name);
+
+	(void)zebra_switch_hal_lag_apply(
+		ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, mode, gname, ifp->name,
+		ifp->ifindex, false, 0, 0, NULL, NULL);
+
+	/* 从配置库删除 */
+	for (prev = &zebra_lag_cfgs; *prev; prev = &(*prev)->next) {
+		if (*prev == c) {
+			*prev = c->next;
+			break;
+		}
+	}
+	XFREE(MTYPE_ZEBRA_LAG_CFG, c);
+
+	/* 组内已无成员：删 HSL 组、删 zebra 的 agg 端口对象。 */
+	if (zebra_lag_cfg_member_count(gid) == 0) {
+		struct interface *agg;
+
+		(void)zebra_switch_hal_lag_apply(
+			ZEBRA_SWITCH_HAL_LACP_GROUP_DELETE, mode, gname, NULL,
+			0, false, 0, 0, NULL, NULL);
+		group = zebra_lacp_group_find(gname);
+		if (group)
+			zebra_lacp_group_delete(group);
+
+		agg = if_lookup_by_name(gname, VRF_DEFAULT);
+		if (agg) {
+			zebra_lag_sync_if_del(agg);
+			if_delete(&agg);
+			zlog_info("zebra: deleted agg port %s", gname);
+		}
+	}
+	zlog_info("zebra: channel-group %s member %s removed", gname,
+		  ifp->name);
+	return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * NB 回调（/frr-interface:lib/interface/frr-zebra:zebra/lag）
+ *
+ * YANG 模型：lag 容器（presence）+ group-id（1..4096）+ mode（on/active/passive）。
+ * channel-group 配置走 NB（zebra_cli.c DEFPY_YANG），zebra 是配置/agg 端口
+ * 的 owner；lacpd 只由 ZEBRA_LACP_CFG 通知并维护协议状态。
+ * ------------------------------------------------------------------------- */
+
+/* 从 lag 叶子节点（leaf=group-id 或 mode）取配置并下发（幂等）。 */
+static int zebra_lag_nb_apply(struct nb_cb_modify_args *args,
+			      const char *leaf)
+{
+	struct interface *ifp;
+	uint16_t gid;
+	uint8_t mode;
+
+	ifp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!ifp)
+		return NB_ERR_RESOURCE;
+	if (!yang_dnode_exists(args->dnode, "../group-id"))
+		return NB_OK; /* 必填叶子尚未设置（后续 group-id modify 会下发） */
+	gid = yang_dnode_get_uint16(args->dnode, "../group-id");
+	if (!strcmp(leaf, "group-id")) {
+		if (yang_dnode_exists(args->dnode, "../mode"))
+			mode = (uint8_t)yang_dnode_get_enum(args->dnode,
+							    "../mode");
+		else
+			mode = 1; /* YANG 默认 active */
+	} else {
+		mode = (uint8_t)yang_dnode_get_enum(args->dnode, NULL);
+	}
+	if (zebra_lacp_channel_group_set(ifp, gid, mode) != 0) {
+		snprintfrr(args->errmsg, args->errmsg_len,
+			   "Failed to apply channel-group %u on %s",
+			   (unsigned)gid, ifp->name);
+		return NB_ERR_VALIDATION;
+	}
+	return NB_OK;
+}
+
+int lib_interface_zebra_lag_create(struct nb_cb_create_args *args)
+{
+	if (args->event == NB_EV_VALIDATE) {
+		struct interface *ifp = nb_running_get_entry(
+			args->dnode, NULL, false);
+
+		if (ifp && (hsl_lag_group_find(ifp->name) ||
+			    !strncmp(ifp->name, "agg", 3))) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "%s is an agg port; it cannot be a LAG member",
+				   ifp->name);
+			return NB_ERR_VALIDATION;
+		}
+	}
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	return zebra_lag_nb_apply((struct nb_cb_modify_args *)args,
+				  "group-id");
+}
+
+int lib_interface_zebra_lag_destroy(struct nb_cb_destroy_args *args)
+{
+	struct interface *ifp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	ifp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!ifp)
+		return NB_OK;
+	(void)zebra_lacp_channel_group_unset(ifp);
+	return NB_OK;
+}
+
+int lib_interface_zebra_lag_group_id_modify(struct nb_cb_modify_args *args)
+{
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	return zebra_lag_nb_apply(args, "group-id");
+}
+
+int lib_interface_zebra_lag_group_id_destroy(struct nb_cb_destroy_args *args)
+{
+	return lib_interface_zebra_lag_destroy(args);
+}
+
+int lib_interface_zebra_lag_mode_modify(struct nb_cb_modify_args *args)
+{
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	return zebra_lag_nb_apply(args, "mode");
+}
+
+int lib_interface_zebra_lag_mode_destroy(struct nb_cb_destroy_args *args)
+{
+	struct interface *ifp;
+	uint16_t gid;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	ifp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!ifp)
+		return NB_OK;
+	/* mode 回默认 active：按新默认重下。 */
+	if (!yang_dnode_exists(args->dnode, "../group-id"))
+		return NB_OK;
+	gid = yang_dnode_get_uint16(args->dnode, "../group-id");
+	(void)zebra_lacp_channel_group_set(ifp, gid, 1);
+	return NB_OK;
+}
+
 void zebra_lacp_init(void)
 {
 	zebra_lacp_groups = NULL;
+	zebra_lag_cfgs = NULL;
 }
 
 void zebra_lacp_fini(void)
 {
 	while (zebra_lacp_groups)
 		zebra_lacp_group_delete(zebra_lacp_groups);
+	while (zebra_lag_cfgs) {
+		struct zebra_lag_cfg *c = zebra_lag_cfgs;
+
+		zebra_lag_cfgs = c->next;
+		XFREE(MTYPE_ZEBRA_LAG_CFG, c);
+	}
 }

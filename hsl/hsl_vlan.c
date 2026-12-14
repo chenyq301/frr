@@ -117,17 +117,19 @@ int hsl_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 		  enabled, trunk, access_vlan, native_vlan);
 
 	/*
-	 * LAG 接口（PoN）的 switchport：PoN 是 lacpd 的 Linux TAP（有 Linux
-	 * ifindex），但 VPP 数据面的聚合口是 bond（BondEthernetN，无 Linux
-	 * ifindex）。这里按接口名找到 hsl_lag 聚合组，把 PoN 的 ifindex 换成
-	 * 聚合组 gport（VPP = bond sw_if_index），按 gport 下发 switchport。
-	 * 板卡后端没有该概念（gport 与 ifindex 一一对应），走 gport 路径也等价。
+	 * 聚合口（aggN）的 switchport：
+	 *   - agg 端口由 zebra 的 channel-group 创建，是 zebra 伪接口（没有
+	 *     Linux ifindex），zebra 给它分配合成 ifindex 并登记在 hsl_lag
+	 *     组里（hsl_lag_group_set_ifindex）——按 ifindex 查 hsl_lag 组；
+	 *   - 兼容旧路径（lacpd TAP 名 == 组名）：按 if_indextoname 名字查。
+	 * 两者都命中时用聚合组 gport（VPP = bond sw_if_index）下发 switchport。
 	 */
 	{
 		struct hsl_lag_group *lag = NULL;
 		char ifname[IFNAMSIZ];
 
-		if (if_indextoname(ifindex, ifname))
+		lag = hsl_lag_group_by_ifindex(ifindex);
+		if (!lag && if_indextoname(ifindex, ifname))
 			lag = hsl_lag_group_find(ifname);
 		if (lag && lag->gport) {
 			ret = hsl_sdk_ctc_vlan_port_apply_gport(

@@ -745,7 +745,16 @@ int if_set_index(struct interface *ifp, ifindex_t ifindex)
 
 	ifp->ifindex = ifindex;
 
-	if (if_notify_oper_changes)
+	/*
+	 * 注意：zebra 伪接口（aggN 等）的 ifp->state 在首次设置 ifindex 时
+	 * 往往还是未初始化完的树（或挂在 NB 路径下找不到父节点），直接调
+	 * nb_op_updatef 会让 yang_state_new 断言（if-index 值越界）。
+	 * 因此这里仅在 state 树存在且 ifindex 有效（非 INTERNAL）时同步；
+	 * 首次创建伪接口由调用方在 NB/状态建立后再刷新（zebra_lacp_*）。
+	 */
+	if (if_notify_oper_changes && ifp->state &&
+	    ifp->ifindex != IFINDEX_INTERNAL &&
+	    ifp->state->schema)
 		nb_op_updatef(ifp->state, "if-index", "%d", ifp->ifindex);
 
 	if (ifp->ifindex != IFINDEX_INTERNAL) {

@@ -91,18 +91,36 @@ int main(void)
 	      "p4 logic_port 0x4");
 	unlink(map_path);
 
+	printf("\n[LAG] 聚合口命名规则（只允许 agg<N>）\n");
+	CHECK(hsl_lag_name_valid("agg1") && hsl_lag_name_valid("agg4096") &&
+		      hsl_lag_name_valid("agg12"),
+	      "agg<N> 合法");
+	CHECK(!hsl_lag_name_valid("Po1") && !hsl_lag_name_valid("agg0") &&
+		      !hsl_lag_name_valid("agg") && !hsl_lag_name_valid("agg01") &&
+		      !hsl_lag_name_valid("agg4097") &&
+		      !hsl_lag_name_valid("agg1x") && !hsl_lag_name_valid(""),
+	      "非 agg<N> 非法");
+	{
+		uint32_t bad_id = 0;
+
+		CHECK(hsl_lag_group_create("Po9", HSL_LAG_MODE_STATIC,
+					   HSL_LAG_HASH_SRC_DST_IP, 0,
+					   &bad_id) == HSL_ERR_INVAL,
+		      "create Po9 被拒绝");
+	}
+
 	printf("\n[LAG] group create / gport from HSAI AGG\n");
-	CHECK(hsl_lag_group_create("Po1", HSL_LAG_MODE_STATIC,
+	CHECK(hsl_lag_group_create("agg1", HSL_LAG_MODE_STATIC,
 				   HSL_LAG_HASH_SRC_DST_IP, 1500,
 				   &lag_id) == HSL_OK,
-	      "create Po1");
-	CHECK(lag_id == 1, "Po1 lag_id=%u", lag_id);
-	g = hsl_lag_group_find("Po1");
-	CHECK(g && g->lag_id == lag_id, "find Po1");
+	      "create agg1");
+	CHECK(lag_id == 1, "agg1 lag_id=%u", lag_id);
+	g = hsl_lag_group_find("agg1");
+	CHECK(g && g->lag_id == lag_id, "find agg1");
 	CHECK(g && g->gport == HSL_CTC_LAG_TID_TO_GPORT(g->tid),
-	      "Po1 gport=0x%x logic_port", g ? g->gport : 0);
-	CHECK(hsl_lag_group_lookup(lag_id) == g, "lookup Po1 by lag_id");
-	CHECK(hsl_lag_group_find("Po404") == NULL, "find missing group");
+	      "agg1 gport=0x%x logic_port", g ? g->gport : 0);
+	CHECK(hsl_lag_group_lookup(lag_id) == g, "lookup agg1 by lag_id");
+	CHECK(hsl_lag_group_find("agg404") == NULL, "find missing group");
 
 	printf("\n[LAG] group properties\n");
 	CHECK(hsl_lag_set_hash(lag_id, HSL_LAG_HASH_SRC_IP) == HSL_OK,
@@ -138,8 +156,8 @@ int main(void)
 	CHECK(hsl_lag_member_del(lag_id, "p404") == HSL_ERR_NOENT,
 	      "delete missing member");
 	CHECK(hsl_lag_group_down(lag_id) == HSL_OK, "group down");
-	CHECK(hsl_lag_group_delete(lag_id) == HSL_OK, "delete Po1");
-	CHECK(hsl_lag_group_find("Po1") == NULL, "Po1 removed");
+	CHECK(hsl_lag_group_delete(lag_id) == HSL_OK, "delete agg1");
+	CHECK(hsl_lag_group_find("agg1") == NULL, "agg1 removed");
 	CHECK(hsl_lag_group_delete(lag_id) == HSL_ERR_NOENT,
 	      "delete missing group");
 
@@ -147,18 +165,18 @@ int main(void)
 	hsl_sdk_ctc_fail_clear();
 	CHECK(hsl_sdk_ctc_fail_set("hsai_agg_group_create_ex", -1) == HSL_OK,
 	      "arm hsai_agg_group_create_ex failure");
-	CHECK(hsl_lag_group_create("Po2", HSL_LAG_MODE_STATIC,
+	CHECK(hsl_lag_group_create("agg2", HSL_LAG_MODE_STATIC,
 				   HSL_LAG_HASH_SRC_DST_IP, 1500,
 				   &lag_id) == HSL_ERR_SDK,
 	      "group create propagates HSAI failure");
-	CHECK(hsl_lag_group_find("Po2") == NULL, "failed group not stored");
+	CHECK(hsl_lag_group_find("agg2") == NULL, "failed group not stored");
 	hsl_sdk_ctc_fail_clear();
 
 	printf("\n[LAG] dump\n");
-	CHECK(hsl_lag_group_create("Po3", HSL_LAG_MODE_LACP,
+	CHECK(hsl_lag_group_create("agg3", HSL_LAG_MODE_LACP,
 				   HSL_LAG_HASH_SRC_DST_IP, 1500,
 				   &lag_id) == HSL_OK,
-	      "create Po3");
+	      "create agg3");
 	hsl_lag_dump();
 
 	hsl_lag_fini();

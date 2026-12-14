@@ -23,6 +23,7 @@ struct vty;
 struct zserv;
 struct zmsghdr;
 struct zebra_vrf;
+struct interface;
 
 #define ZEBRA_LACP_MAX_MEMBERS 64
 
@@ -64,6 +65,14 @@ struct zebra_lacp_member_msg {
 	uint8_t remote_sysid[6];
 };
 
+/* 成员口的 channel-group 配置（zebra 侧配置库）。 */
+struct zebra_lag_cfg {
+	struct zebra_lag_cfg *next;
+	char member[IFNAMSIZ];	/* 成员口名（如 to-h1） */
+	uint16_t group_id;	/* channel-group 号 1..4096 */
+	uint8_t mode;		/* 0=on(static), 1=active, 2=passive */
+};
+
 struct zebra_lacp_msg {
 	char group[IFNAMSIZ];
 	uint8_t op;
@@ -73,6 +82,39 @@ struct zebra_lacp_msg {
 };
 
 void zebra_lacp_init(void);
+/*
+ * channel-group 配置（zebra 拥有 agg 端口与配置；lacpd 只维护 LACP 状态）：
+ *   set   : 创建/复用 agg<N> 端口，建 HSL LAG 组、加成员，并通知 lacpd；
+ *   unset : 成员移出组，组空了删 agg<N> 端口；通知 lacpd。
+ * mode: 0=on(static), 1=active, 2=passive。
+ * 返回 0 成功；负值为 HSL/参数错误。
+ */
+int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
+				 uint8_t mode);
+int zebra_lacp_channel_group_unset(struct interface *ifp);
+/* 成员是否配置了 channel-group（配置写用）。 */
+const struct zebra_lag_cfg *zebra_lacp_cfg_first(void);
+const struct zebra_lag_cfg *zebra_lacp_cfg_next(const struct zebra_lag_cfg *c);
+uint16_t zebra_lag_cfg_group_id(const struct zebra_lag_cfg *c);
+uint8_t zebra_lag_cfg_mode(const struct zebra_lag_cfg *c);
+const char *zebra_lag_cfg_member(const struct zebra_lag_cfg *c);
+/* 根据 channel-group 号生成聚合口名：agg<N>（不允许其它名字）。 */
+const char *zebra_lag_group_name(uint16_t group_id, char *buf, size_t len);
+
+/* northbound callbacks（/frr-interface:lib/interface/frr-zebra:zebra/lag） */
+struct nb_cb_create_args;
+struct nb_cb_destroy_args;
+struct nb_cb_modify_args;
+int lib_interface_zebra_lag_create(struct nb_cb_create_args *args);
+int lib_interface_zebra_lag_destroy(struct nb_cb_destroy_args *args);
+int lib_interface_zebra_lag_group_id_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_lag_group_id_destroy(
+	struct nb_cb_destroy_args *args);
+int lib_interface_zebra_lag_mode_modify(struct nb_cb_modify_args *args);
+int lib_interface_zebra_lag_mode_destroy(struct nb_cb_destroy_args *args);
+/* CLI 配置输出（走 NB cli_show） */
+void zebra_lag_cli_show(struct vty *vty, const struct lyd_node *dnode,
+			bool hidden);
 void zebra_lacp_fini(void);
 int zebra_lacp_decode(struct stream *s, struct zebra_lacp_msg *msg);
 void zebra_lacp_apply(const struct zebra_lacp_msg *msg);

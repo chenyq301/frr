@@ -198,6 +198,42 @@ static int bond_find_by_id_locked(uint32_t id, uint32_t *out_idx)
 	return 1;
 }
 
+/*
+ * 内部：按 id 从 VPP 反查已存在的 bond，找到后补全影子表。
+ *
+ * 用途：VPP 侧 bond id 已被占用（例如 VPP 里有上次客户端创建的 bond
+ * 而本进程影子表为空/被重置）时，create 返回 INSTANCE_IN_USE(-147)；
+ * 这里用 sw_bond_interface_dump 找到同 id 的 bond，补影子表后按幂等
+ * 返回其 sw_if_index，而不是让上层失败。
+ *
+ * 调用方已持锁；找到返回 1 并写 *out_idx，找不到返回 0。
+ */
+static int bond_lookup_id_from_vpp_locked(uint32_t id, uint32_t *out_idx)
+{
+	struct bond_dump_ctx c;
+	vapi_msg_sw_bond_interface_dump *msg;
+	vapi_error_e rv;
+	int rc;
+
+	memset(&c, 0, sizeof(c));
+	c.match_id = id;
+
+	msg = vapi_alloc_sw_bond_interface_dump(vpp_sdk.ctx);
+	if (!msg)
+		return 0;
+	msg->payload.sw_if_index = 0xffffffffu;
+	rv = vapi_sw_bond_interface_dump(vpp_sdk.ctx, msg, bond_details_cb, &c);
+	if (rv != VAPI_OK)
+		return 0;
+	rc = vpp_sdk_wait(&c.call);
+	if (rc != 0 || !c.found_id)
+		return 0;
+
+	if (out_idx)
+		*out_idx = c.found_sw_if_index;
+	return 1;
+}
+
 /* ---------------------------------------------------------------- 公共 API */
 
 /*
@@ -278,6 +314,44 @@ int vpp_sdk_bond_create(const char *name, uint8_t mode, uint8_t lb,
 		return VPP_SDK_ERR;
 	}
 	rc = vpp_sdk_wait(&call);
+	if (rc == VPP_ERR_INSTANCE_IN_USE && id != VPP_SDK_BOND_ID_AUTO) {
+		/*
+		 * VPP 里同 id 的 bond 已存在（如进程重启/影子表丢失，
+		 * 或上次客户端遗留）：从 VPP 反查该 id 的 bond 并补影子表，
+		 * 按幂等成功返回其 sw_if_index。
+		 */
+		uint32_t exist_idx = 0;
+
+		if (bond_lookup_id_from_vpp_locked(id, &exist_idx) &&
+		    exist_idx) {
+			struct vpp_sdk_bond_info real;
+			struct vpp_sdk_bond_shadow *ge;
+
+			ge = vpp_bond_shadow_find_idx(exist_idx);
+			if (!ge)
+				ge = vpp_bond_shadow_alloc();
+			if (ge) {
+				memset(&real, 0, sizeof(real));
+				if (bond_get_info_locked(exist_idx, &real) == 0) {
+					ge->id = real.id;
+					snprintf(ge->name, sizeof(ge->name),
+						 "%s", real.name);
+					ge->mode = real.mode;
+					ge->lb = real.lb;
+				} else {
+					ge->id = id;
+					ge->mode = mode;
+					ge->lb = lb;
+				}
+				ge->sw_if_index = exist_idx;
+			}
+			if (sw_if_index)
+				*sw_if_index = exist_idx;
+			vpp_sdk_clear_error();
+			vpp_sdk_unlock();
+			return 0;
+		}
+	}
 	if (rc != 0) {
 		if (rc != VPP_SDK_ERR)
 			vpp_sdk_set_error("bond_create2: retval %d", rc);
@@ -379,6 +453,10 @@ struct bond_dump_ctx {
 	uint32_t match_sw_if_index;
 	bool found;			/* one 模式下是否找到 */
 	bool stop;
+	/* 按 bond id 查找（bond_lookup_id_from_vpp_locked 用）。 */
+	uint32_t match_id;
+	bool found_id;
+	uint32_t found_sw_if_index;
 };
 
 /*
@@ -428,6 +506,15 @@ static vapi_error_e bond_details_cb(
 		memcpy(info.name, reply->interface_name,
 		       sizeof(info.name) - 1);
 
+		if (c->match_id) {
+			/* 按 bond id 查找：命中即记录 sw_if_index 并停止遍历。 */
+			if (info.id == c->match_id) {
+				c->found_id = true;
+				c->found_sw_if_index = info.sw_if_index;
+				c->stop = true;
+			}
+			return VAPI_OK;
+		}
 		if (c->one) {
 			/*
 			 * 单对象查询：只取 sw_if_index 匹配的一条；

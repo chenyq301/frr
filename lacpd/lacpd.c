@@ -332,8 +332,8 @@ void lacpd_port_delete(struct lacpd_port *port)
 
 	lacpd_port_close_socket(port);
 	if (port->group) {
-		if (port->group->static_mode)
-			(void)lacpd_bond_release(port->name);
+		/* 数据面归 zebra：if (port->group->static_mode)
+		 *	(void)lacpd_bond_release(port->name); */
 		lacp_member_del(port->group, port);
 		port->group->changed = true;
 		port->group = NULL;
@@ -370,8 +370,8 @@ static void lacpd_port_remove_from_group(struct lacpd_port *port)
 
 	lacp_member_del(port->group, port);
 	port->group->changed = true;
-	if (port->group->static_mode)
-		(void)lacpd_bond_release(port->name);
+	/* 数据面归 zebra：if (port->group->static_mode)
+	 *	(void)lacpd_bond_release(port->name); */
 	port->group = NULL;
 }
 
@@ -385,7 +385,7 @@ bool lacpd_port_join(struct lacpd_port *port, uint16_t group_id,
 	if (!port)
 		return false;
 
-	snprintf(name, sizeof(name), "Po%u", group_id);
+	snprintf(name, sizeof(name), "agg%u", group_id);
 	group = lacpd_group_find(name);
 	if (group) {
 		if (group->static_mode != is_static) {
@@ -428,7 +428,7 @@ void lacpd_port_leave(struct lacpd_port *port)
 		return;
 
 	lacpd_port_remove_from_group(port);
-	(void)lacpd_bond_member_up(port->name);
+	/* 数据面归 zebra：(void)lacpd_bond_member_up(port->name); */
 	port->aggregator[0] = '\0';
 	port->group_id = 0;
 	port->rejected = false;
@@ -501,10 +501,12 @@ void lacpd_port_apply(struct lacpd_port *port)
 	if (member)
 		member->group->changed = true;
 
-	if (is_static) {
-		if (port->carrier_up)
-			(void)lacpd_bond_enslave(group->name, port->name);
-	} else if (port->ifindex && port->fd < 0) {
+	/* 数据面归 zebra：静态组成员不在这里 enslav。
+	 * if (is_static) {
+	 *	if (port->carrier_up)
+	 *		(void)lacpd_bond_enslave(group->name, port->name);
+	 * } else */
+	if (!is_static && port->ifindex && port->fd < 0) {
 		lacpd_port_open_socket(port);
 	}
 }
@@ -846,15 +848,9 @@ static void lacpd_port_refresh(struct lacpd_port *port)
 	member = lacpd_port_member(port);
 	if (member && member->carrier_up != carrier) {
 		lacp_member_carrier_changed(member, carrier);
-		/* Keep the kernel bond membership in sync for static
-		 * groups, but only on carrier transitions. */
-		if (port->mode == LACPD_LAG_STATIC && port->group) {
-			if (carrier)
-				(void)lacpd_bond_enslave(port->group->name,
-							 port->name);
-			else
-				(void)lacpd_bond_release(port->name);
-		}
+		/* 数据面归 zebra：静态组 carrier 变化不再同步内核 bond。
+		 * if (port->mode == LACPD_LAG_STATIC && port->group) { ... }
+		 */
 	}
 	port->carrier_up = carrier;
 
@@ -968,13 +964,18 @@ struct lacp_group *lacpd_group_get(const char *name,
 	group->next = lacpd_groups;
 	lacpd_groups = group;
 
-	if (is_static) {
-		if (lacpd_bond_create(name) < 0)
-			zlog_warn("lacpd: cannot create Linux bond %s", name);
-	} else if (lacpd_tap_create(group) < 0) {
-		zlog_warn("lacpd: aggregator %s has no userspace dataplane",
-			  name);
-	}
+	/*
+	 * agg 端口（agg<N>）与数据面由 zebra 的 channel-group 配置创建/管理，
+	 * lacpd 不再创建 TAP/Linux bond；这里仅保留协议组对象。
+	 */
+	/* if (is_static) {
+	 *	if (lacpd_bond_create(name) < 0)
+	 *		zlog_warn("lacpd: cannot create Linux bond %s", name);
+	 * } else if (lacpd_tap_create(group) < 0) {
+	 *	zlog_warn("lacpd: aggregator %s has no userspace dataplane",
+	 *		  name);
+	 * }
+	 */
 
 	zlog_info("lacpd: created %s aggregator %s system-id %02x:%02x:%02x:%02x:%02x:%02x",
 		  is_static ? "static" : "LACP", name, sys_id[0], sys_id[1],
@@ -993,10 +994,12 @@ void lacpd_group_put(struct lacp_group *group)
 	while (*prev) {
 		if (*prev == group) {
 			*prev = group->next;
-			if (group->static_mode)
-				(void)lacpd_bond_destroy(group->name);
-			else
-				lacpd_tap_destroy(group);
+			/* agg 端口由 zebra 管理，lacpd 不销毁。
+			 * if (group->static_mode)
+			 *	(void)lacpd_bond_destroy(group->name);
+			 * else
+			 *	lacpd_tap_destroy(group);
+			 */
 			lacp_group_free(group);
 			return;
 		}
@@ -1073,8 +1076,8 @@ static void lacpd_send_group_msg(struct lacp_group *group, uint8_t op)
 		stream_putw(s, ntohs(member->partner.key));
 	}
 
-	if (group->static_mode)
-		(void)lacpd_bond_set_up(group->name, group->up);
+	/* 数据面归 zebra：if (group->static_mode)
+	 *	(void)lacpd_bond_set_up(group->name, group->up); */
 
 	stream_putw_at(s, 0, stream_get_endp(s));
 	(void)zclient_send_message(lacpd_zclient);
@@ -1314,7 +1317,80 @@ static int lacpd_packet_rx(ZAPI_CALLBACK_ARGS)
 	return 0;
 }
 
+/*
+ * zebra -> lacpd：channel-group 配置（ZEBRA_LACP_CFG）。
+ *
+ * zebra 拥有 channel-group 配置与 agg 端口的创建/删除；lacpd 只据此
+ * 更新 LACP 协议状态（把成员加入/移出协议组、开/关成员口 LACP socket），
+ * 然后按协议状态机上报 selected（ZEBRA_LACP_UPDATE）。本函数不创建/
+ * 删除任何接口。
+ * 消息体：op(u8: 0=set 1=del) + mode(u8: 0 on/1 active/2 passive)
+ *        + glen(u16) + group + mlen(u16) + member。
+ */
+static int zread_lacp_cfg(ZAPI_CALLBACK_ARGS)
+{
+	struct stream *s = zclient->ibuf;
+	char group[IFNAMSIZ];
+	char member[IFNAMSIZ];
+	uint8_t op, mode;
+	uint16_t glen, mlen;
+	unsigned int gid;
+	struct lacpd_port *port;
+
+	(void)cmd;
+	(void)length;
+	(void)vrf_id;
+
+	memset(group, 0, sizeof(group));
+	memset(member, 0, sizeof(member));
+
+	STREAM_GETC(s, op);
+	STREAM_GETC(s, mode);
+	STREAM_GETW(s, glen);
+	if (!glen || glen >= sizeof(group))
+		goto stream_failure;
+	STREAM_GET(group, s, glen);
+	STREAM_GETW(s, mlen);
+	if (!mlen || mlen >= sizeof(member))
+		goto stream_failure;
+	STREAM_GET(member, s, mlen);
+
+	/* 聚合口名只允许 agg<N>，N 即 channel-group 号。 */
+	if (strncmp(group, "agg", 3) != 0 || !group[3] || mode > 2) {
+		zlog_warn("lacpd: bad channel-group cfg group=%s mode=%u",
+			  group, mode);
+		return 0;
+	}
+	gid = (unsigned int)strtoul(group + 3, NULL, 10);
+	if (gid == 0 || gid > 4096) {
+		zlog_warn("lacpd: bad channel-group id in %s", group);
+		return 0;
+	}
+
+	port = lacpd_port_get(member);
+	if (!port)
+		return 0;
+
+	if (op == 0) {
+		enum lacpd_lag_mode lm = mode == 0   ? LACPD_LAG_STATIC
+					 : mode == 2 ? LACPD_LAG_PASSIVE
+						     : LACPD_LAG_ACTIVE;
+
+		if (!lacpd_port_join(port, (uint16_t)gid, lm))
+			zlog_err("lacpd: cannot join %s to %s", member, group);
+	} else {
+		if (port->aggregator[0] && !strcmp(port->aggregator, group))
+			lacpd_port_leave(port);
+	}
+	return 0;
+
+stream_failure:
+	zlog_warn("lacpd: malformed LACP cfg message");
+	return -1;
+}
+
 static zclient_handler *const lacpd_handlers[] = {
+	[ZEBRA_LACP_CFG] = zread_lacp_cfg,
 	[ZEBRA_LAG_REJECT] = zread_lag_reject,
 	[ZEBRA_PACKET_RX] = lacpd_packet_rx,
 };
@@ -1371,10 +1447,9 @@ int lacpd_config_write(struct vty *vty)
 		if (port->port_priority != 32768)
 			vty_out(vty, " lacp port-priority %u\n",
 				port->port_priority);
-		/* channel-group must be last so the config replay applies the
-		 * member's L2/L3 configuration before locking the port. */
-		vty_out(vty, " channel-group %u mode %s\n",
-			port->group_id, lacpd_mode_name(port->mode));
+		/* channel-group 配置归 zebra（NB 配置输出），lacpd 不重复输出。
+		 * vty_out(vty, " channel-group %u mode %s\n",
+		 *	port->group_id, lacpd_mode_name(port->mode)); */
 		vty_endframe(vty, "exit\n!\n");
 		lines += 4;
 	}

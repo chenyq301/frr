@@ -63,6 +63,13 @@ struct hsl_lag_group {
 	uint8_t tid;                 /* SDK linkagg tid */
 	uint8_t port_index;          /* HSAI LAG port index */
 	uint32_t gport;              /* HSAI LAG gport (logic_port) */
+	/*
+	 * 聚合口（aggN）在 zebra 侧的接口索引。
+	 * FRR 的 agg 端口是 zebra 创建的伪接口（无 Linux ifindex），zebra 给它
+	 * 分配一个合成 ifindex 并登记在这里，供 hsl_vlan_port_apply 识别
+	 * （aggregate 口的 switchport 需要按 gport 下发）。
+	 */
+	uint32_t ifindex;
 	uint8_t mode;                /* hsl_lag_mode */
 	uint8_t hash;                /* hsl_lag_hash */
 	uint16_t max_members;
@@ -80,6 +87,12 @@ struct hsl_lag_port_map {
 	uint32_t port_index;
 	uint32_t gport;
 };
+
+/*
+ * 聚合口命名校验：只允许 agg<N>（N=1..4096，无前导 0）。
+ * 名字由 lacpd 按 channel-group 号生成（agg%u），不允许别名。
+ */
+bool hsl_lag_name_valid(const char *name);
 
 void hsl_lag_init(void);
 void hsl_lag_fini(void);
@@ -102,6 +115,10 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 int hsl_lag_group_delete(uint32_t lag_id);
 struct hsl_lag_group *hsl_lag_group_find(const char *name);
 struct hsl_lag_group *hsl_lag_group_lookup(uint32_t lag_id);
+
+/* 聚合口接口索引（zebra 合成 ifindex）登记 / 反查。 */
+int hsl_lag_group_set_ifindex(const char *name, uint32_t ifindex);
+struct hsl_lag_group *hsl_lag_group_by_ifindex(uint32_t ifindex);
 
 /* Group properties. */
 int hsl_lag_set_hash(uint32_t lag_id, uint8_t hash);

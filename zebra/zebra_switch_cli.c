@@ -738,6 +738,73 @@ void zebra_switch_cli_show_allow_vlan(struct vty *vty,
 }
 
 
+/*
+ * CLI：channel-group（zebra 层，走 NB；配置经 mgmtd 前端 -> NB -> zebra 后端
+ * 的 lib_interface_zebra_lag_* 回调）。
+ */
+
+DEFPY_YANG(zebra_lag_channel_group, zebra_lag_channel_group_cmd,
+      "channel-group (1-4096)$id mode <on|active|passive>$mode",
+      "EtherChannel channel group\n"
+      "Channel group number\n"
+      "EtherChannel mode\n"
+      "Static (no negotiation)\n"
+      "LACP active\n"
+      "LACP passive\n")
+{
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/lag", NB_OP_CREATE,
+			      NULL);
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/lag/group-id",
+			      NB_OP_MODIFY, id_str);
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/lag/mode",
+			      NB_OP_MODIFY, mode);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_zebra_lag_channel_group, no_zebra_lag_channel_group_cmd,
+      "no channel-group",
+      NO_STR
+      "EtherChannel channel group\n")
+{
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/lag", NB_OP_DESTROY,
+			      NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+
+/*
+ * channel-group CLI 配置输出（/frr-interface:lib/interface/frr-zebra:zebra/lag）。
+ *
+ * 本函数编译进 libmgmt_be_nb.so（mgmtd 前端）和 zebra 进程，
+ * 必须放在此文件（mgmtd/subdir.am 的 libmgmt_be_nb 源码列表里），
+ * 不能放在 zebra_lacp.c 中（否则 mgmtd 加载时找不到符号）。
+ * group-id 叶子输出 " channel-group <id> mode <on|active|passive>"。
+ */
+/*
+ * channel-group CLI 配置输出（/frr-interface:lib/interface/frr-zebra:zebra/lag）。
+ *
+ * 本函数编译进 libmgmt_be_nb.so（mgmtd 前端）和 zebra 进程，
+ * 必须放在此文件（mgmtd/subdir.am 的 libmgmt_be_nb 源码列表里），
+ * 不能放在 zebra_lacp.c 中（否则 mgmtd 加载时找不到符号）。
+ * cli_show 挂在 group-id 叶子上（dnode 即 group-id），mode 从兄弟叶子
+ * 取规范值（枚举叶子用 yang_dnode_get_enum），输出
+ * " channel-group <id> mode <on|active|passive>"。
+ */
+void zebra_lag_cli_show(struct vty *vty, const struct lyd_node *dnode,
+			bool hidden)
+{
+	uint16_t gid = yang_dnode_get_uint16(dnode, NULL);
+	const char *mname = "active";
+	const struct lyd_node *mdnode;
+
+	(void)hidden;
+	mdnode = yang_dnode_get(dnode, "../mode");
+	if (mdnode)
+		mname = yang_dnode_get_string(mdnode, NULL);
+	vty_out(vty, " channel-group %u mode %s\n", (unsigned)gid, mname);
+}
+
 void zebra_switch_cli_init(void)
 {
 	install_element(CONFIG_NODE, &switch_vlan_add_cmd);
@@ -759,6 +826,10 @@ void zebra_switch_cli_init(void)
 	install_element(CONFIG_NODE, &no_mac_address_table_aging_time_cmd);
 	install_element(CONFIG_NODE, &mac_address_table_static_cmd);
 	install_element(CONFIG_NODE, &no_mac_address_table_static_cmd);
+
+	install_element(INTERFACE_NODE, &zebra_lag_channel_group_cmd);
+	install_element(INTERFACE_NODE, &no_zebra_lag_channel_group_cmd);
+
 
 
 }

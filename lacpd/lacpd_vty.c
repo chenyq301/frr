@@ -145,7 +145,7 @@ static struct lacp_group *lacpd_group_lookup_id(unsigned int id)
 {
 	char name[IFNAMSIZ];
 
-	snprintf(name, sizeof(name), "Po%u", id);
+	snprintf(name, sizeof(name), "agg%u", id);
 	return lacpd_group_find(name);
 }
 
@@ -199,7 +199,7 @@ DEFPY(channel_group, channel_group_cmd,
 		lm = LACPD_LAG_PASSIVE;
 
 	if (!lacpd_port_join(port, id, lm)) {
-		vty_out(vty, "%% Cannot add %s to Po%u: %s\n", port->name, (unsigned)id,
+		vty_out(vty, "%% Cannot add %s to agg%u: %s\n", port->name, (unsigned)id,
 			port->reject_reason[0] ? port->reject_reason :
 						 "mode mismatch");
 		return CMD_WARNING;
@@ -571,8 +571,14 @@ void lacpd_vty_init(void)
 {
 	install_element(CONFIG_NODE, &lacp_system_priority_cmd);
 
-	install_element(INTERFACE_NODE, &channel_group_cmd);
-	install_element(INTERFACE_NODE, &no_channel_group_cmd);
+	/*
+	 * channel-group 配置已移交 zebra（zebra 拥有 channel-group 配置与
+	 * agg 端口，经 ZEBRA_LACP_CFG 通知 lacpd 维护 LACP 协议状态）；
+	 * lacpd 不再安装同名 CLI，避免与 zebra 冲突。命令定义保留不删，
+	 * 仅取消安装（开源代码最小改动）。
+	 */
+	/* install_element(INTERFACE_NODE, &channel_group_cmd); */
+	/* install_element(INTERFACE_NODE, &no_channel_group_cmd); */
 	install_element(INTERFACE_NODE, &channel_protocol_cmd);
 	install_element(INTERFACE_NODE, &lacp_port_priority_cmd);
 	install_element(INTERFACE_NODE, &lacp_rate_cmd);

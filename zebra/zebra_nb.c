@@ -13,6 +13,7 @@
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_switch_laguard_nb.h"
+#include "zebra/zebra_lacp.h"
 
 const char *features[] = {
 #if HAVE_BFDD == 0
@@ -1646,6 +1647,27 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.cbs = {
 				.create = lib_interface_zebra_switchport_trunk_allow_vlan_create,
 				.destroy = lib_interface_zebra_switchport_trunk_allow_vlan_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/lag",
+			.cbs = {
+				.create = lib_interface_zebra_lag_create,
+				.destroy = lib_interface_zebra_lag_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/lag/group-id",
+			.cbs = {
+				.modify = lib_interface_zebra_lag_group_id_modify,
+				.destroy = lib_interface_zebra_lag_group_id_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/lag/mode",
+			.cbs = {
+				.modify = lib_interface_zebra_lag_mode_modify,
+				.destroy = lib_interface_zebra_lag_mode_destroy,
 			}
 		},
 		{

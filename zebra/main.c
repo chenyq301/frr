@@ -514,7 +514,6 @@ int main(int argc, char **argv)
 	 * 这里补上默认初始化（含 interface <name> 命令与默认视图中断）。
 	 */
 	if_cmd_init_default();
-	zebra_switch_cli_init();
 	zebra_debug_init();
 
 	/* Open Zebra API server socket */

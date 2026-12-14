@@ -245,6 +245,13 @@ typedef enum {
 	ZEBRA_LLDP_REGISTER,
 	ZEBRA_LLDP_PORT,
 	ZEBRA_LAG_REJECT,
+	/*
+	 * zebra -> lacpd：channel-group 配置（zebra 拥有 agg 端口与配置；
+	 * lacpd 只据此维护 LACP 协议状态/成员 selected，不创建/删除 agg 端口）。
+	 * 消息体：op(u8: 0=set 1=del) + mode(u8: 0 on/1 active/2 passive)
+	 *        + group_len(u16) + group + member_len(u16) + member。
+	 */
+	ZEBRA_LACP_CFG,
 	ZEBRA_DOT1X_PORT_STATE,
 	ZEBRA_DOT1X_SESSION,
 	ZEBRA_DOT1X_VLAN,

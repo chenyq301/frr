@@ -68,10 +68,10 @@ int main(void)
 	printf("INFO to-h1 ifindex=%u to-h2 ifindex=%u\n", if1, if2);
 
 	/* L2 STATIC 组 */
-	CHECK(hsl_lag_group_create("Po1", HSL_LAG_MODE_STATIC,
+	CHECK(hsl_lag_group_create("agg1", HSL_LAG_MODE_STATIC,
 				   HSL_LAG_HASH_SRC_DST_IP, 0,
 				   &lag_id) == HSL_OK,
-	      "L2 group create Po1");
+	      "L2 group create agg1");
 	g = hsl_lag_group_lookup(lag_id);
 	CHECK(g && g->gport != 0, "L2.1 gport(bond sw_if_index)=%u",
 	      g ? g->gport : 0);
@@ -132,10 +132,10 @@ int main(void)
 	CHECK(hsl_lag_group_lookup(lag_id) == NULL, "L7.1 group removed");
 
 	/* L8 LACP 模式 */
-	CHECK(hsl_lag_group_create("Po2", HSL_LAG_MODE_LACP,
+	CHECK(hsl_lag_group_create("agg2", HSL_LAG_MODE_LACP,
 				   HSL_LAG_HASH_SRC_DST_IP, 0,
 				   &lag_id2) == HSL_OK,
-	      "L8 LACP group create Po2");
+	      "L8 LACP group create agg2");
 	g = hsl_lag_group_lookup(lag_id2);
 	CHECK(g && g->gport != 0, "L8.1 LACP gport=%u", g ? g->gport : 0);
 	if (g) {
