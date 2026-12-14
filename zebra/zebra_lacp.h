@@ -49,6 +49,8 @@ struct zebra_lacp_group {
 	uint8_t mode; /* 0=static, 1=LACP active, 2=LACP passive */
 	bool created;
 	bool up;
+	/* 内核 bond（aggN <-> Linux bond）是否已创建成功。 */
+	bool kernel_bond;
 	struct zebra_lacp_member *members;
 };
 
@@ -82,6 +84,9 @@ struct zebra_lacp_msg {
 };
 
 void zebra_lacp_init(void);
+/* 内核 bond（aggN）dplane 结果回调（interface.c zebra_if_dplane_result 调用）。 */
+struct zebra_dplane_ctx;
+void zebra_lag_dplane_result(struct zebra_dplane_ctx *ctx);
 /*
  * channel-group 配置（zebra 拥有 agg 端口与配置；lacpd 只维护 LACP 状态）：
  *   set   : 创建/复用 agg<N> 端口，建 HSL LAG 组、加成员，并通知 lacpd；

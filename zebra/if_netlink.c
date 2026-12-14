@@ -25,6 +25,7 @@
 #include <linux/if_tunnel.h>
 #include <net/if_arp.h>
 #include <linux/sockios.h>
+#include <sys/ioctl.h>
 #include <linux/ethtool.h>
 
 #include "linklist.h"
@@ -947,6 +948,55 @@ int kernel_interface_set_master(struct interface *master,
 		struct ifinfomsg ifa;
 		char buf[NL_PKT_BUF_SIZE];
 	} req;
+	int ret;
+	bool saved_up = false;
+	uint64_t saved_flags = slave->flags;
+
+	/*
+	 * 内核要求： enslave 到 bond 时 slave 必须先 down（否则
+	 * RTM_SETLINK 返回 ENODEV "Device can not be enslaved while up"）。
+	 * 这里在 enslave 前先发一次 RTM_SETLINK 清 IFF_UP， enslave 后再
+	 * 恢复原有的 UP 状态（按内核实际 flags 判断，zebra 的 ifp->flags
+	 * 可能因之前的 keepalive/同步滞后而不准）；detach（master 为空）
+	 * 不改 UP。
+	 *
+	 * 注意：bond enslave 时内核会把 slave 的 carrier 置 down（以及
+	 * IFF_RUNNING/LOWER_UP 清掉）—— enslave 后必须显式 RTM_SETLINK
+	 * 恢复 IFF_UP，否则成员口一直 DOWN，LACP 无法收包。
+	 */
+#ifdef HAVE_NETLINK
+	{
+		struct ifreq ifr;
+		int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+		if (s >= 0) {
+			memset(&ifr, 0, sizeof(ifr));
+			snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s",
+				 slave->name);
+			if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0)
+				saved_flags = (uint64_t)(unsigned short)
+					ifr.ifr_flags;
+			close(s);
+		}
+	}
+#endif
+	saved_up = (saved_flags & IFF_UP) != 0;
+	if (master) {
+		/*
+		 * 与 slave 的 zebra flags 无关：内核实际可能仍为 UP（例如
+		 * 之前 enslave 失败残留/状态未同步），统一先清 IFF_UP。
+		 */
+		memset(&req, 0, sizeof(req));
+		req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+		req.n.nlmsg_flags = NLM_F_REQUEST;
+		req.n.nlmsg_type = RTM_SETLINK;
+		req.n.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
+		req.ifa.ifi_index = slave->ifindex;
+		req.ifa.ifi_flags = (unsigned short)0;
+		req.ifa.ifi_change = IFF_UP;
+		(void)netlink_talk(netlink_talk_filter, &req.n,
+				   &zns->netlink_cmd, zns, false, NULL, NULL);
+	}
 
 	memset(&req, 0, sizeof(req));
 
@@ -957,7 +1007,12 @@ int kernel_interface_set_master(struct interface *master,
 
 	req.ifa.ifi_index = slave->ifindex;
 
-	if (!nl_attr_put32(&req.n, sizeof(req), IFLA_MASTER, master->ifindex)) {
+	/*
+	 * master 为空表示 detach（IFLA_MASTER=0）：用于 agg 内核 bond 的
+	 * 成员随 lacpd selected 变化移出（与 VPP 成员集合一致）。
+	 */
+	if (!nl_attr_put32(&req.n, sizeof(req), IFLA_MASTER,
+			   master ? master->ifindex : 0)) {
 		zlog_err("%s: failed to encode IFLA_MASTER nl attribute", __func__);
 		return -1;
 	}
@@ -966,7 +1021,25 @@ int kernel_interface_set_master(struct interface *master,
 		return -1;
 	}
 
-	return netlink_talk(netlink_talk_filter, &req.n, &zns->netlink_cmd, zns, false, NULL, NULL);
+	ret = netlink_talk(netlink_talk_filter, &req.n, &zns->netlink_cmd,
+			   zns, false, NULL, NULL);
+
+	/* 恢复 enslave 前的 UP 状态（无论 enslave 成功与否都尝试恢复）。 */
+	if (master && saved_up) {
+		memset(&req, 0, sizeof(req));
+		req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+		req.n.nlmsg_flags = NLM_F_REQUEST;
+		req.n.nlmsg_type = RTM_SETLINK;
+		req.n.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
+		req.ifa.ifi_index = slave->ifindex;
+		req.ifa.ifi_flags = (unsigned short)(saved_flags |
+						     IFF_UP);
+		req.ifa.ifi_change = IFF_UP;
+		(void)netlink_talk(netlink_talk_filter, &req.n,
+				   &zns->netlink_cmd, zns, false, NULL, NULL);
+	}
+
+	return ret;
 }
 
 /* Interface address modification. */
@@ -1072,6 +1145,92 @@ static ssize_t netlink_intf_msg_encoder(struct zebra_dplane_ctx *ctx, void *buf,
 	}
 
 	return netlink_intf_msg_encode(cmd, ctx, buf, buflen);
+}
+
+#ifndef BOND_MODE_XOR
+#define BOND_MODE_XOR 2
+#endif
+
+/*
+ * 内核 bond 设备（aggN <-> Linux bond）消息编码。
+ *
+ * VPP 数据面的聚合口是 BondEthernetN（无 Linux netdev）；zebra 的 aggN
+ * 需要在内核有一个同名 bond 设备同步给内核协议栈/协议模块：
+ *   DPLANE_OP_BOND_CREATE : RTM_NEWLINK，IFLA_IFNAME=aggN，
+ *       IFLA_LINKINFO{IFLA_INFO_KIND="bond",
+ *                     IFLA_INFO_DATA{IFLA_BOND_MODE=BOND_MODE_XOR(2),
+ *                                    IFLA_BOND_MIIMON=0}}；
+ *   DPLANE_OP_BOND_DELETE : RTM_DELLINK，按 IFLA_IFNAME=aggN 删除。
+ * 注意：
+ *   - 模式固定 XOR（不要 802.3ad：内核会发 LACPDU 抢 lacpd 协议）；
+ *   - 内核无 bonding 模块时 RTM_NEWLINK 失败（-EOPNOTSUPP），由上层只告警；
+ *   - 创建使用 NLM_F_CREATE|NLM_F_EXCL，同名设备已存在时失败由上层决定复用/清理。
+ */
+static ssize_t netlink_bond_set_msg_encoder(struct zebra_dplane_ctx *ctx,
+					    void *buf, size_t buflen)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ifinfomsg ifi;
+		char buf[];
+	} *req = buf;
+	const char *ifname = dplane_ctx_get_ifname(ctx);
+	struct rtattr *rta_info, *rta_data;
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+	uint32_t mtu = dplane_ctx_get_bond_mtu(ctx);
+
+	if (buflen < sizeof(*req) || !ifname || !ifname[0])
+		return 0;
+	memset(req, 0, sizeof(*req));
+
+	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req->n.nlmsg_flags = NLM_F_REQUEST;
+	if (op == DPLANE_OP_BOND_CREATE)
+		req->n.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+	req->n.nlmsg_type =
+		op == DPLANE_OP_BOND_DELETE ? RTM_DELLINK : RTM_NEWLINK;
+	req->ifi.ifi_family = AF_UNSPEC;
+	req->ifi.ifi_change = 0xFFFFFFFF;
+	if (op == DPLANE_OP_BOND_DELETE)
+		req->ifi.ifi_index = dplane_ctx_get_ifindex(ctx);
+
+	if (!nl_attr_put(&req->n, buflen, IFLA_IFNAME, ifname,
+			 strlen(ifname) + 1))
+		return 0;
+
+	if (op == DPLANE_OP_BOND_DELETE)
+		return NLMSG_ALIGN(req->n.nlmsg_len);
+
+	if (mtu && !nl_attr_put32(&req->n, buflen, IFLA_MTU, mtu))
+		return 0;
+
+	rta_info = nl_attr_nest(&req->n, buflen, IFLA_LINKINFO);
+	if (!rta_info)
+		return 0;
+	if (!nl_attr_put(&req->n, buflen, IFLA_INFO_KIND, "bond", 5))
+		return 0;
+	rta_data = nl_attr_nest(&req->n, buflen, IFLA_INFO_DATA);
+	if (!rta_data)
+		return 0;
+	/* 固定 XOR 模式、关闭内核 miimon（链路状态由 lacpd/zebra 驱动）。 */
+	if (!nl_attr_put32(&req->n, buflen, IFLA_BOND_MODE, BOND_MODE_XOR))
+		return 0;
+	if (!nl_attr_put32(&req->n, buflen, IFLA_BOND_MIIMON, 0))
+		return 0;
+	nl_attr_nest_end(&req->n, rta_data);
+	nl_attr_nest_end(&req->n, rta_info);
+
+	return NLMSG_ALIGN(req->n.nlmsg_len);
+}
+
+enum netlink_msg_status
+netlink_put_bond_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
+{
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+
+	assert(op == DPLANE_OP_BOND_CREATE || op == DPLANE_OP_BOND_DELETE);
+	return netlink_batch_add_msg(bth, ctx, netlink_bond_set_msg_encoder,
+				     false);
 }
 
 enum netlink_msg_status

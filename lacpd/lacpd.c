@@ -76,6 +76,7 @@ void lacpd_caps_lower(void)
 }
 
 static void lacpd_port_refresh(struct lacpd_port *port);
+static bool lacpd_enslave_guard_hit(const char *name);
 static void lacpd_port_close_socket(struct lacpd_port *port);
 static void lacpd_port_open_socket(struct lacpd_port *port);
 static void lacpd_send_pdu(void *aux, const void *pdu, size_t len);
@@ -639,6 +640,10 @@ static void lacpd_port_read(struct event *event)
 				break;
 			if (errno == EINTR)
 				continue;
+			/* 成员口被内核 bond 临时 down（enslave 流程）时会返回
+			 * ENETDOWN，不是错误，下一轮轮询继续读即可。 */
+			if (errno == ENETDOWN)
+				break;
 			zlog_warn("lacpd: recvfrom(%s) failed: %s", port->name,
 				  strerror(errno));
 			break;
@@ -846,7 +851,8 @@ static void lacpd_port_refresh(struct lacpd_port *port)
 	if (!carrier && ifp)
 		carrier = if_is_operative(ifp);
 	member = lacpd_port_member(port);
-	if (member && member->carrier_up != carrier) {
+	if (member && !lacpd_enslave_guard_hit(port->name) &&
+	    member->carrier_up != carrier) {
 		lacp_member_carrier_changed(member, carrier);
 		/* 数据面归 zebra：静态组 carrier 变化不再同步内核 bond。
 		 * if (port->mode == LACPD_LAG_STATIC && port->group) { ... }
@@ -872,6 +878,82 @@ static int lacpd_ifp_real(struct interface *ifp)
 	return 0;
 }
 
+/*
+ * 成员口因内核 bond enslave 短暂 DOWN/UP 时的防抖：
+ *
+ * 内核要求 enslave 到 bond 前成员口先 down（"Device can not be enslaved
+ * while up"），zebra 在 enslave 成员到内核 aggN bond 时会先把成员口
+ * 临时 down、enslave 后再恢复 up，这会给 lacpd 发一对 ZEBRA_INTERFACE_DOWN
+ * /UP 事件。若直接当作 carrier 丢失，LACP 会被打回 EXPIRED，selected
+ * 抖动 → 内核/VPP 成员又被移出，形成死循环。
+ *
+ * 这里记录 zebra 通知的"内核 bond 成员同步中"接口（时间窗内忽略其
+ * DOWN/UP 事件，kernel carrier 仍由 sysfs 在定时刷新里判断）。
+ */
+#define LACPD_MAX_PORTS_ENSLAVE_GUARD 16
+struct lacpd_enslave_guard {
+	char name[IFNAMSIZ];
+	uint64_t until;
+};
+static struct lacpd_enslave_guard
+	lacpd_enslave_guards[LACPD_MAX_PORTS_ENSLAVE_GUARD];
+
+/*
+ * 是否处于 enslave 防抖窗口：每个成员口独立计时（一次 channel-group 可能
+ * 同时 enslave 多个成员口，不能用单个全局字符串，否则后到的口覆盖先到
+ * 的，先到者立刻被 LACP 打回 expired）。
+ */
+static bool lacpd_enslave_guard_hit(const char *name)
+{
+	uint64_t now = lacpd_now_ms();
+	int i;
+
+	if (!name || !name[0])
+		return false;
+	for (i = 0; i < LACPD_MAX_PORTS_ENSLAVE_GUARD; i++) {
+		if (!lacpd_enslave_guards[i].name[0])
+			continue;
+		if (strcmp(lacpd_enslave_guards[i].name, name) != 0)
+			continue;
+		if (now > lacpd_enslave_guards[i].until) {
+			lacpd_enslave_guards[i].name[0] = '\0';
+			return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+/* 设置防抖窗口（name 为空：清除所有；ms=0：清除该口）。 */
+void lacpd_enslave_guard_set(const char *name, uint64_t ms)
+{
+	int i, free_idx = -1;
+
+	if (!name || !name[0]) {
+		memset(lacpd_enslave_guards, 0,
+		       sizeof(lacpd_enslave_guards));
+		return;
+	}
+	for (i = 0; i < LACPD_MAX_PORTS_ENSLAVE_GUARD; i++) {
+		if (lacpd_enslave_guards[i].name[0] &&
+		    strcmp(lacpd_enslave_guards[i].name, name) == 0) {
+			if (!ms) {
+				lacpd_enslave_guards[i].name[0] = '\0';
+				return;
+			}
+			lacpd_enslave_guards[i].until =
+				lacpd_now_ms() + ms;
+			return;
+		}
+		if (!lacpd_enslave_guards[i].name[0] && free_idx < 0)
+			free_idx = i;
+	}
+	if (!ms || free_idx < 0)
+		return;
+	snprintf(lacpd_enslave_guards[free_idx].name, IFNAMSIZ, "%s", name);
+	lacpd_enslave_guards[free_idx].until = lacpd_now_ms() + ms;
+}
+
 static int lacpd_ifp_up(struct interface *ifp)
 {
 	struct lacpd_port *port = lacpd_port_find(ifp->name);
@@ -882,6 +964,10 @@ static int lacpd_ifp_up(struct interface *ifp)
 
 	port->carrier_up = true;
 	member = lacpd_port_member(port);
+	if (lacpd_enslave_guard_hit(ifp->name)) {
+		/* 防抖窗口：忽略内核 bond enslave 造成的 DOWN/UP 抖动。 */
+		return 0;
+	}
 	if (member)
 		lacp_member_carrier_changed(member, true);
 	lacpd_port_refresh(port);
@@ -898,10 +984,43 @@ static int lacpd_ifp_down(struct interface *ifp)
 
 	port->carrier_up = false;
 	member = lacpd_port_member(port);
+	if (lacpd_enslave_guard_hit(ifp->name)) {
+		/* 防抖窗口：不关闭 socket、不把 LACP 打回 expired。 */
+		return 0;
+	}
 	if (member)
 		lacp_member_carrier_changed(member, false);
 	lacpd_port_close_socket(port);
 	return 0;
+}
+
+/*
+ * zebra -> lacpd：成员口即将被内核 bond enslave（内核要求先 down 再
+ * enslave，zebra 会临时 down/up 成员口）。对该接口的 DOWN/UP 事件做
+ * 短时间防抖，避免 LACP selected 抖动；真实 carrier 仍由 lacpd 定时
+ * 刷新（lacpd_port_refresh → sysfs carrier）判断。
+ * 消息体：ifname_len(u16) + ifname。
+ */
+static int zread_lag_member_enslave(ZAPI_CALLBACK_ARGS)
+{
+	struct stream *s = zclient->ibuf;
+	char name[IFNAMSIZ];
+	uint16_t nlen;
+
+	(void)cmd;
+	(void)length;
+	(void)vrf_id;
+	STREAM_GETW(s, nlen);
+	if (!nlen || nlen >= sizeof(name))
+		goto stream_failure;
+	STREAM_GET(name, s, nlen);
+	name[nlen] = '\0';
+	lacpd_enslave_guard_set(name, 3000);
+	zlog_info("lacpd: guard %s for 3000ms (kernel bond enslave)", name);
+	return 0;
+
+stream_failure:
+	return -1;
 }
 
 static int lacpd_ifp_unreal(struct interface *ifp)
@@ -1391,6 +1510,7 @@ stream_failure:
 
 static zclient_handler *const lacpd_handlers[] = {
 	[ZEBRA_LACP_CFG] = zread_lacp_cfg,
+	[ZEBRA_LAG_MEMBER_ENSLAVE] = zread_lag_member_enslave,
 	[ZEBRA_LAG_REJECT] = zread_lag_reject,
 	[ZEBRA_PACKET_RX] = lacpd_packet_rx,
 };

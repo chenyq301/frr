@@ -36,6 +36,7 @@
 #include "zebra/connected.h"
 #include "zebra/debug.h"
 #include "zebra/interface.h"
+#include "zebra/zebra_lacp.h"
 #include "zebra/redistribute.h"
 #include "zebra/rib.h"
 #include "zebra/zebra_hal_route.h"
@@ -5663,6 +5664,10 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_NEIGH_TABLE_UPDATE:
 			case DPLANE_OP_GRE_SET:
 			case DPLANE_OP_SRV6_ENCAP_SRCADDR_SET:
+			case DPLANE_OP_BOND_CREATE:
+			case DPLANE_OP_BOND_DELETE:
+				zebra_lag_dplane_result(ctx);
+				break;
 			case DPLANE_OP_NONE:
 				break;
 			case DPLANE_OP_STARTUP_STAGE:

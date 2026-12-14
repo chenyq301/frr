@@ -234,6 +234,10 @@ enum dplane_op_e {
 	/* EVPN-MH FDB (L2) nexthop update */
 	DPLANE_OP_NH_FDB_INSTALL,
 	DPLANE_OP_NH_FDB_DELETE,
+
+	/* agg 端口对应内核 bond 设备：创建/删除（zebra_lacp 用） */
+	DPLANE_OP_BOND_CREATE,
+	DPLANE_OP_BOND_DELETE,
 };
 
 /* Operational status of Bridge Ports */
@@ -397,6 +401,8 @@ void dplane_ctx_set_errno(struct zebra_dplane_ctx *ctx, int err);
 const char *dplane_res2str(enum zebra_dplane_result res);
 
 enum dplane_op_e dplane_ctx_get_op(const struct zebra_dplane_ctx *ctx);
+/* agg 内核 bond 上下文（DPLANE_OP_BOND_CREATE/DELETE）。 */
+uint32_t dplane_ctx_get_bond_mtu(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_op(struct zebra_dplane_ctx *ctx, enum dplane_op_e op);
 const char *dplane_op2str(enum dplane_op_e op);
 
@@ -1253,6 +1259,18 @@ enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,
 /*
  * Enqueue a GRE set
  */
+/*
+ * agg 端口对应内核 bond 设备（aggN <-> Linux bond netdev）。
+ *
+ * 功能：在内核创建/删除 bond 设备，并与 HSL/VPP 数据面解耦；
+ * 方向：zebra -> dplane -> kernel netlink RTM_NEWLINK/RTM_DELLINK。
+ * 注意：
+ *   - 模式固定 XOR（不启用 802.3ad，避免内核抢 lacpd 的 LACPDU）；
+ *   - 仅用于 agg 端口（名字 agg<N>，由 zebra_lacp.c 调用）。
+ */
+enum zebra_dplane_result dplane_bond_set(const char *ifname, uint8_t group_id,
+					 uint32_t mtu, bool create);
+
 enum zebra_dplane_result
 dplane_gre_set(struct interface *ifp, struct interface *ifp_link,
 	       unsigned int mtu, const struct zebra_l2info_gre *gre_info);

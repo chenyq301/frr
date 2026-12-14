@@ -8,6 +8,9 @@
  */
 
 #include "hsl_lag.h"
+#ifdef HSL_USE_VPP_SDK
+#include "hsai/hsai_agg.h"
+#endif
 
 #include <errno.h>
 
@@ -243,11 +246,41 @@ static int lag_sync_selected(struct hsl_lag_group *g)
 		ports[count++] = (uint8_t)m->port_index;
 	}
 
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：port_index 是 uint8_t 参数接口（板卡合成索引），但
+	 * lab/VPP 下成员的 port_index 通常 = Linux ifindex（可能 >255，
+	 * 如 803/805），(uint8_t) 截断后查不到 gport 导致 replace_ports 0
+	 * 成员。这里直接按成员 gport（VPP sw_if_index）下发。
+	 */
+	{
+		uint32_t gports[HSL_LAG_MAX_MEMBERS];
+		uint16_t gcount = 0;
+
+		for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++) {
+			struct hsl_lag_member *m = &g->members[i];
+
+			if (!m->used || !m->selected || !m->gport)
+				continue;
+			if (gcount >= HSL_LAG_MAX_MEMBERS)
+				return HSL_ERR_NOMEM;
+			gports[gcount++] = m->gport;
+		}
+		if (hsai_agg_group_replace_ports(g->tid, gports, gcount) !=
+		    HSAI_STATUS_OK) {
+			HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+				"LAG %s selected replace failed (%u)", g->name,
+				gcount);
+			return HSL_ERR_SDK;
+		}
+	}
+#else
 	if (hsl_sdk_ctc_lag_replace_ports(g->tid, ports, count) != 0) {
 		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
 			"LAG %s selected replace failed", g->name);
 		return HSL_ERR_SDK;
 	}
+#endif
 
 	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++)
 		if (g->members[i].used)

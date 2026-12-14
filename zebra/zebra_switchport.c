@@ -19,6 +19,7 @@
 #include "zebra/zebra_mirror.h"
 #include "zebra/zebra_switch.h"
 #include "zebra/zebra_lldp.h"
+#include "hsl/hsl_lag.h"
 
 static struct zebra_switchport *
 switchport_of(struct interface *ifp)
@@ -240,8 +241,24 @@ static int switchport_commit(struct interface *ifp,
 
 	ret = zebra_switch_hal_port_apply(ifp, newcfg, op, vlan_id);
 	if (ret) {
-		zebra_switchport_fini(newcfg);
-		return ret;
+		/*
+		 * agg 端口（aggN）尚未被 channel-group/内核 bond 创建时
+		 * （mgmtd 重启 replay 顺序：interface aggN 的 switchport
+		 * 排在 interface to-hX/channel-group 之前；或 agg 内核
+		 * ifindex 尚未就绪），数据面暂不能下发。这里保留 NB 配置、
+		 * 不报错；agg 就绪后由 zebra_lag_sync_if_send() 调
+		 * zebra_switchport_replay() 重放。
+		 */
+		if (hsl_lag_name_valid(ifp->name) &&
+		    (ret == HSL_ERR_INVAL || ret == HSL_ERR_NOTSUP ||
+		     ret == -EINVAL)) {
+			zlog_info("zebra: agg %s not ready for switchport; "
+				  "defer applying (config kept)",
+				  ifp->name);
+		} else {
+			zebra_switchport_fini(newcfg);
+			return ret;
+		}
 	}
 
 	cfg = switchport_of(ifp);
@@ -284,6 +301,10 @@ int zebra_switchport_enable(struct interface *ifp, bool enable)
 
 	if (!cfg)
 		return -ENODEV;
+	/* 防御：agg 等自动创建接口的 switchport 可能未被 zebra_switch_if_init
+	 * 初始化（trunk_allow bitfield 未 inited），就地初始化避免 bf_copy 断言。 */
+	if (!bf_is_inited(cfg->trunk_allow))
+		zebra_switchport_init(cfg);
 	if (switchport_locked(ifp))
 		return -EBUSY;
 
@@ -834,4 +855,31 @@ int lib_interface_zebra_switchport_trunk_allow_vlan_destroy(
 	vlan_id = yang_dnode_get_uint16(args->dnode, "vlan-id");
 	(void)zebra_switchport_set_trunk_allow(ifp, vlan_id, false);
 	return NB_OK;
+}
+
+
+/*
+ * 重放 agg 端口的 switchport 配置到数据面（agg 内核 bond/HSL 组就绪后
+ * 由 zebra_lacp.c 的 zebra_lag_sync_if_send() 调用）。
+ *
+ * 说明：agg 的 switchport 配置在 NB 中已保存（见 switchport_commit 的
+ * 延迟处理）；这里把当前生效配置重新下发到 HSL（agg 口走 gport）：
+ * 先处理 access/trunk 成员关系，再按 cfg 应用。
+ */
+void zebra_switchport_replay(struct interface *ifp)
+{
+	struct zebra_switchport *cfg;
+
+	if (!ifp)
+		return;
+	cfg = switchport_of(ifp);
+	if (!cfg || !cfg->enabled)
+		return;
+	if (!hsl_lag_name_valid(ifp->name))
+		return;
+	zlog_info("zebra: replay switchport on agg %s (enabled=%d mode=%s access=%u)",
+		  ifp->name, cfg->enabled, zebra_switchport_mode_str(cfg->mode),
+		  cfg->access_vlan);
+	(void)switchport_commit(ifp, cfg, ZEBRA_SWITCH_HAL_PORT_ENABLE,
+				cfg->access_vlan);
 }

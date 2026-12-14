@@ -35,6 +35,7 @@ static struct zebra_lacp_group *zebra_lacp_groups;
 
 static void zebra_lag_member_flag(struct interface *ifp, bool member,
 				  const char *group);
+static void zebra_lag_sync_if_send(struct interface *ifp);
 
 static const char *zebra_lacp_op_str(uint8_t op)
 {
@@ -95,6 +96,99 @@ zebra_lacp_member_get(struct zebra_lacp_group *group, const char *name)
 	return member;
 }
 
+/* -------------------------------------------------------------------------
+ * agg 端口对应内核 bond 设备（aggN <-> Linux bond）
+ *
+ * 决策（07 方案）：
+ *   - 内核 bond 模式固定 XOR（不启用 802.3ad，LACP 协议在 lacpd）；
+ *   - 内核成员集合 = lacpd selected 集合（与 VPP BondEthernetN 一致）：
+ *     selected 成员以 IFLA_MASTER 挂到内核 bond，非 selected 成员 detach；
+ *   - 内核无 bonding / 无权限时只告警，不阻断控制面（降级为 06 的伪接口）。
+ * 开关：环境变量 ZEBRA_LAG_KERNEL_BOND=0 关闭（默认开启）。
+ * ------------------------------------------------------------------------- */
+static int zebra_lag_kernel_bond_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		const char *v = getenv("ZEBRA_LAG_KERNEL_BOND");
+
+		cached = (v && !strcmp(v, "0")) ? 0 : 1;
+	}
+	return cached;
+}
+
+/*
+ * 通知 lacpd：成员口即将被内核 bond enslave（zebra 为 enslave 会先
+ * 临时 down 成员口，lacpd 收到该口的 DOWN/UP 事件时做短暂防抖，
+ * 不把 LACP selected 打回 expired）。
+ */
+static void zebra_lag_enslave_notify(const char *member)
+{
+	struct zserv *client = zserv_find_client(ZEBRA_ROUTE_SYSTEM, 0);
+	struct stream *s;
+	uint16_t nlen;
+
+	if (!client || !member)
+		return;
+	s = stream_new(64);
+	zclient_create_header(s, ZEBRA_LAG_MEMBER_ENSLAVE, VRF_DEFAULT);
+	nlen = strlen(member);
+	stream_putw(s, nlen);
+	stream_put(s, member, nlen);
+	stream_putw_at(s, 0, stream_get_endp(s));
+	(void)zserv_send_message(client, s);
+}
+
+/* 把成员口挂到内核 agg bond（master 非空）或 detach（master 为空）。 */
+static void zebra_lag_kernel_member_master(struct zebra_lacp_group *group,
+					   const char *member_name,
+					   ifindex_t m_ifindex, bool enslave)
+{
+	struct interface *agg, *mifp;
+
+	if (!zebra_lag_kernel_bond_enabled())
+		return;
+	agg = if_lookup_by_name(group->name, VRF_DEFAULT);
+	mifp = if_lookup_by_name(member_name, VRF_DEFAULT);
+	if (!mifp)
+		return;
+	if (enslave) {
+		if (!agg || agg->ifindex == IFINDEX_INTERNAL)
+			return;
+		zebra_lag_enslave_notify(member_name);
+		if (kernel_interface_set_master(agg, mifp) != 0)
+			zlog_warn("zebra: cannot enslave %s to kernel bond %s",
+				  member_name, group->name);
+		else
+			zlog_info("zebra: kernel bond %s member %s attached (IFLA_MASTER)",
+				  group->name, member_name);
+	} else {
+		/*
+		 * detach：IFLA_MASTER=0。kernel_interface_set_master() 不支持
+		 * master 为空，这里复用同一 netlink 通道写 master=0。
+		 */
+		if (kernel_interface_set_master(NULL, mifp) != 0)
+			zlog_warn("zebra: cannot detach %s from kernel bond",
+				  member_name);
+		else
+			zlog_info("zebra: kernel bond %s member %s detached",
+				  group->name, member_name);
+	}
+}
+
+/* 当前组的 selected 成员集合是否包含某成员（以 lacpd enabled 为准）。 */
+static bool zebra_lag_member_selected(const struct zebra_lacp_group *group,
+				      const char *name)
+{
+	struct zebra_lacp_member *member;
+
+	for (member = group->members; member; member = member->next)
+		if (!strcmp(member->name, name))
+			return member->enabled;
+	return false;
+}
+
 static void zebra_lacp_member_remove(struct zebra_lacp_group *group,
 				     struct zebra_lacp_member *member)
 {
@@ -105,13 +199,17 @@ static void zebra_lacp_member_remove(struct zebra_lacp_group *group,
 			continue;
 
 		*prev = member->next;
-		if (member->enslaved)
+		if (member->enslaved) {
 			(void)zebra_switch_hal_lag_apply(
 				ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, group->mode,
 				group->name, member->name, member->ifindex,
 				false, member->actor_state,
 				member->partner_state, member->local_sysid,
 				member->remote_sysid);
+			/* 内核 bond 成员同样移出（幂等：非 selected 时本就是 detached）。 */
+			zebra_lag_kernel_member_master(group, member->name,
+						       member->ifindex, false);
+		}
 		zebra_lag_member_flag(
 			if_lookup_by_name(member->name, VRF_DEFAULT), false,
 			NULL);
@@ -130,13 +228,16 @@ static void zebra_lacp_group_delete(struct zebra_lacp_group *group)
 
 	for (member = group->members; member; member = next) {
 		next = member->next;
-		if (member->enslaved)
+		if (member->enslaved) {
 			(void)zebra_switch_hal_lag_apply(
 				ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, group->mode,
 				group->name, member->name, member->ifindex,
 				false, member->actor_state,
 				member->partner_state, member->local_sysid,
 				member->remote_sysid);
+			zebra_lag_kernel_member_master(group, member->name,
+						       member->ifindex, false);
+		}
 		XFREE(MTYPE_ZEBRA_LACP_MEMBER, member);
 	}
 
@@ -424,10 +525,20 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 		if (mifp)
 			zebra_lag_member_flag(mifp, true, group->name);
 
+		bool prev_enabled = member->enabled;
 		bool state_changed =
 			member->enabled != m->enabled ||
 			member->actor_state != m->actor_state ||
 			member->partner_state != m->partner_state;
+
+		/*
+		 * 内核 bond 成员与 VPP 一致：只在 lacpd selected 变化时
+		 * 同步 IFLA_MASTER（selected → 挂到 aggN；非 selected → detach）。
+		 */
+		if (prev_enabled != m->enabled) {
+			zebra_lag_kernel_member_master(
+				group, m->name, m->ifindex, m->enabled);
+		}
 
 		member->seen = true;
 		member->ifindex = m->ifindex;
@@ -456,8 +567,14 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 				    member->ifindex, member->enabled,
 				    member->actor_state, member->partner_state,
 				    member->local_sysid,
-				    member->remote_sysid) == 0)
+				    member->remote_sysid) == 0) {
 				member->enslaved = true;
+				/* 首次即 selected：同步内核 bond 成员。 */
+				if (member->enabled)
+					zebra_lag_kernel_member_master(
+						group, member->name,
+						member->ifindex, true);
+			}
 		} else if (state_changed) {
 			/* enabled=false is a real LACP state transition: the
 			 * member must be removed from the hardware selected set. */
@@ -616,8 +733,10 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_LAG_CFG, "zebra LAG channel-group cfg");
 
 static struct zebra_lag_cfg *zebra_lag_cfgs;
 
-/* agg 端口（zebra 伪接口）合成 ifindex 基址（与 SVI 的 0x80000000|vlan 区分）。 */
+/* agg 端口（zebra 伪接口）合成 ifindex 基址（仅无内核 bond 的降级路径用）。 */
 #define ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE 0x10000000u
+/* 内核 bond（aggN）默认 MTU（与成员口 profile 一致）。 */
+#define ZEBRA_LAG_KERNEL_BOND_MTU 1500u
 
 const char *zebra_lag_group_name(uint16_t group_id, char *buf, size_t len)
 {
@@ -745,8 +864,12 @@ static void zebra_lag_sync_if_prepare(struct interface *ifp)
 		zif->zif_slave_type = ZEBRA_IF_SLAVE_NONE;
 	}
 	ifp->zif_type = ZEBRA_IF_BOND;
+	/*
+	 * 内核 bond 已创建（ifindex 为内核真实值，MAC 由内核 bond 通过
+	 * netlink 事件同步到 ifp->hw_addr）；仅在内核 bond 不可用（降级）
+	 * 时保留合成 MAC 以保证 ZAPI 编码非零长度。
+	 */
 	if (!ifp->hw_addr_len) {
-		/* 合成 MAC（locally-administered）；ZAPI 编码要求非零长度。 */
 		ifp->hw_addr_len = 6;
 		ifp->hw_addr[0] = 0x02;
 		ifp->hw_addr[1] = 0xaa;
@@ -769,6 +892,8 @@ static void zebra_lag_sync_if_send(struct interface *ifp)
 		  ifp->name);
 	zebra_interface_add_update(ifp);
 	zebra_lldp_port_update(ifp);
+	/* agg 内核 bond 就绪后重放之前 deferred 的 switchport 配置。 */
+	zebra_switchport_replay(ifp);
 }
 
 static void zebra_lag_sync_if_del(struct interface *ifp)
@@ -779,6 +904,46 @@ static void zebra_lag_sync_if_del(struct interface *ifp)
 		  ifp->name);
 	zebra_lldp_port_delete(ifp);
 	zebra_interface_delete_update(ifp);
+}
+
+/* 内核 bond 创建结果回调（dplane 结果在 zebra_lag_dplane_result 中）。 */
+static void zebra_lag_kernel_bond_created(struct interface *agg,
+					  ifindex_t kernel_ifindex)
+{
+	struct zebra_lacp_group *group;
+
+	if (!agg)
+		return;
+	/*
+	 * dplane 的 ctx->zd_ifindex 在创建 bond 前未知（为 0）；内核真实
+	 * ifindex 从当前命名空间（if_nametoindex）获取，接口名 aggN 唯一。
+	 */
+	if (!kernel_ifindex || kernel_ifindex == IFINDEX_INTERNAL)
+		kernel_ifindex = (ifindex_t)if_nametoindex(agg->name);
+	if (kernel_ifindex && kernel_ifindex != IFINDEX_INTERNAL &&
+	    agg->ifindex != kernel_ifindex) {
+		/*
+		 * 用内核真实 ifindex 替换合成 ifindex。if_set_index 会做
+		 * IFINDEX_RB 插入与（ifp->state 有效时）NB 状态更新；
+		 * ifp->state 若为创建期未挂接的树则先释放。
+		 */
+		if (agg->state) {
+			lyd_free_all(agg->state);
+			agg->state = NULL;
+		}
+		(void)if_set_index(agg, kernel_ifindex);
+	}
+	group = zebra_lacp_group_find(agg->name);
+	if (group) {
+		group->kernel_bond = true;
+		/* 内核 bond 就绪：把真实 ifindex 登记给 HSL（switchport 用）。 */
+		if (agg->ifindex != IFINDEX_INTERNAL)
+			(void)hsl_lag_group_set_ifindex(group->name,
+							agg->ifindex);
+	}
+	zlog_info("zebra: agg port %s kernel bond ready (ifindex=%u)", agg->name,
+		  agg->ifindex);
+	zebra_lag_sync_if_send(agg);
 }
 
 /*
@@ -831,13 +996,41 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 			zlog_warn("zebra: cannot create agg port %s", gname);
 			return -ENOMEM;
 		}
-		/*
-		 * 合成 ifindex 不能带符号位：ifindex_t 是有符号 int，值 >= 2^31
-		 * 会让 NB 状态通知的 if-index 变成负数（libyang:
-		 * -2147418111 out of range），反复触发 oper_walk_done 失败。
-		 * 这里用 0x10000000 起的专用区间（int32 正数范围，避开内核
-		 * ifindex 与 SVI 的 0x80000000|vlan 区间）。
-		 */
+		zlog_info("zebra: created agg port %s", gname);
+	}
+	/*
+	 * 创建内核 bond（aggN，XOR）：dplane 异步发 RTM_NEWLINK，结果回来自
+	 * zebra_lag_dplane_result()；ifindex/MAC 随后由内核真实值同步。先不
+	 * 广播 ZEBRA_INTERFACE_ADD，等内核 bond 就绪（zebra_lag_kernel_bond_created）
+	 * 再发。
+	 *
+	 * 注意：agg 接口也可能已存在（mgmtd replay 时 "interface aggN" 节点
+	 * 先于 channel-group 回放，创建了 zebra 接口对象）；只要内核 bond
+	 * 尚未建立（group->kernel_bond 为 false 且 ifindex 仍为 INTERNAL），
+	 * 仍需发起 dplane ASYNC 创建。
+	 */
+	group = zebra_lacp_group_get(gname);
+	if (zebra_lag_kernel_bond_enabled()) {
+		if (!group->kernel_bond) {
+			unsigned int exist_idx = if_nametoindex(gname);
+
+			if (exist_idx) {
+				/*
+				 * 内核已有同名 agg（例如 zebra 重启后遗留的
+				 * bond）：直接复用，不再 RTM_NEWLINK（NLM_F_EXCL
+				 * 会 EEXIST 失败）。
+				 */
+				zebra_lag_kernel_bond_created(
+					agg, (ifindex_t)exist_idx);
+			} else {
+				(void)dplane_bond_set(
+					gname, (uint8_t)group_id,
+					ZEBRA_LAG_KERNEL_BOND_MTU, true);
+				agg->flags |= IFF_UP;
+			}
+		}
+	} else {
+		/* 降级：无内核 bond，用合成 ifindex（06 行为）。 */
 		if (agg->ifindex == IFINDEX_INTERNAL) {
 			agg->ifindex = ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE |
 				       (ifindex_t)group_id;
@@ -846,9 +1039,6 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 				agg->state = NULL;
 			}
 		}
-		zlog_info("zebra: created agg port %s (ifindex=%u)", gname,
-			  agg->ifindex);
-		/* 新 agg 接口：同步给内核/协议模块（AGG 为 L2 端口）。 */
 		zebra_lag_sync_if_send(agg);
 	}
 
@@ -957,6 +1147,10 @@ int zebra_lacp_channel_group_unset(struct interface *ifp)
 
 		agg = if_lookup_by_name(gname, VRF_DEFAULT);
 		if (agg) {
+			/* 删内核 bond（RTM_DELLINK），内核会自动 detach 成员。 */
+			if (zebra_lag_kernel_bond_enabled())
+				(void)dplane_bond_set(gname, (uint8_t)gid,
+						      0, false);
 			zebra_lag_sync_if_del(agg);
 			if_delete(&agg);
 			zlog_info("zebra: deleted agg port %s", gname);
@@ -1075,6 +1269,72 @@ int lib_interface_zebra_lag_mode_destroy(struct nb_cb_destroy_args *args)
 	gid = yang_dnode_get_uint16(args->dnode, "../group-id");
 	(void)zebra_lacp_channel_group_set(ifp, gid, 1);
 	return NB_OK;
+}
+
+/*
+ * 内核 bond（aggN）dplane 结果处理。
+ *
+ * 由 zebra_if_dplane_result() 在 DPLANE_OP_BOND_CREATE/DELETE 结果返回时调用：
+ *   - CREATE 成功：ifindex/MAC 由内核 RTM_NEWLINK 事件（netlink_link_change）
+ *     同步到 agg 接口；这里补一次 ifindex 查询/登记，然后广播
+ *     ZEBRA_INTERFACE_ADD + LLDP，并把真实 ifindex 登记到 HSL；
+ *   - CREATE 失败（内核无 bonding 等）：告警并降级为无内核伪接口（合成 ifindex），
+ *     不阻断配置；
+ *   - DELETE：仅记录日志（接口由 zebra_lacp_channel_group_unset 删除）。
+ */
+void zebra_lag_dplane_result(struct zebra_dplane_ctx *ctx)
+{
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+	enum zebra_dplane_result res = dplane_ctx_get_status(ctx);
+	const char *ifname = dplane_ctx_get_ifname(ctx);
+	struct interface *agg;
+
+	if (op != DPLANE_OP_BOND_CREATE && op != DPLANE_OP_BOND_DELETE)
+		return;
+	agg = ifname ? if_lookup_by_name(ifname, VRF_DEFAULT) : NULL;
+	zlog_info("zebra: kernel bond %s %s result=%s", ifname ? ifname : "-",
+		  op == DPLANE_OP_BOND_CREATE ? "create" : "delete",
+		  dplane_res2str(res));
+
+	if (op == DPLANE_OP_BOND_DELETE || !agg)
+		return;
+	if (res == ZEBRA_DPLANE_REQUEST_SUCCESS) {
+		zebra_lag_kernel_bond_created(agg,
+					      dplane_ctx_get_ifindex(ctx));
+	} else if (if_nametoindex(agg->name)) {
+		/*
+		 * RTM_NEWLINK 失败但内核已存在同名 agg（EEXIST / 并发创建）：
+		 * 视作已创建，复用其 ifindex。
+		 */
+		zebra_lag_kernel_bond_created(agg,
+					      (ifindex_t)if_nametoindex(agg->name));
+	} else {
+		struct zebra_lacp_group *group =
+			zebra_lacp_group_find(agg->name);
+
+		zlog_warn("zebra: kernel bond %s create failed (%s); fallback to zebra pseudo interface",
+			  agg->name, dplane_res2str(res));
+		if (group)
+			group->kernel_bond = false;
+		/* 降级：合成 ifindex + 广播（保证协议模块仍可见 aggN）。 */
+		if (agg->ifindex == IFINDEX_INTERNAL) {
+			unsigned int gid = 0;
+
+			if (strncmp(agg->name, "agg", 3) == 0)
+				gid = (unsigned int)strtoul(agg->name + 3,
+							     NULL, 10);
+			agg->ifindex = ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE |
+				       (ifindex_t)gid;
+			if (agg->state) {
+				lyd_free_all(agg->state);
+				agg->state = NULL;
+			}
+		}
+		if (group)
+			(void)hsl_lag_group_set_ifindex(group->name,
+							agg->ifindex);
+		zebra_lag_sync_if_send(agg);
+	}
 }
 
 void zebra_lacp_init(void)

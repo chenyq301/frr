@@ -571,6 +571,11 @@ struct zebra_dplane_ctx {
 		} ipset_entry;
 		struct dplane_neigh_table neightable;
 		struct dplane_gre_ctx gre;
+		/* agg 端口内核 bond（DPLANE_OP_BOND_CREATE/DELETE）。 */
+		struct {
+			uint8_t group_id;
+			uint32_t mtu;
+		} bond;
 		struct dplane_netconf_info netconf;
 		enum zebra_dplane_startup_notifications spot;
 		struct dplane_srv6_encap_ctx srv6_encap;
@@ -1043,6 +1048,8 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 			list_delete(&ctx->u.iptable.interface_name_list);
 		break;
 	case DPLANE_OP_GRE_SET:
+	case DPLANE_OP_BOND_CREATE:
+	case DPLANE_OP_BOND_DELETE:
 	case DPLANE_OP_INTF_NETCONFIG:
 	case DPLANE_OP_INTF_SPEED_GET:
 	case DPLANE_OP_STARTUP_STAGE:
@@ -1221,6 +1228,11 @@ bool dplane_ctx_is_skip_kernel(const struct zebra_dplane_ctx *ctx)
 	return CHECK_FLAG(ctx->zd_flags, DPLANE_CTX_FLAG_NO_KERNEL);
 }
 
+uint32_t dplane_ctx_get_bond_mtu(const struct zebra_dplane_ctx *ctx)
+{
+	return ctx->u.bond.mtu;
+}
+
 void dplane_ctx_set_op(struct zebra_dplane_ctx *ctx, enum dplane_op_e op)
 {
 	DPLANE_CTX_VALID(ctx);
@@ -1337,6 +1349,11 @@ const char *dplane_op2str(enum dplane_op_e op)
 
 	case DPLANE_OP_GRE_SET:
 		return "GRE_SET";
+
+	case DPLANE_OP_BOND_CREATE:
+		return "BOND_CREATE";
+	case DPLANE_OP_BOND_DELETE:
+		return "BOND_DELETE";
 
 	case DPLANE_OP_INTF_ADDR_ADD:
 		return "INTF_ADDR_ADD";
@@ -7019,6 +7036,54 @@ dplane_pbr_ipset_entry_delete(struct zebra_pbr_ipset_entry *ipset)
 }
 
 /*
+ * Common helper api for kernel bond create/delete (agg <-> Linux bond).
+ *
+ * 功能：向 dplane 内核 provider 排队 DPLANE_OP_BOND_CREATE/DELETE；
+ * 字段：ifname=aggN、group_id（用于 VPP/HSL tid 关联，仅日志）、mtu；
+ * 注意：创建用 RTM_NEWLINK（IFLA_INFO_KIND=bond、mode=XOR），删除用
+ *       RTM_DELLINK（按 ifindex 或 ifname）；失败仅记录日志，不阻塞配置。
+ */
+enum zebra_dplane_result dplane_bond_set(const char *ifname, uint8_t group_id,
+					 uint32_t mtu, bool create)
+{
+	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	struct zebra_dplane_ctx *ctx;
+	enum dplane_op_e op = create ? DPLANE_OP_BOND_CREATE :
+				       DPLANE_OP_BOND_DELETE;
+	struct zebra_ns *zns;
+	int ret;
+
+	if (!ifname || !ifname[0])
+		return result;
+
+	ctx = dplane_ctx_alloc();
+	if (!ctx)
+		return result;
+
+	zns = zebra_ns_lookup(NS_DEFAULT);
+	if (!zns) {
+		dplane_ctx_free(&ctx);
+		return result;
+	}
+	ctx->zd_op = op;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+	ctx->zd_vrf_id = VRF_DEFAULT;
+	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_set_ifname(ctx, ifname);
+	ctx->u.bond.group_id = group_id;
+	ctx->u.bond.mtu = mtu;
+
+	ret = dplane_update_enqueue(ctx);
+	if (ret == AOK)
+		result = ZEBRA_DPLANE_REQUEST_QUEUED;
+	else {
+		dplane_ctx_free(&ctx);
+		result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+	return result;
+}
+
+/*
  * Common helper api for GRE set
  */
 enum zebra_dplane_result
@@ -8040,6 +8105,15 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 			   ctx->u.gre.link_ifindex);
 		break;
 
+	case DPLANE_OP_BOND_CREATE:
+	case DPLANE_OP_BOND_DELETE:
+		zlog_debug("Dplane bond %s ifp %s idx %u group %u mtu %u",
+			   dplane_op2str(dplane_ctx_get_op(ctx)),
+			   dplane_ctx_get_ifname(ctx),
+			   dplane_ctx_get_ifindex(ctx),
+			   ctx->u.bond.group_id, ctx->u.bond.mtu);
+		break;
+
 	case DPLANE_OP_INTF_ADDR_ADD:
 	case DPLANE_OP_INTF_ADDR_DEL:
 		zlog_debug("Dplane incoming op %s, intf %s, addr %pFX",
@@ -8279,6 +8353,14 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 			atomic_fetch_add_explicit(
 				&zdplane_info.dg_gre_set_errors, 1,
 				memory_order_relaxed);
+		break;
+
+	case DPLANE_OP_BOND_CREATE:
+	case DPLANE_OP_BOND_DELETE:
+		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
+			zlog_warn("zebra: kernel bond %s failed: %s",
+				  dplane_ctx_get_ifname(ctx),
+				  dplane_res2str(res));
 		break;
 
 	case DPLANE_OP_INTF_INSTALL:

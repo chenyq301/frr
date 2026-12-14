@@ -2552,7 +2552,11 @@ void zebra_if_dplane_result(struct zebra_dplane_ctx *ctx)
 
 	frrtrace(4, frr_zebra, if_dplane_result, op, dp_res, ns_id, ifp);
 
-	if (op == DPLANE_OP_INTF_ADDR_ADD || op == DPLANE_OP_INTF_ADDR_DEL) {
+	if (op == DPLANE_OP_BOND_CREATE || op == DPLANE_OP_BOND_DELETE) {
+		/* agg 端口内核 bond 创建/删除结果（zebra_lacp.c）。 */
+		zebra_lag_dplane_result(ctx);
+	} else if (op == DPLANE_OP_INTF_ADDR_ADD ||
+		   op == DPLANE_OP_INTF_ADDR_DEL) {
 		zebra_if_addr_update_ctx(ctx, ifp);
 	} else if (op == DPLANE_OP_INTF_INSTALL ||
 		   op == DPLANE_OP_INTF_UPDATE || op == DPLANE_OP_INTF_DELETE) {
@@ -4373,8 +4377,18 @@ static int zebra_if_create_validate(const char *ifname, char *errmsg,
 		return 0;
 	}
 
-	/* AGG/Port-channel: created dynamically by the LAG module. */
-	if (hsl_lag_group_find(ifname))
+	/*
+	 * AGG/Port-channel：由 channel-group 在 zebra 动态创建。
+	 *
+	 * 允许 aggN 名字的 interface 节点在 agg 尚未创建时通过校验：
+	 * mgmtd 重启 replay running-config 时，"interface aggN"（其上的
+	 * switchport 等 L2 配置）可能排在 "interface to-hX / channel-group"
+	 * 之前，此时 aggN 还没被 channel-group 创建；若这里拒绝，整个
+	 * 配置事务回滚，channel-group 也 replay 失败。agg 端口的创建/删除
+	 * 仍由 channel-group（zebra_lacp）负责，名字规则由
+	 * hsl_lag_name_valid() 强制。
+	 */
+	if (hsl_lag_group_find(ifname) || hsl_lag_name_valid(ifname))
 		return 0;
 
 	ifp = zebra_switch_interface_lookup(ifname);
@@ -4404,7 +4418,7 @@ static int zebra_if_destroy_validate(const char *ifname, char *errmsg,
 
 	if (zebra_switch_svi_parse(ifname, &vlan))
 		return 0;
-	if (hsl_lag_group_find(ifname))
+	if (hsl_lag_group_find(ifname) || hsl_lag_name_valid(ifname))
 		return 0;
 
 	snprintf(errmsg, errmsg_len,

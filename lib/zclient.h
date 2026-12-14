@@ -252,6 +252,13 @@ typedef enum {
 	 *        + group_len(u16) + group + member_len(u16) + member。
 	 */
 	ZEBRA_LACP_CFG,
+	/*
+	 * zebra -> lacpd：成员口即将被内核 agg bond enslave（内核要求先
+	 * down 再 enslave，zebra 会临时 down/up 成员口），lacpd 对该口
+	 * 的 DOWN/UP 事件短时防抖，避免 LACP selected 抖动。
+	 * 消息体：ifname_len(u16) + ifname。
+	 */
+	ZEBRA_LAG_MEMBER_ENSLAVE,
 	ZEBRA_DOT1X_PORT_STATE,
 	ZEBRA_DOT1X_SESSION,
 	ZEBRA_DOT1X_VLAN,

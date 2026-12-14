@@ -135,6 +135,8 @@ int zebra_switchport_set_trunk_allow(struct interface *ifp, uint16_t vlan_id,
 int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
 					   uint16_t vlan_id, bool set);
 int zebra_switchport_clear_trunk(struct interface *ifp);
+/* agg 端口就绪后重放其 switchport 配置（zebra_lacp.c 调用）。 */
+void zebra_switchport_replay(struct interface *ifp);
 
 /* switch VLAN database and SVI helpers */
 void zebra_switch_vlan_init(void);
