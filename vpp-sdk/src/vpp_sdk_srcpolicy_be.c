@@ -32,6 +32,9 @@ static int be_blk_add(const struct vpp_sdk_srcpolicy_ip4 *a, uint32_t e, const c
 static int be_blk_del(const struct vpp_sdk_srcpolicy_ip4 *a, const char *r) { (void)a; (void)r; return nosys(); }
 static int be_blk_clear(enum vpp_sdk_srcpolicy_clear_scope s, const char *r) { (void)s; (void)r; return nosys(); }
 static int be_blk_dump(struct vpp_sdk_srcpolicy_entry *rows, size_t cap, size_t *n) { (void)rows; (void)cap; (void)n; return nosys(); }
+static int be_v_dump(struct vpp_sdk_srcpolicy_verdict_entry *rows, size_t cap, size_t *n) { (void)rows; (void)cap; (void)n; return nosys(); }
+static int be_v_usage(struct vpp_sdk_srcpolicy_verdict_usage *out) { (void)out; return nosys(); }
+static int be_v_clear(const struct vpp_sdk_srcpolicy_verdict_filter *f, const char *r) { (void)f; (void)r; return nosys(); }
 
 const struct vpp_sdk_srcpolicy_ops vpp_sdk_srcpolicy_be_ops = {
 	.caps_get = be_caps_get,
@@ -55,4 +58,7 @@ const struct vpp_sdk_srcpolicy_ops vpp_sdk_srcpolicy_be_ops = {
 	.block_del = be_blk_del,
 	.block_clear = be_blk_clear,
 	.block_dump = be_blk_dump,
+	.verdict_dump = be_v_dump,
+	.verdict_usage_get = be_v_usage,
+	.verdict_clear = be_v_clear,
 };

@@ -196,7 +196,7 @@ $(TEST_SRCPOLICY_TYPES): tests/test_srcpolicy_types.c include/vpp_sdk_types.h
 $(TEST_SRCPOLICY_MOCK): tests/test_srcpolicy_mock.c tests/mock_srcpolicy.c tests/mock_srcpolicy.h \
 		src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
 		src/vpp_sdk_srcpolicy_internal.h include/vpp_sdk_srcpolicy.h include/vpp_sdk_types.h
-	$(CC) $(CFLAGS) -Iinclude -Isrc -Itests -std=c11 -o $@ \
+	$(CC) $(CFLAGS) -DVPP_SDK_SRCPOLICY_TEST -Iinclude -Isrc -Itests -std=c11 -o $@ \
 		tests/test_srcpolicy_mock.c tests/mock_srcpolicy.c \
 		src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c
 

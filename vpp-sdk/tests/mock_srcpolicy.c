@@ -63,6 +63,12 @@ static int inject(void)
 	return 0;
 }
 
+/* 读调用的注入点：断线时返回 -ENODEV。 */
+static int read_gate(void)
+{
+	return srm.disconnected ? -ENODEV : 0;
+}
+
 /* ---- SDK 锁与错误记录桩 ---- */
 void vpp_sdk_lock(void) { srm.lock_depth++; }
 void vpp_sdk_unlock(void) { srm.lock_depth--; }
@@ -80,19 +86,28 @@ static void fmt_addr(char *b, size_t n, const uint8_t a[4], int len)
 /* ---- 能力与状态 ---- */
 static int m_caps(struct vpp_sdk_srcpolicy_caps *out)
 {
+	int rv;
+
 	rec("caps_get");
+	rv = read_gate();
+	if (rv)
+		return rv;
 	memset(out, 0, sizeof(*out));
-	out->version = 3;
-	out->allow_size = 4096;
-	out->protect_size = 4096;
-	out->block_size = 16384;
+	out->version = srm.caps_version ? srm.caps_version : 3;
+	out->workers = 1;
+	out->allow_max = 4096;
+	out->protect_max = 4096;
+	out->block_slots = 16384;
+	out->verdict_slots = 131072;
+	out->verdict_cap_max = 65536;
+	out->sgcore_available = true;
 	return 0;
 }
 static int m_sync(struct vpp_sdk_srcpolicy_sync_status *out)
 {
 	rec("sync_status_get");
 	memset(out, 0, sizeof(*out));
-	out->snap_version = 7;
+	out->last_tick_age_ms = 5;
 	return 0;
 }
 static int m_stats(struct vpp_sdk_srcpolicy_stats *out)
@@ -142,7 +157,7 @@ static int m_g_set(const struct vpp_sdk_srcpolicy_global *g, const char *r)
 {
 	int rv;
 
-	rec("global_set %u %u %s", g->limit_pps, g->sync_period_ms, r);
+	rec("global_set %u %u %u %s", g->verdict_drop_cap, g->audit_retain, g->verdict_hyst_pct, r);
 	rv = inject();
 	if (!rv)
 		srm.g = *g;
@@ -197,7 +212,6 @@ static int pfx_dump(struct vpp_sdk_srcpolicy_pfx_entry *t, int n, struct vpp_sdk
 {
 	int i;
 
-	(void)t;
 	if ((size_t)n > cap)
 		return -ENOSPC;
 	for (i = 0; i < n; i++)
@@ -243,6 +257,8 @@ static int m_allow_clear(const char *r)
 static int m_allow_dump(struct vpp_sdk_srcpolicy_pfx_entry *rows, size_t cap, size_t *n)
 {
 	rec("allow_dump");
+	if (read_gate())
+		return -ENODEV;
 	return pfx_dump(srm.allow, srm.n_allow, rows, cap, n);
 }
 
@@ -283,6 +299,8 @@ static int m_protect_clear(const char *r)
 static int m_protect_dump(struct vpp_sdk_srcpolicy_pfx_entry *rows, size_t cap, size_t *n)
 {
 	rec("protect_dump");
+	if (read_gate())
+		return -ENODEV;
 	return pfx_dump(srm.protect, srm.n_protect, rows, cap, n);
 }
 
@@ -351,11 +369,72 @@ static int m_block_clear(enum vpp_sdk_srcpolicy_clear_scope s, const char *r)
 static int m_block_dump(struct vpp_sdk_srcpolicy_entry *rows, size_t cap, size_t *n)
 {
 	rec("block_dump");
+	if (read_gate())
+		return -ENODEV;
 	if ((size_t)srm.n_block > cap)
 		return -ENOSPC;
 	memcpy(rows, srm.block, (size_t)srm.n_block * sizeof(*rows));
 	*n = srm.n_block;
 	return 0;
+}
+
+/* ---- 持久裁决 ---- */
+static int m_v_dump(struct vpp_sdk_srcpolicy_verdict_entry *rows, size_t cap, size_t *n)
+{
+	rec("verdict_dump");
+	if (read_gate())
+		return -ENODEV;
+	if ((size_t)srm.n_verdict > cap)
+		return -ENOSPC;
+	memcpy(rows, srm.verdict, (size_t)srm.n_verdict * sizeof(*rows));
+	*n = srm.n_verdict;
+	return 0;
+}
+static int m_v_usage(struct vpp_sdk_srcpolicy_verdict_usage *out)
+{
+	uint32_t cap = srm.g.verdict_drop_cap ? srm.g.verdict_drop_cap : 16384;
+
+	rec("verdict_usage_get");
+	if (read_gate())
+		return -ENODEV;
+	memset(out, 0, sizeof(*out));
+	out->live = srm.n_verdict;
+	out->cap = cap;
+	out->full = out->live >= cap;
+	out->hyst_pct = srm.g.verdict_hyst_pct;
+	out->recover_at = cap * (100 - out->hyst_pct) / 100;
+	return 0;
+}
+static bool v_match(const struct vpp_sdk_srcpolicy_verdict_entry *e, const struct vpp_sdk_srcpolicy_verdict_filter *f)
+{
+	if (f->all)
+		return true;
+	if (f->sw_if_index != VPP_SDK_SRCPOLICY_IF_ANY && e->sw_if_index != f->sw_if_index)
+		return false;
+	if (f->attack != -1 && e->attack != f->attack)
+		return false;
+	if (f->has_src && memcmp(e->src.addr, f->src.addr, 4) != 0)
+		return false;
+	return true;
+}
+static int m_v_clear(const struct vpp_sdk_srcpolicy_verdict_filter *f, const char *r)
+{
+	int i, rv, removed = 0;
+
+	rec("verdict_clear %d %s", (int)f->all, r);
+	rv = inject();
+	if (rv)
+		return rv;
+	for (i = 0; i < srm.n_verdict;) {
+		if (v_match(&srm.verdict[i], f)) {
+			memmove(&srm.verdict[i], &srm.verdict[i + 1], (srm.n_verdict - i - 1) * sizeof(srm.verdict[0]));
+			srm.n_verdict--;
+			removed++;
+			continue;
+		}
+		i++;
+	}
+	return removed ? 0 : -ENOENT;
 }
 
 const struct vpp_sdk_srcpolicy_ops srm_ops = {
@@ -380,4 +459,7 @@ const struct vpp_sdk_srcpolicy_ops srm_ops = {
 	.block_del = m_block_del,
 	.block_clear = m_block_clear,
 	.block_dump = m_block_dump,
+	.verdict_dump = m_v_dump,
+	.verdict_usage_get = m_v_usage,
+	.verdict_clear = m_v_clear,
 };

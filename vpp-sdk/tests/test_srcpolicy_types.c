@@ -5,7 +5,7 @@
  * 证明 FRR/HSAI 侧只需要类型时可以独立编译。
  *
  * 检查项：
- *   1. 编译期：常量取值与设计文档一致（门槛位、范围、默认容量）；
+ *   1. 编译期：常量取值与设计文档一致（门槛位、范围、默认值）；
  *   2. 编译期：结构体布局（主机地址 4 字节、前缀 5 字节、reason 64 字节）；
  *   3. 运行期：枚举取值、结构体初始化与 reason 截断边界。
  */
@@ -23,17 +23,25 @@ _Static_assert((VPP_SDK_SRCPOLICY_GATE_SYN_COMPLETE | VPP_SDK_SRCPOLICY_GATE_URP
 	       "gate mask all");
 _Static_assert(VPP_SDK_SRCPOLICY_REASON_MAX == 63, "reason max 63 (CLI 08 §7.1)");
 _Static_assert(VPP_SDK_SRCPOLICY_EXPIRE_MIN_MAX == 1000, "expire max 1000 min");
-_Static_assert(VPP_SDK_SRCPOLICY_LIMIT_PPS_MAX == 1000000, "limit-pps max");
-_Static_assert(VPP_SDK_SRCPOLICY_SYNC_PERIOD_MS_MIN == 1 && VPP_SDK_SRCPOLICY_SYNC_PERIOD_MS_MAX == 1000,
-	       "sync period range");
-_Static_assert(VPP_SDK_SRCPOLICY_ALLOW_SIZE_DEFAULT == 4096, "allow default");
-_Static_assert(VPP_SDK_SRCPOLICY_PROTECT_SIZE_DEFAULT == 4096, "protect default");
-_Static_assert(VPP_SDK_SRCPOLICY_BLOCK_SIZE_DEFAULT == 16384, "block default");
+_Static_assert(VPP_SDK_SRCPOLICY_PREFIX_LEN_MAX == 32, "prefix len max 32");
+_Static_assert(VPP_SDK_SRCPOLICY_DUMP_PAGE_MAX == 256, "dump page max 256");
+_Static_assert(VPP_SDK_SRCPOLICY_IF_ANY == 0xFFFFFFFFu, "any interface is 0xFFFFFFFF (SDK-5)");
+_Static_assert(VPP_SDK_SRCPOLICY_AUDIT_RETAIN_MIN == 0 && VPP_SDK_SRCPOLICY_AUDIT_RETAIN_MAX == 10000 &&
+		   VPP_SDK_SRCPOLICY_AUDIT_RETAIN_DEFAULT == 1000,
+	       "audit retain 0..10000, default 1000 (C-20)");
+_Static_assert(VPP_SDK_SRCPOLICY_HYST_MIN == 5 && VPP_SDK_SRCPOLICY_HYST_MAX == 50 &&
+		   VPP_SDK_SRCPOLICY_HYST_DEFAULT == 10,
+	       "hysteresis 5..50, default 10 (C-21)");
+_Static_assert(VPP_SDK_SRCPOLICY_VERDICT_CAP_MIN == 1 && VPP_SDK_SRCPOLICY_VERDICT_CAP_MAX == 65536 &&
+		   VPP_SDK_SRCPOLICY_VERDICT_CAP_DEFAULT == 16384,
+	       "verdict cap 1..65536, default 16384");
+_Static_assert(VPP_SDK_SRCPOLICY_BLOCK_LOAD_MAX == 8192, "block load 50% of 16384");
 
 _Static_assert(sizeof(((struct vpp_sdk_srcpolicy_ip4 *)0)->addr) == 4, "ip4 is 4 bytes");
 _Static_assert(sizeof(((struct vpp_sdk_srcpolicy_prefix *)0)->addr) == 4, "prefix addr is 4 bytes");
 _Static_assert(sizeof(((struct vpp_sdk_srcpolicy_entry *)0)->reason) == 64, "reason buffer 64");
 _Static_assert(sizeof(((struct vpp_sdk_srcpolicy_pfx_entry *)0)->reason) == 64, "pfx reason buffer 64");
+_Static_assert(sizeof(((struct vpp_sdk_srcpolicy_audit_entry *)0)->reason) == 64, "audit reason buffer 64");
 
 _Static_assert(VPP_SDK_SRCPOLICY_CLEAR_MANUAL == 0 && VPP_SDK_SRCPOLICY_CLEAR_AUTO == 1 &&
 		   VPP_SDK_SRCPOLICY_CLEAR_ALL == 2,
@@ -41,6 +49,8 @@ _Static_assert(VPP_SDK_SRCPOLICY_CLEAR_MANUAL == 0 && VPP_SDK_SRCPOLICY_CLEAR_AU
 _Static_assert(VPP_SDK_SRCPOLICY_OWNER_MANUAL == 0 && VPP_SDK_SRCPOLICY_OWNER_SCANGUARD == 1 &&
 		   VPP_SDK_SRCPOLICY_OWNER_DDOSGUARD == 2,
 	       "owner values");
+_Static_assert(VPP_SDK_SRCPOLICY_ALERT_VERDICT_FULL == 1 && VPP_SDK_SRCPOLICY_ALERT_VERDICT_RECOVERED == 2,
+	       "alert kinds");
 
 static int failures;
 
@@ -60,6 +70,8 @@ int main(void)
 	struct vpp_sdk_srcpolicy_entry e;
 	struct vpp_sdk_srcpolicy_block_policy bp;
 	struct vpp_sdk_srcpolicy_global g;
+	struct vpp_sdk_srcpolicy_config c;
+	struct vpp_sdk_srcpolicy_verdict_filter f;
 	char longreason[80];
 
 	memset(&p, 0, sizeof(p));
@@ -85,8 +97,21 @@ int main(void)
 	CHECK(!bp.auto_block && bp.gate_mask == 0x02u, "block policy default off, urpf gate bit");
 
 	memset(&g, 0, sizeof(g));
-	g.sync_period_ms = 20;
-	CHECK(g.sync_period_ms == 20 && g.limit_pps == 0, "global struct fields");
+	g.verdict_drop_cap = VPP_SDK_SRCPOLICY_VERDICT_CAP_DEFAULT;
+	g.audit_retain = VPP_SDK_SRCPOLICY_AUDIT_RETAIN_DEFAULT;
+	g.verdict_hyst_pct = VPP_SDK_SRCPOLICY_HYST_DEFAULT;
+	CHECK(g.verdict_drop_cap == 16384 && g.audit_retain == 1000 && g.verdict_hyst_pct == 10,
+	      "global struct fields (defaults)");
+
+	memset(&c, 0, sizeof(c));
+	c.auto_mitigation = true;
+	c.gate_mask = VPP_SDK_SRCPOLICY_GATE_URPF_STRICT;
+	CHECK(c.auto_mitigation && !c.auto_block && c.gate_mask == 0x02u, "config struct fields");
+
+	memset(&f, 0, sizeof(f));
+	f.sw_if_index = VPP_SDK_SRCPOLICY_IF_ANY;
+	f.attack = -1;
+	CHECK(!f.all && !f.has_src && f.sw_if_index == 0xFFFFFFFFu, "verdict filter default is any");
 
 	if (failures) {
 		printf("RESULT: FAIL (%d)\n", failures);

@@ -14,6 +14,9 @@
 
 #include "vpp_sdk_types.h"
 
+/* SDK 期望的插件版本（caps.version）；不一致时写操作返回 -ENOSYS（06 §11.4）。 */
+#define VPP_SDK_SRCPOLICY_VERSION_EXPECT 3
+
 struct vpp_sdk_srcpolicy_ops {
 	int (*caps_get)(struct vpp_sdk_srcpolicy_caps *out);
 	int (*sync_status_get)(struct vpp_sdk_srcpolicy_sync_status *out);
@@ -41,6 +44,10 @@ struct vpp_sdk_srcpolicy_ops {
 	int (*block_del)(const struct vpp_sdk_srcpolicy_ip4 *addr, const char *reason);
 	int (*block_clear)(enum vpp_sdk_srcpolicy_clear_scope scope, const char *reason);
 	int (*block_dump)(struct vpp_sdk_srcpolicy_entry *rows, size_t cap, size_t *n);
+
+	int (*verdict_dump)(struct vpp_sdk_srcpolicy_verdict_entry *rows, size_t cap, size_t *n);
+	int (*verdict_usage_get)(struct vpp_sdk_srcpolicy_verdict_usage *out);
+	int (*verdict_clear)(const struct vpp_sdk_srcpolicy_verdict_filter *f, const char *reason);
 };
 
 /* 设置后端；NULL 恢复默认后端（vpp_sdk_srcpolicy_be.c）。 */
@@ -53,5 +60,10 @@ extern const struct vpp_sdk_srcpolicy_ops vpp_sdk_srcpolicy_be_ops;
 void vpp_sdk_lock(void);
 void vpp_sdk_unlock(void);
 void vpp_sdk_set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+#ifdef VPP_SDK_SRCPOLICY_TEST
+/* 测试钩子：使接下来 n 次影子扩容返回 -ENOMEM（仅测试构建）。 */
+void vpp_sdk_srcpolicy_test_fail_grow(int n);
+#endif
 
 #endif /* VPP_SDK_SRCPOLICY_INTERNAL_H */
