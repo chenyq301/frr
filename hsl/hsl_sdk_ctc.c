@@ -38,6 +38,8 @@
 /* 路由模块（FIB）的 HSAI 边界定义。 */
 #include "hsai/hsai_nbr.h"
 #include "hsai/hsai_route.h"
+/* 报文模块（L2 控制面上送/下发）的 HSAI 边界定义。 */
+#include "hsai/hsai_pkt.h"
 /* HSL_ROUTE_F_* 枚举（标志换算需要）。 */
 #include "hsl/hsl_route.h"
 /* hsl_if_entry / hsl_if_lookup_ifindex：接口地址下发时需要 ifindex->gport。 */
@@ -2244,6 +2246,119 @@ static hsl_sdk_pkt_rx_cb pkt_rx_cb;
 static void *pkt_rx_cookie;
 static bool pkt_inited;
 
+/*
+ * 后端选择（与 hsai_* 模块一致）：
+ *   - HSL_USE_VPP_SDK：VPP 后端，转发到 hsai_pkt_*（hsai_pkt.h）；
+ *   - HSL_USE_REAL_HSAI：板卡 HSAI 后端（原实现保留）；
+ *   - 二者都没有：主机参考构建，仅打印日志并返回 OK（可单测）。
+ *
+ * 为什么用 HSL_USE_VPP_SDK 而不是 HSL_USE_REAL_HSAI：
+ *   VPP 构建（--with-vpp-sdk）打开的是 HSL_USE_VPP_SDK（zebra/subdir.am），
+ *   板卡 HSAI 头在 VPP 构建里不存在；两者互斥。
+ */
+#ifdef HSL_USE_VPP_SDK
+
+/* HSL_SDK_PKT_* -> HSAI 分类（数值与 hsai_pkt_class 一致，仍显式转换）。 */
+static uint8_t pkt_cls_to_hsai(uint8_t cls)
+{
+	switch (cls) {
+	case HSL_SDK_PKT_BPDU:
+		return HSAI_PKT_CLASS_BPDU;
+	case HSL_SDK_PKT_LACP:
+		return HSAI_PKT_CLASS_LACP;
+	case HSL_SDK_PKT_EAPOL:
+		return HSAI_PKT_CLASS_EAPOL;
+	case HSL_SDK_PKT_LLDP:
+		return HSAI_PKT_CLASS_LLDP;
+	case HSL_SDK_PKT_PTP:
+		return HSAI_PKT_CLASS_PTP;
+	case HSL_SDK_PKT_OTHER:
+		return HSAI_PKT_CLASS_OTHER;
+	default:
+		return HSAI_PKT_CLASS_MAX;
+	}
+}
+
+static uint8_t pkt_action_to_hsai(uint8_t action)
+{
+	switch (action) {
+	case HSL_SDK_PKT_ACTION_REDIRECT:
+		return HSAI_PKT_ACTION_REDIRECT;
+	case HSL_SDK_PKT_ACTION_COPY:
+		return HSAI_PKT_ACTION_COPY;
+	case HSL_SDK_PKT_ACTION_DISCARD:
+		return HSAI_PKT_ACTION_DISCARD;
+	default:
+		return HSAI_PKT_ACTION_FWD;
+	}
+}
+
+/* HSL 端口 -> VPP 后端 gport（sw_if_index）。 */
+static uint32_t pkt_port_to_gport(uint32_t port_index)
+{
+	uint32_t gport = 0;
+
+	if (hsl_if_gport_by_ifindex(port_index, &gport) == HSL_OK)
+		return gport;
+	return port_index;
+}
+
+/* HSL 错误码 <- HSAI_STATUS_*。 */
+static int pkt_map_hsai_rc(int rc)
+{
+	switch (rc) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	case HSAI_STATUS_EXIST:
+		return HSL_ERR_EXIST;
+	case HSAI_STATUS_NOT_EXIST:
+		return HSL_ERR_NOENT;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
+/*
+ * HSAI 上送回调 -> HSL 回调的转换层。
+ *
+ * 运行在 vpp-sdk 的收包线程：只做字段填充。
+ */
+static void hsl_sdk_pkt_vpp_rx(const struct hsai_pkt_meta *meta,
+			       const uint8_t *data, size_t len, void *cookie)
+{
+	struct hsl_sdk_pkt_meta out;
+
+	(void)cookie;
+	if (!meta || !pkt_rx_cb || !data)
+		return;
+
+	memset(&out, 0, sizeof(out));
+	/*
+	 * 上送报文只带 gport（= VPP sw_if_index）；HSL 对象层按
+	 * port_index（Linux ifindex）找端口，先反查，找不到再退回 gport
+	 * （与 hsl_packet_rx 的 fallback 逻辑一致）。
+	 */
+	if (hsl_if_ifindex_by_gport(meta->gport, &out.port_index) != HSL_OK)
+		out.port_index = meta->gport;
+	out.gport = meta->gport;
+	out.vlan = meta->outer_vlan;
+	out.outer_vlan = meta->outer_vlan;
+	out.ethertype = meta->ethertype;
+	out.reason = meta->reason;
+	out.cls = meta->cls;
+	out.flags = 0;
+	out.len = meta->len;
+	out.timestamp_ns = 0;
+
+	pkt_rx_cb(&out, data, len, pkt_rx_cookie);
+}
+
+#endif /* HSL_USE_VPP_SDK */
+
 static uint32_t pkt_class_ethertype(uint8_t cls)
 {
 	switch (cls) {
@@ -2312,7 +2427,18 @@ int hsl_sdk_ctc_pkt_init(void)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet SDK init via HSAI");
 
-#ifdef HSL_USE_REAL_HSAI
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：真正的上送配置由 hsl_packet_init() 随后的
+	 * hsai_pkt_global_class_set() 下发；这里只做插件能力检查。
+	 */
+	if (!hsai_pkt_supported()) {
+		HSL_HSAI_LOG(HSL_DBG_PKT | HSL_DBG_SDK,
+			"packet SDK init: l2-punt plugin not available");
+		return HSL_ERR_NOTSUP;
+	}
+	/* 收包线程在 rx_register 里启动（hsai_pkt_init）。 */
+#elif defined(HSL_USE_REAL_HSAI)
 	{
 		struct xnt_tl_cpu_traffic_l2hdr_proto_config cfg;
 		static const struct {
@@ -2357,7 +2483,19 @@ int hsl_sdk_ctc_pkt_rx_register(hsl_sdk_pkt_rx_cb cb, void *cookie)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet RX callback register cb=%p cookie=%p", (void *)cb,
 		cookie);
+#ifdef HSL_USE_VPP_SDK
+	{
+		int rc = hsai_pkt_init(hsl_sdk_pkt_vpp_rx, NULL);
+
+		if (rc != HSAI_STATUS_OK)
+			HSL_HSAI_LOG(HSL_DBG_PKT | HSL_DBG_SDK | HSL_DBG_ERROR,
+				"hsai_pkt_init failed: %d (rx callback not active)",
+				rc);
+		return pkt_map_hsai_rc(rc);
+	}
+#else
 	return HSL_OK;
+#endif
 }
 
 int hsl_sdk_ctc_pkt_port_add(uint32_t port_index, uint32_t gport,
@@ -2366,14 +2504,28 @@ int hsl_sdk_ctc_pkt_port_add(uint32_t port_index, uint32_t gport,
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet port add port_index=%u gport=%u name=%s", port_index,
 		gport, name ? name : "-");
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：端口动作在 port_add 之后由 hsl_packet 的
+	 * pkt_port_apply_all() 逐个调 hsl_sdk_ctc_pkt_port_action_set()，
+	 * 这里无需额外下发（接口 sw_if_index 就是 gport）。
+	 */
+	return HSL_OK;
+#else
 	return hsai_done("xnt_tl_cpu_traffic_port_add", 0);
+#endif
 }
 
 int hsl_sdk_ctc_pkt_port_del(uint32_t port_index)
 {
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet port del port_index=%u", port_index);
+#ifdef HSL_USE_VPP_SDK
+	/* VPP 后端：无需清除，接口规则随接口删除失效。 */
+	return HSL_OK;
+#else
 	return hsai_done("xnt_tl_cpu_traffic_port_del", 0);
+#endif
 }
 
 int hsl_sdk_ctc_pkt_class_set(uint8_t cls, bool enable, uint8_t action)
@@ -2384,7 +2536,15 @@ int hsl_sdk_ctc_pkt_class_set(uint8_t cls, bool enable, uint8_t action)
 		"packet class set cls=%u enable=%d action=%u ethertype=0x%04x reason=%u",
 		cls, enable, action, ethertype, pkt_class_reason(cls));
 
-#ifdef HSL_USE_REAL_HSAI
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：全局默认策略 -> hsai_pkt_global_class_set()
+	 *   -> vpp_sdk_packet_global_class_set() -> l2_punt_itf_class_set(
+	 *        sw_if_index = ~0)。
+	 */
+	return pkt_map_hsai_rc(hsai_pkt_global_class_set(
+		pkt_cls_to_hsai(cls), enable, pkt_action_to_hsai(action)));
+#elif defined(HSL_USE_REAL_HSAI)
 	if (cls == HSL_SDK_PKT_BPDU) {
 		if (hsl_hsai_ext_pkt_l2pdu_set(cls, enable, action) < 0)
 			return HSL_ERR_SDK;
@@ -2425,7 +2585,18 @@ int hsl_sdk_ctc_pkt_port_action_set(uint32_t port_index, uint8_t cls,
 		"packet port action port_index=%u cls=%u action=%u ethertype=0x%04x",
 		port_index, cls, action, ethertype);
 
-#ifdef HSL_USE_REAL_HSAI
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：单口覆盖 -> hsai_pkt_port_action_set()
+	 *   -> vpp_sdk_packet_port_action_set(sw_if_index, cls, action)。
+	 *
+	 * 注意：VPP 的接口级规则是"覆盖全局"，设为 FWD 表示清除该口规则
+	 * （vpp_sdk_packet_port_action_set 对 action==FWD 传 enable=false）。
+	 */
+	return pkt_map_hsai_rc(hsai_pkt_port_action_set(
+		pkt_port_to_gport(port_index), pkt_cls_to_hsai(cls),
+		pkt_action_to_hsai(action)));
+#elif defined(HSL_USE_REAL_HSAI)
 	if (cls == HSL_SDK_PKT_BPDU)
 		return hsl_hsai_ext_pkt_l2pdu_port_set(port_index, cls, action) < 0
 			       ? HSL_ERR_SDK
@@ -2476,7 +2647,22 @@ int hsl_sdk_ctc_pkt_tx(uint32_t port_index, uint16_t vlan, uint32_t flags,
 		"packet TX port_index=%u vlan=%u flags=0x%x len=%zu",
 		port_index, vlan, flags, len);
 
-#ifdef HSL_USE_REAL_HSAI
+#ifdef HSL_USE_VPP_SDK
+	{
+		uint32_t hsai_flags = 0;
+
+		/*
+		 * flags 换算：HSL 的 DIRECT_PORT(直发出接口) -> HSAI_PKT_TX_F_BYPASS
+		 * （VPP 模式 A：PUNT_L2 直接到 interface-output）。
+		 * 其余标志位（INGRESS/MCAST/FROM_CPU）VPP 后端无对应语义，忽略。
+		 */
+		if (flags & HSL_SDK_PKT_TX_F_DIRECT_PORT)
+			hsai_flags |= HSAI_PKT_TX_F_BYPASS;
+		return pkt_map_hsai_rc(hsai_pkt_tx(
+			pkt_port_to_gport(port_index), vlan, hsai_flags, data,
+			len));
+	}
+#elif defined(HSL_USE_REAL_HSAI)
 	{
 		xnt_tl_packet_tx_t tx;
 

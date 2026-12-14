@@ -47,12 +47,22 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 # libvapiclient 只有 vapi_*，不含 stats。
 LDLIBS    = -lvppapiclient -lvapiclient -lvppinfra
 
+# scanguard 插件在新方案中尚未实现，默认不编入 libvppsdk.so（避免依赖
+# 其 vapi 头）。等插件就绪后以 VPP_SDK_ENABLE_SCANGUARD=1 打开。
+ifeq ($(VPP_SDK_ENABLE_SCANGUARD),1)
+SCANGUARD_SRCS = src/vpp_sdk_scanguard.c src/vpp_sdk_scanguard_be.c
+SCANGUARD_DEFS = -DVPP_SDK_ENABLE_SCANGUARD
+else
+SCANGUARD_SRCS =
+SCANGUARD_DEFS =
+endif
+
 SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosguard.c src/vpp_sdk_util.c \
        src/vpp_sdk_portmap.c src/vpp_sdk_if.c src/vpp_sdk_if_prefix.c \
        src/vpp_sdk_route.c src/vpp_sdk_route_prefix.c src/vpp_sdk_route_shadow.c \
        src/vpp_sdk_packet.c src/vpp_sdk_packet_util.c \
        src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
-       src/vpp_sdk_scanguard.c src/vpp_sdk_scanguard_be.c \
+       $(SCANGUARD_SRCS) \
        src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
        src/vpp_sdk_stats_delta.c
 OBJS = $(SRCS:.c=.o)
@@ -79,7 +89,7 @@ TEST_SRCPOLICY_MOCK = tests/test_srcpolicy_mock
 all: $(LIB)
 
 $(LIB): $(SRCS)
-	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) $(VPP_SDK_DEFS) $(SCANGUARD_DEFS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(TEST_UTIL): tests/test_util.c src/vpp_sdk_util.c src/vpp_sdk_util.h
 	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ tests/test_util.c src/vpp_sdk_util.c

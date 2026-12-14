@@ -2160,8 +2160,11 @@ static int vpp_sdk_init_once_locked(void)
 	 * 重连成功：如果存在期望配置，立即按期望重建 BD/子接口/成员。
 	 * 失败时保留 need_reconcile，下次 init_once 继续重试。
 	 */
-	if (vpp_sdk_desired_has_state() || vpp_sdk_scanguard_has_state() ||
-	    vpp_sdk_srcpolicy_has_state()) {
+	if (vpp_sdk_desired_has_state()
+#ifdef VPP_SDK_ENABLE_SCANGUARD
+	    || vpp_sdk_scanguard_has_state()
+#endif
+	    || vpp_sdk_srcpolicy_has_state()) {
 		rv = vpp_sdk_reconcile();
 		if (rv != 0) {
 			vpp_sdk_set_error("reconcile after reconnect failed: %d",

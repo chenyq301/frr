@@ -37,7 +37,7 @@ run_one() {
 	local err="$ART/$name.err"
 
 	printf '\n[%s]\n' "$name" | tee -a "$LOG"
-	(cd "$SRC" && $CC -std=gnu99 -Wall -Wextra -O0 -g -I. \
+	(cd "$SRC" && $CC -std=gnu99 -Wall -Wextra -O0 -g -I. -I.. \
 		$COMMON "$src" -o "$bin") >"$ART/$name.build" 2>&1 || {
 		bad "$name compile"
 		return
@@ -62,6 +62,25 @@ run_one test_hsl_mirror test_hsl_mirror.c
 run_one test_hsl_packet test_hsl_packet.c
 run_one test_hsl_packet_bridge test_hsl_packet_bridge.c
 run_one test_hsl_port_mode test_hsl_port_mode.c
+
+# VPP 边界测试：-DHSL_USE_VPP_SDK 下验证 hsl_sdk_ctc_pkt_* 的参数映射。
+(
+	cd "$SRC" && $CC -std=gnu99 -Wall -O0 -g -DHSL_USE_VPP_SDK \
+		-I. -I.. -I../vpp-sdk/include \
+		hsl_types.c hsl_if.c hsl_sdk_ctc.c hsl_packet.c hsl_lag.c \
+		hsl_port_map.c hsl_laguard.c \
+		test_hsl_packet_vpp.c test_hsai_stub.c -o "$BINDIR/test_hsl_packet_vpp"
+) >"$ART/test_hsl_packet_vpp.build" 2>&1 || bad "test_hsl_packet_vpp compile"
+if "$BINDIR/test_hsl_packet_vpp" >"$ART/test_hsl_packet_vpp.out" 2>"$ART/test_hsl_packet_vpp.err"; then
+	ok "test_hsl_packet_vpp exit code 0"
+else
+	bad "test_hsl_packet_vpp exit code $?"
+fi
+if grep -q '\[Summary\] PASS=[0-9]* FAIL=0' "$ART/test_hsl_packet_vpp.out"; then
+	ok "test_hsl_packet_vpp assertions"
+else
+	bad "test_hsl_packet_vpp assertions"
+fi
 run_one test_hsl_debug test_hsl_debug.c
 
 printf '\n[module coverage]\n' | tee -a "$LOG"

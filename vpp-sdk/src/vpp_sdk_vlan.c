@@ -836,6 +836,7 @@ int vpp_sdk_reconcile(void)
 			first = dd_rv;
 	}
 
+#ifdef VPP_SDK_ENABLE_SCANGUARD
 	/* scanguard：插件缺失返回 -ENOTSUP，属正常情况，不阻断 VLAN/laguard/ddosguard。
 	 * 调用时已持有 vpp_sdk_lock，业务层 reconcile 内部不再加锁。 */
 	{
@@ -844,6 +845,7 @@ int vpp_sdk_reconcile(void)
 		if (sg_rv && sg_rv != -ENOTSUP && !first)
 			first = sg_rv;
 	}
+#endif
 
 	/* srcpolicy（sgcore）：后端未就绪返回 -ENOSYS，属正常情况，不阻断其它模块。 */
 	{
