@@ -8,7 +8,7 @@
  *   - 调用方（业务层）已持有 vpp_sdk_lock()；事件回调在 vapi 分发中触发，同样持锁；
  *   - 插件返回的 retval 为 errno 形式（插件侧 -EINVAL、-EPERM 等），原样透传；
  *   - 插件缺失（消息不可用）返回 -ENOTSUP，业务层映射为 -ENOSYS；
- *   - 尚未由插件提供的能力（P-1 global_get、P-3 状态字段）在 feat 中不置位。
+ *   - 能力位由插件 caps 的 features 字段给出（SG_FEAT_*）。
  *
  * 设计依据：scanguard/02-VPP-SDK接口设计.md（v3.5）§6、§8。
  */
@@ -125,7 +125,7 @@ sg_cb_caps_get(struct vapi_ctx_s *ctx, void *cb_ctx, vapi_error_e rv, bool is_la
 			c->out->workers = r->workers;
 			c->out->sgcore_available = r->sgcore_available;
 			c->out->alert_rate_per_s = r->alert_rate_per_s;
-			*c->feat = 0;	/* P-1、P-3 尚未由插件提供 */
+			*c->feat = r->features;	/* SG_FEAT_*（插件能力位） */
 		}
 	}
 	c->call.done = true;
@@ -205,9 +205,9 @@ sg_cb_attack_dump(struct vapi_ctx_s *ctx, void *cb_ctx, vapi_error_e rv, bool is
 	row->cfg.block_time_min = d->block_time_min;
 	row->status.effective_actions = d->effective_actions;
 	row->status.block_suspended = d->block_suspended;
-	row->status.suspend_reason = VPP_SDK_SG_SUSPEND_NONE;	/* P-3 */
-	row->status.degraded_since_ms = 0;
-	row->status.last_trigger_ms = 0;
+	row->status.suspend_reason = d->block_suspend_reason;
+	row->status.degraded_since_ms = d->degraded_since_ms;
+	row->status.last_trigger_ms = d->last_trigger_ms;
 	return VAPI_OK;
 }
 
@@ -274,15 +274,53 @@ sg_be_caps_get(struct vpp_sdk_scanguard_caps *out, uint32_t *feat)
 	return vpp_sdk_wait(&c.call);
 }
 
+/* global_get 应答：读取告警限速的插件当前值。 */
+struct sg_global_get_call {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_scanguard_global *out;
+};
+
+static vapi_error_e
+sg_cb_global_get(struct vapi_ctx_s *ctx, void *cb_ctx, vapi_error_e rv, bool is_last,
+		 vapi_payload_scanguard_global_get_reply *r)
+{
+	struct sg_global_get_call *c = cb_ctx;
+
+	(void)ctx;
+	(void)is_last;
+	if (rv != VAPI_OK) {
+		c->call.retval = VPP_SDK_ERR;
+	} else if (r) {
+		c->call.retval = r->retval;
+		if (r->retval == 0)
+			c->out->alert_rate_per_s = r->alert_rate_per_s;
+	}
+	c->call.done = true;
+	return VAPI_OK;
+}
+
 /*
- * global_get：P-1 尚未实现。业务层只在 feat 含 SG_FEAT_GLOBAL_GET 时调用，
- * 因此这里直接返回 -ENOSYS。
+ * global_get（P-1）。
+ *   功能：读取告警限速当前值；
+ *   方向：client -> VPP 请求，VPP -> client 单次应答；
+ *   注意：业务层只在 feat 含 SG_FEAT_GLOBAL_GET 时调用。
  */
 static int
 sg_be_global_get(struct vpp_sdk_scanguard_global *out)
 {
-	(void)out;
-	return -ENOSYS;
+	struct sg_global_get_call c;
+	vapi_msg_scanguard_global_get *msg;
+	vapi_error_e rv;
+
+	memset(&c, 0, sizeof(c));
+	c.out = out;
+	msg = vapi_alloc_scanguard_global_get(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	rv = vapi_scanguard_global_get(vpp_sdk.ctx, msg, sg_cb_global_get, &c);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&c.call);
 }
 
 /*
@@ -452,6 +490,8 @@ sg_alert_event_cb(vapi_ctx_t ctx, void *arg, void *msg)
 	memcpy(a.dst.addr, p->dst, sizeof(a.dst.addr));
 	a.dport = p->dst_port;
 	a.count = p->count;
+	a.cap = p->cap;
+	a.hyst_pct = p->hyst_pct;
 	a.ts_ms = p->ts_ms;
 	vpp_sdk_scanguard_alert_ingest(&a);
 	return VAPI_OK;

@@ -88,6 +88,7 @@ TEST_BOND = tests/test_bond
 TEST_BOND_LIVE = tests/test_bond_live
 TEST_SRCPOLICY_TYPES = tests/test_srcpolicy_types
 TEST_SRCPOLICY_MOCK = tests/test_srcpolicy_mock
+TEST_SCANGUARD_LIVE = tests/test_scanguard_live
 
 all: $(LIB)
 
@@ -202,6 +203,14 @@ $(TEST_SRCPOLICY_MOCK): tests/test_srcpolicy_mock.c tests/mock_srcpolicy.c tests
 		src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c
 
 # if 模块 live 测试：链接真实 libvppsdk，需要 VPP 运行时（不参加 make test）。
+# scanguard 在线联调（需要运行中的 VPP，加载 sgcore 与 scanguard 插件；需 VPP_SDK_ENABLE_SCANGUARD=1）。
+$(TEST_SCANGUARD_LIVE): tests/test_scanguard_live.c $(LIB) include/vpp_sdk.h include/vpp_sdk_scanguard.h
+	$(CC) $(CFLAGS) -Iinclude $(VPP_SDK_EXTRA_INCLUDES) -o $@ tests/test_scanguard_live.c \
+		-L. -L$(VPP_LIB_DIR) \
+		-Wl,--allow-shlib-undefined \
+		-Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR) \
+		-lvppsdk -lvapiclient -lvlibapi -lsvm -lvppinfra
+
 $(TEST_IF_LIVE): tests/test_if_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_if_live.c \
 		-L. -L$(VPP_LIB_DIR) \
