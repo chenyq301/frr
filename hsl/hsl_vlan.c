@@ -7,7 +7,10 @@
  * 由 hsl_sdk_ctc.c 根据编译开关选择。
  */
 
+#include <net/if.h>
+
 #include "hsl_vlan.h"
+#include "hsl_lag.h"
 #include "hsl_sdk_ctc.h"
 
 /* 幂等初始化标志。 */
@@ -113,9 +116,31 @@ int hsl_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 		  "ifindex=%u enabled=%d trunk=%d access=%u native=%u", ifindex,
 		  enabled, trunk, access_vlan, native_vlan);
 
+	/*
+	 * LAG 接口（PoN）的 switchport：PoN 是 lacpd 的 Linux TAP（有 Linux
+	 * ifindex），但 VPP 数据面的聚合口是 bond（BondEthernetN，无 Linux
+	 * ifindex）。这里按接口名找到 hsl_lag 聚合组，把 PoN 的 ifindex 换成
+	 * 聚合组 gport（VPP = bond sw_if_index），按 gport 下发 switchport。
+	 * 板卡后端没有该概念（gport 与 ifindex 一一对应），走 gport 路径也等价。
+	 */
+	{
+		struct hsl_lag_group *lag = NULL;
+		char ifname[IFNAMSIZ];
+
+		if (if_indextoname(ifindex, ifname))
+			lag = hsl_lag_group_find(ifname);
+		if (lag && lag->gport) {
+			ret = hsl_sdk_ctc_vlan_port_apply_gport(
+				lag->gport, enabled, trunk, access_vlan,
+				native_vlan, allow_map);
+			goto done;
+		}
+	}
+
 	/* 交给 HSAI 边界；它负责把 ifindex 转成 gport，并选择 VPP/CTC 后端。 */
 	ret = hsl_sdk_ctc_vlan_port_apply(ifindex, enabled, trunk, access_vlan,
 					  native_vlan, allow_map);
+done:
 	if (ret != HSL_OK && ret != HSL_ERR_NOTSUP)
 		HSL_LOG(HSL_DBG_ERROR,
 			"VLAN port apply ifindex=%u failed: %s", ifindex,

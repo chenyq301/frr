@@ -439,16 +439,26 @@ void lacp_member_carrier_changed(struct lacp_member *member, bool carrier_up)
 	if (!member)
 		return;
 
+	/*
+	 * 只有 carrier 状态真正变化时才重置协议状态。
+	 *
+	 * 调用方（lacpd_ifp_up / lacp_member_add）可能在 carrier 没变时重复
+	 * 调用本函数（例如接口 RTM_NEWLINK/MAC 变化触发的 if_up 钩子）。
+	 * 若无条件 set_expired：active 组里的 CURRENT 成员会被反复打回
+	 * EXPIRED -> selected 翻转 -> bond 成员加了又删 -> 触发新的接口事件
+	 * -> 死循环（联调 LACP 时表现为成员 selected 0/1 高频抖动）。
+	 */
+	if (member->carrier_up == carrier_up)
+		return;
+
 	if (member->status == LACP_MEMBER_CURRENT ||
 	    member->group->active)
 		lacp_member_set_expired(member, lacp_now_ms());
 
-	if (member->carrier_up != carrier_up) {
-		member->carrier_up = carrier_up;
-		member->carrier_changed++;
-		member->group->dirty = true;
-		member->group->changed = true;
-	}
+	member->carrier_up = carrier_up;
+	member->carrier_changed++;
+	member->group->dirty = true;
+	member->group->changed = true;
 }
 
 bool lacp_member_rx(struct lacp_member *member, const struct lacp_pdu *pdu,

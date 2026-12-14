@@ -122,3 +122,10 @@ int hsai_agg_group_load_balance_get(uint8_t tid, uint8_t *lb) { (void)tid; if (l
 int hsai_agg_group_global_load_balance_set(uint8_t lb) { (void)lb; return HSAI_STATUS_OK; }
 int hsai_agg_group_global_load_balance_get(uint8_t *lb) { if (lb) *lb = 0; return HSAI_STATUS_OK; }
 int hsai_agg_group_get_max_members(uint16_t *m) { if (m) *m = 32; return HSAI_STATUS_OK; }
+
+/* vlan port apply by gport（LAG 接口 switchport，VPP 边界测试桩）。 */
+int hsai_vlan_port_apply_gport(uint32_t gport, bool enabled, bool trunk,
+			       uint16_t access_vlan, uint16_t native_vlan,
+			       const uint8_t *allow_map)
+{ (void)gport; (void)enabled; (void)trunk; (void)access_vlan;
+  (void)native_vlan; (void)allow_map; return HSAI_STATUS_OK; }

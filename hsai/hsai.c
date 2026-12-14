@@ -158,6 +158,20 @@ int hsai_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 	}
 }
 
+int hsai_vlan_port_apply_gport(uint32_t gport, bool enabled, bool trunk,
+			       uint16_t access_vlan, uint16_t native_vlan,
+			       const uint8_t *allow_map)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_vlan_port_apply_gport(
+			gport, enabled, trunk, access_vlan, native_vlan,
+			allow_map));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
 int hsai_vlan_probe(uint16_t vlan, bool *exists, bool *owned)
 {
 	switch (hsai_backend()) {

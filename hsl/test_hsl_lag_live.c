@@ -142,8 +142,13 @@ int main(void)
 		struct vpp_sdk_bond_info info;
 
 		if (vpp_sdk_bond_get(g->gport, &info) == 0)
-			CHECK(info.mode == VPP_SDK_BOND_MODE_LACP,
-			      "L8.2 VPP bond mode=LACP (%u)", info.mode);
+			/*
+			 * FRR 的 LACP 协议在 lacpd 里，VPP 不能用 bond 的 LACP
+			 * 模式（会启用 VPP lacp 插件抢协议）；统一建 XOR，成员
+			 * 集合 = lacpd 选中（selected）的成员。
+			 */
+			CHECK(info.mode == VPP_SDK_BOND_MODE_XOR,
+			      "L8.2 VPP bond mode=XOR (%u)", info.mode);
 	}
 	CHECK(hsl_lag_group_delete(lag_id2) == HSL_OK, "L8.3 LACP delete");
 

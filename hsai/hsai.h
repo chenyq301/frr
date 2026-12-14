@@ -69,6 +69,19 @@ int hsai_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 			 uint16_t access_vlan, uint16_t native_vlan,
 			 const uint8_t *allow_map);
 
+/*
+ * 按逻辑端口（gport）下发端口 switchport 状态。
+ *
+ * 用途：LAG（聚合组）等没有 Linux ifindex 的 VPP 接口——
+ *   HSL 把 PoN 的 ifindex 换成聚合组 gport（VPP = bond 的 sw_if_index）
+ *   后调用本接口；VPP 后端按 bond 接口名（BondEthernetN）下发 switchport。
+ *
+ * 其他参数同 hsai_vlan_port_apply。
+ */
+int hsai_vlan_port_apply_gport(uint32_t gport, bool enabled, bool trunk,
+			       uint16_t access_vlan, uint16_t native_vlan,
+			       const uint8_t *allow_map);
+
 /* 查询 VLAN 是否存在及是否由本系统创建。 */
 int hsai_vlan_probe(uint16_t vlan, bool *exists, bool *owned);
 

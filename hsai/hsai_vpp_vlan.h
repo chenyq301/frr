@@ -48,6 +48,9 @@ int hsai_vpp_ready(void);
 int hsai_vpp_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 			     uint16_t access_vlan, uint16_t native_vlan,
 			     const uint8_t *allow_map);
+int hsai_vpp_vlan_port_apply_gport(uint32_t gport, bool enabled, bool trunk,
+				   uint16_t access_vlan, uint16_t native_vlan,
+				   const uint8_t *allow_map);
 
 /*
  * 查询 VLAN 的 BD 是否存在及归属。

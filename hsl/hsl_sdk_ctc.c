@@ -445,6 +445,35 @@ int hsl_sdk_ctc_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 	}
 }
 
+int hsl_sdk_ctc_vlan_port_apply_gport(uint32_t gport, bool enabled,
+				      bool trunk, uint16_t access_vlan,
+				      uint16_t native_vlan,
+				      const uint8_t *allow_map)
+{
+	int ret;
+
+	HSL_HSAI_LOG(HSL_HSAI_DBG_IF | HSL_HSAI_DBG_COMMON,
+		     "HSAI-%s hsai_vlan_port_apply_gport gport=%u enabled=%d "
+		     "trunk=%d access=%u native=%u",
+		     hsai_backend_name(), gport, enabled, trunk, access_vlan,
+		     native_vlan);
+	ret = hsai_vlan_port_apply_gport(gport, enabled, trunk, access_vlan,
+					 native_vlan, allow_map);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	default:
+		HSL_HSAI_LOG(HSL_HSAI_DBG_COMMON | HSL_HSAI_DBG_IF,
+			     "hsai_vlan_port_apply_gport gport=%u failed: %d",
+			     gport, ret);
+		return HSL_ERR_SDK;
+	}
+}
+
 int hsl_sdk_ctc_vlan_probe(uint16_t vlan, bool *exists, bool *owned)
 {
 	int ret;

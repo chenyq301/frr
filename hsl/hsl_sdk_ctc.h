@@ -434,6 +434,16 @@ int hsl_sdk_ctc_if_addr_add_del(const char *ifname, uint32_t ifindex,
  */
 int hsl_sdk_ctc_vlan_create(uint16_t vlan);
 int hsl_sdk_ctc_vlan_delete(uint16_t vlan);
+/*
+ * 按 gport 下发 switchport（LAG 等无 Linux ifindex 的接口）。
+ * HSL 在 hsl_vlan_port_apply 里把 PoN 的 ifindex 解析成聚合组 gport
+ * （VPP = bond sw_if_index）后调用。
+ */
+int hsl_sdk_ctc_vlan_port_apply_gport(uint32_t gport, bool enabled,
+				      bool trunk, uint16_t access_vlan,
+				      uint16_t native_vlan,
+				      const uint8_t *allow_map);
+
 int hsl_sdk_ctc_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 				uint16_t access_vlan, uint16_t native_vlan,
 				const uint8_t *allow_map);

@@ -55,6 +55,19 @@ int hsai_vpp_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 	return -ENODEV;
 }
 
+int hsai_vpp_vlan_port_apply_gport(uint32_t gport, bool enabled, bool trunk,
+				   uint16_t access_vlan, uint16_t native_vlan,
+				   const uint8_t *allow_map)
+{
+	(void)gport;
+	(void)enabled;
+	(void)trunk;
+	(void)access_vlan;
+	(void)native_vlan;
+	(void)allow_map;
+	return -ENODEV;
+}
+
 int hsai_vpp_vlan_probe(uint16_t vlan, bool *exists, bool *owned)
 {
 	(void)vlan;
@@ -182,6 +195,53 @@ int hsai_vpp_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 			     ifname, enabled, trunk, access_vlan, native_vlan,
 			     vpp_sdk_last_error());
 	}
+	return rv;
+}
+
+/*
+ * 按 gport 下发 switchport（LAG：gport = bond 的 sw_if_index）。
+ *
+ * 功能：
+ *   - vpp_sdk_bond_get(gport) 取 bond 接口名（BondEthernetN）；
+ *   - 若该接口尚未在 vpp_sdk 端口表（bond 是运行期新建的，init 时的
+ *     sw_interface_dump 还没它），先 vpp_sdk_ports_resync() 刷新端口表；
+ *   - 再 vpp_sdk_port_apply(BondEthernetN, ...) 把 bond 放进 BD/子接口。
+ *
+ * 注意事项：
+ *   - VPP 的 BondEthernetN 没有 Linux ifindex，HSL 侧（PoN 的 ifindex）
+ *     必须先换成聚合组 gport 再调用本接口；
+ *   - vpp_sdk_port_apply 以接口名为键，故需要先刷新端口表。
+ */
+int hsai_vpp_vlan_port_apply_gport(uint32_t gport, bool enabled, bool trunk,
+				   uint16_t access_vlan, uint16_t native_vlan,
+				   const uint8_t *allow_map)
+{
+	struct vpp_sdk_bond_info binfo;
+	int rv;
+
+	if (!gport)
+		return -ENODEV;
+	if (hsai_vpp_ready() != 0)
+		return -ENODEV;
+
+	memset(&binfo, 0, sizeof(binfo));
+	if (vpp_sdk_bond_get(gport, &binfo) != 0 || !binfo.name[0]) {
+		HSAI_LOG(HSAI_DBG_IF | HSAI_DBG_COMMON,
+			 "vpp_agg vlan: gport=%u is not a bond: %s", gport,
+			 vpp_sdk_last_error());
+		return -ENODEV;
+	}
+
+	/* LAG 接口（bond）后建，端口表需要刷新后才能按名字找到。 */
+	if (!vpp_sdk_port_mapped(binfo.name))
+		(void)vpp_sdk_ports_resync();
+
+	rv = vpp_sdk_port_apply(binfo.name, enabled, trunk, access_vlan,
+				native_vlan, allow_map);
+	if (rv && rv != -ENODEV)
+		HSAI_LOG(HSAI_DBG_IF | HSAI_DBG_COMMON,
+			 "vpp_sdk_port_apply(%s, LAG gport=%u) failed: %s",
+			 binfo.name, gport, vpp_sdk_last_error());
 	return rv;
 }
 
