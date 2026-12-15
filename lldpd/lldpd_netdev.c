@@ -5,10 +5,6 @@
 
 #include <zebra.h>
 
-#include <linux/if_ether.h>
-#include <linux/if_packet.h>
-#include <net/if_arp.h>
-#include <netinet/if_ether.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -20,100 +16,24 @@
 
 #include "lldpd.h"
 
-#ifndef ETH_P_LLDP
-#define ETH_P_LLDP 0x88cc
-#endif
-
-static const uint8_t lldp_multicast[ETHER_ADDR_LEN] = {
-	0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e,
-};
-
+/*
+ * LLDPDU 收发统一走 HSL 直连通道（lldpd_chan.c，与 LACP 的 HSL 直连通道
+ * 同构）：收包由 HSL（zebra 进程）经 lldpd-lldp.sock 送上，本进程事件
+ * 回调 lldpd_chan_rx_read -> lldpd_recv；发包 interfaces_send_helper ->
+ * lldpd_chan_tx -> hsl-lldp.sock -> HSL/HSAI/VPP。
+ * 成员口不再开 AF_PACKET socket（内核对 LLDP 不再有收发路径）。
+ */
 bool lldpd_broker_active;
-
-static void lldpd_netdev_read(struct event *event)
-{
-	struct lldpd_hardware *hw = EVENT_ARG(event);
-	uint8_t buf[2048];
-	struct sockaddr_ll sll;
-	socklen_t slen = sizeof(sll);
-	ssize_t n;
-
-	if (!hw || hw->fd < 0)
-		return;
-
-	n = recvfrom(hw->fd, buf, sizeof(buf), 0, (struct sockaddr *)&sll,
-		     &slen);
-	if (n > 0 && !lldpd_broker_active &&
-	    sll.sll_pkttype != PACKET_OUTGOING &&
-	    !(sll.sll_halen == ETHER_ADDR_LEN &&
-	      !memcmp(sll.sll_addr, hw->h_lladdr, ETHER_ADDR_LEN))) {
-		if (lldpd_debug_packets)
-			zlog_debug("LLDP: RX %s size=%zd", hw->h_ifname, n);
-		lldpd_recv(lldpd, hw, (char *)buf, (size_t)n);
-	} else if (n > 0) {
-		hw->h_rx_discarded_cnt++;
-	}
-
-	if (hw->fd >= 0)
-		event_add_read(lldpd_master, lldpd_netdev_read, hw, hw->fd,
-			       &hw->rx_event);
-}
 
 int lldpd_netdev_open(struct lldpd_hardware *hw)
 {
-	struct sockaddr_ll sll = {};
-	struct packet_mreq mr = {};
-	int fd;
-
+	/*
+	 * 兼容旧调用点：通道在 lldpd_chan_init()（启动时）已就绪，这里只
+	 * 标记逻辑上的“已打开”，不创建任何 socket。
+	 */
 	if (!hw)
 		return 0;
-	if (hw->fd >= 0) {
-		if (!hw->rx_event_valid) {
-			event_add_read(lldpd_master, lldpd_netdev_read, hw,
-				       hw->fd, &hw->rx_event);
-			hw->rx_event_valid = 1;
-		}
-		return 0;
-	}
-
-	if (lldpd_privs.change)
-		lldpd_privs.change(ZPRIVS_RAISE);
-	fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_LLDP));
-	if (fd < 0) {
-		zlog_warn("LLDP: socket on %s failed: %s", hw->h_ifname,
-			  strerror(errno));
-		if (lldpd_privs.change)
-			lldpd_privs.change(ZPRIVS_LOWER);
-		return -1;
-	}
-
-	sll.sll_family = AF_PACKET;
-	sll.sll_protocol = htons(ETH_P_LLDP);
-	sll.sll_ifindex = hw->h_ifindex;
-	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-		zlog_warn("LLDP: bind %s failed: %s", hw->h_ifname,
-			  strerror(errno));
-		close(fd);
-		if (lldpd_privs.change)
-			lldpd_privs.change(ZPRIVS_LOWER);
-		return -1;
-	}
-
-	mr.mr_ifindex = hw->h_ifindex;
-	mr.mr_type = PACKET_MR_MULTICAST;
-	mr.mr_alen = ETHER_ADDR_LEN;
-	memcpy(mr.mr_address, lldp_multicast, ETHER_ADDR_LEN);
-	if (setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr,
-		       sizeof(mr)) < 0)
-		zlog_warn("LLDP: multicast membership on %s failed: %s",
-			  hw->h_ifname, strerror(errno));
-	if (lldpd_privs.change)
-		lldpd_privs.change(ZPRIVS_LOWER);
-
-	hw->fd = fd;
-	event_add_read(lldpd_master, lldpd_netdev_read, hw, fd,
-		       &hw->rx_event);
-	hw->rx_event_valid = 1;
+	hw->fd = 0;
 	return 0;
 }
 
@@ -121,41 +41,24 @@ void lldpd_netdev_close(struct lldpd_hardware *hw)
 {
 	if (!hw)
 		return;
-
-	if (hw->rx_event_valid) {
-		event_cancel(&hw->rx_event);
-		hw->rx_event_valid = 0;
-	}
-	if (hw->fd >= 0) {
-		close(hw->fd);
-		hw->fd = -1;
-	}
+	hw->fd = -1;
 }
 
 int interfaces_send_helper(struct lldpd *cfg, struct lldpd_hardware *hw,
 			   char *buffer, size_t size)
 {
-	struct sockaddr_ll dst = {};
-	ssize_t n;
-
 	(void)cfg;
 
-	if (!hw || hw->fd < 0)
+	if (!hw || hw->h_ifindex == 0)
 		return -1;
 	if (size < 2 * ETHER_ADDR_LEN + 2)
 		return -1;
 
-	dst.sll_family = AF_PACKET;
-	dst.sll_protocol = htons(ETH_P_LLDP);
-	dst.sll_ifindex = hw->h_ifindex;
-	dst.sll_halen = ETHER_ADDR_LEN;
-	memcpy(dst.sll_addr, lldp_multicast, ETHER_ADDR_LEN);
-
-	n = sendto(hw->fd, buffer, size, 0, (struct sockaddr *)&dst,
-		   sizeof(dst));
-	if (n < 0 || (size_t)n != size)
-		return -1;
-	return 0;
+	/*
+	 * 发路径：lldpd_chan_tx -> hsl-lldp.sock -> HSL hsl_packet_send ->
+	 * hsai_pkt_tx(BYPASS) -> vpp_sdk_packet_tx -> PUNT_L2 直出成员口。
+	 */
+	return lldpd_chan_tx((uint32_t)hw->h_ifindex, buffer, size);
 }
 
 static uint16_t lldpd_speed_to_mau(uint32_t speed_mbps, uint8_t duplex)

@@ -5,6 +5,7 @@
 
 #include "hsl_packet.h"
 #include "hsl_packet_lacpd.h"
+#include "hsl_packet_lldpd.h"
 
 #include <arpa/inet.h>
 #include <string.h>
@@ -273,6 +274,8 @@ void hsl_packet_init(void)
 	 * 供 lacpd 发来的 LACPDU 经 hsl_packet_send 走 HSAI/VPP 发出。
 	 */
 	(void)hsl_packet_lacpd_init();
+	/* LLDP 直连 lldpd 通道（hsl-lldp.sock）。 */
+	(void)hsl_packet_lldpd_init();
 
 	for (uint8_t cls = HSL_PKT_CLASS_BPDU; cls < HSL_PKT_CLASS_MAX;
 	     cls++) {
@@ -306,6 +309,7 @@ void hsl_packet_fini(void)
 {
 	HSL_ENTER(HSL_DBG_PKT, "");
 	hsl_packet_lacpd_fini();
+	hsl_packet_lldpd_fini();
 	memset(pkt_ports, 0, sizeof(pkt_ports));
 	memset(pkt_consumers, 0, sizeof(pkt_consumers));
 	memset(&pkt_stats, 0, sizeof(pkt_stats));
@@ -804,6 +808,22 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 			"packet RX port=%u cls=lacp len=%zu -> lacpd (direct)",
 			port_index, len);
 		(void)hsl_packet_lacp_deliver(port_index, data, len);
+		return;
+	}
+
+	/*
+	 * LLDP 直连 lldpd（与 LACP 直连 lacpd 同构，用户确认）：
+	 *   VPP -> vpp-sdk -> hsai -> hsl -> lldpd
+	 * 不经过 zebra（不走 ZAPI packet broker），不经过 consumer 注册表；
+	 * 策略判定通过后把完整帧经 AF_UNIX 数据报直送 lldpd-lldp.sock。
+	 */
+	if (cls == HSL_PKT_CLASS_LLDP) {
+		pkt_stats.rx_packets[cls]++;
+		pkt_stats.rx_bytes[cls] += len;
+		HSL_LOG(HSL_DBG_TRACE | HSL_DBG_PKT,
+			"packet RX port=%u cls=lldp len=%zu -> lldpd (direct)",
+			port_index, len);
+		(void)hsl_packet_lldp_deliver(port_index, data, len);
 		return;
 	}
 

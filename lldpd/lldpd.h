@@ -34,6 +34,8 @@
 #include "memory.h"
 #include "log.h"
 
+struct vty;
+
 #ifndef ETHER_ADDR_LEN
 #define ETHER_ADDR_LEN 6
 #endif
@@ -347,6 +349,13 @@ void lldpd_netdev_update_lladdr(struct lldpd_hardware *);
 /* lldpd_zebra.c */
 void lldpd_zebra_init(void);
 void lldpd_zebra_stop(void);
+
+/* lldpd_chan.c：LLDPDU 的 HSL 直连通道（与 LACP 通道同构，不走 zebra/ZAPI） */
+void lldpd_chan_init(void);
+void lldpd_chan_fini(void);
+void lldpd_chan_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len);
+int lldpd_chan_tx(uint32_t ifindex, const void *data, size_t len);
+void lldpd_chan_show(struct vty *vty);
 
 /* lldpd_vty.c */
 void lldpd_vty_init(void);

@@ -15,6 +15,7 @@ lldpd_lldpd_SOURCES = \
 	lldpd/lldp_structs.c \
 	lldpd/lldpd_netdev.c \
 	lldpd/lldpd_zebra.c \
+	lldpd/lldpd_chan.c \
 	lldpd/lldpd_vty.c \
 	# end
 

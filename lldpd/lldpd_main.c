@@ -38,6 +38,7 @@ struct zebra_privs_t lldpd_privs = {
 static void lldpd_sigint(void)
 {
 	zlog_notice("lldpd terminating");
+	lldpd_chan_fini();
 	lldpd_stop();
 	lldpd_zebra_stop();
 	frr_fini();
@@ -88,6 +89,8 @@ int main(int argc, char **argv)
 	if_cmd_init(lldpd_config_write);
 	lldpd_vty_init();
 	lldpd_start();
+	/* LLDPDU 的 HSL 直连通道（lldpd-lldp.sock，收 HSL 送来的帧）。 */
+	lldpd_chan_init();
 
 	frr_config_fork();
 	lldpd_zebra_init();
