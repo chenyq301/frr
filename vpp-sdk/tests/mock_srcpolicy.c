@@ -93,7 +93,7 @@ static int m_caps(struct vpp_sdk_srcpolicy_caps *out)
 	if (rv)
 		return rv;
 	memset(out, 0, sizeof(*out));
-	out->version = srm.caps_version ? srm.caps_version : 3;
+	out->version = srm.caps_version ? srm.caps_version : 1;
 	out->workers = 1;
 	out->allow_max = 4096;
 	out->protect_max = 4096;

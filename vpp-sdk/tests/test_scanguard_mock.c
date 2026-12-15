@@ -16,14 +16,18 @@
 static int failures;
 static int checks;
 
-#define CHECK(cond, msg)                                                   \
+#define CHECK(cond, ...)                                                   \
 	do {                                                               \
 		checks++;                                                  \
 		if (!(cond)) {                                             \
-			printf("FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+			printf("FAIL: ");                                  \
+			printf(__VA_ARGS__);                               \
+			printf(" (%s:%d)\n", __FILE__, __LINE__);         \
 			failures++;                                        \
 		} else {                                                   \
-			printf("PASS: %s\n", msg);                         \
+			printf("PASS: ");                                  \
+			printf(__VA_ARGS__);                               \
+			printf("\n");                                     \
 		}                                                          \
 	} while (0)
 
@@ -55,10 +59,13 @@ static void cb_stats(const struct vpp_sdk_scanguard_stats_entry *e, void *arg)
 	total_triggered += (uint32_t)e->s.triggered;
 }
 
-static void cb_audit(const struct vpp_sdk_scanguard_audit *a, void *arg)
+static int n_audit;
+static char last_audit_reason[64];
+static void cb_audit_rec(const struct vpp_sdk_scanguard_audit *a, void *arg)
 {
-	(void)a;
 	(void)arg;
+	n_audit++;
+	snprintf(last_audit_reason, sizeof(last_audit_reason), "%s", a->reason);
 }
 
 static int n_alert;
@@ -332,7 +339,49 @@ int main(void)
 	(void)vpp_sdk_scanguard_reconcile();
 	CHECK(sgm.want_alerts, "reconcile restores alert subscription");
 	CHECK(vpp_sdk_scanguard_audit_register(NULL, NULL) == -EINVAL, "audit_register NULL -> -EINVAL");
-	CHECK(vpp_sdk_scanguard_audit_register(cb_audit, NULL) == -ENOSYS, "audit_register reserved -> -ENOSYS");
+	CHECK(vpp_sdk_scanguard_audit_unregister() == 0, "audit_unregister with nothing registered ok");
+
+	/* ---- 审计（P-8）：订阅后写操作产生事件；分页查询；取消订阅 ---- */
+	n_audit = 0;
+	CHECK(vpp_sdk_scanguard_audit_register(cb_audit_rec, NULL) == 0 && sgm.want_alerts,
+	      "audit_register subscribes (shared with alerts)");
+	c = cfg_of(true, VPP_SDK_SG_ACTION_ALERT, 6);
+	CHECK(vpp_sdk_scanguard_attack_set("eth0", ATTACK_IP, &c, "t_aud") == 0, "attack_set for audit");
+	CHECK(vpp_sdk_scanguard_global_set(&g, "t_aud_g") == 0, "global_set for audit");
+	CHECK(vpp_sdk_scanguard_attack_set("eth0", ATTACK_IP, &c, "bad reason") == -EINVAL, "rejected write not audited");
+	n_audit = 0;
+	(void)vpp_sdk_scanguard_poll(0);
+	CHECK(n_audit == 2, "poll delivers two audit events (got %d)", n_audit);
+	CHECK(strcmp(last_audit_reason, "t_aud_g") == 0, "last audit event is the global_set reason");
+	{
+		uint32_t nx2 = 0;
+
+		n_audit = 0;
+		CHECK(vpp_sdk_scanguard_audit_dump(0, 0, cb_audit_rec, NULL, &nx2) == -EINVAL, "audit_dump max 0 -> -EINVAL");
+		CHECK(vpp_sdk_scanguard_audit_dump(0, 256, cb_audit_rec, NULL, &nx2) == 0 && nx2 == 0,
+		      "audit_dump single page, next 0");
+		CHECK(n_audit == sgm.n_aud, "audit_dump returns every retained record (%d)", n_audit);
+		n_audit = 0;
+		CHECK(vpp_sdk_scanguard_audit_dump(0, 1, cb_audit_rec, NULL, &nx2) == 0 && n_audit == 1 && nx2 == 1,
+		      "audit_dump page 1 of size 1 -> next 1");
+	}
+	(void)vpp_sdk_scanguard_alert_unregister();
+	CHECK(sgm.want_alerts, "audit callback keeps subscription after alert_unregister");
+	CHECK(vpp_sdk_scanguard_audit_unregister() == 0 && !sgm.want_alerts, "audit_unregister drops subscription");
+
+	/* ---- P-6：接口数上限 ---- */
+	(void)vpp_sdk_scanguard_reset_shadow(true);
+	sgm.max_ifs = 1;
+	CHECK(vpp_sdk_scanguard_caps_get(&caps) == 0 && caps.max_ifs == 1 && caps.alert_ring == 1024 &&
+	      caps.audit_retain == 1000, "caps carry max_ifs 1, alert ring 1024, audit retain 1000 (P-6)");
+	c = cfg_of(true, VPP_SDK_SG_ACTION_ALERT, 5);
+	CHECK(vpp_sdk_scanguard_attack_set("eth0", ATTACK_IP, &c, "t_cap") == 0, "first interface within max_ifs");
+	CHECK(vpp_sdk_scanguard_attack_set("eth1", ATTACK_IP, &c, "t_cap") == -ENOSPC,
+	      "second interface beyond max_ifs -> -ENOSPC, not sent");
+	CHECK(vpp_sdk_scanguard_attack_set("eth0", ATTACK_PORT, &c, "t_cap") == 0,
+	      "existing interface still accepted at the limit");
+	sgm.max_ifs = 256;
+	(void)vpp_sdk_scanguard_caps_get(&caps);
 
 	/* ---- 版本协商 ---- */
 	sgm.version = 2;

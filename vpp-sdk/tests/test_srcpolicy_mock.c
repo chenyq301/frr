@@ -433,7 +433,7 @@ int main(void)
 
 	/* ---- 只读透传 ---- */
 	rv = vpp_sdk_srcpolicy_caps_get(&caps);
-	CHECK(rv == 0 && caps.block_slots == 16384 && caps.version == 3, "caps get passes through");
+	CHECK(rv == 0 && caps.block_slots == 16384 && caps.version == 1, "caps get passes through");
 	rv = vpp_sdk_srcpolicy_sync_status_get(&ss);
 	CHECK(rv == 0 && ss.last_tick_age_ms == 5, "sync status passes through");
 	rv = vpp_sdk_srcpolicy_stats_get(&st);

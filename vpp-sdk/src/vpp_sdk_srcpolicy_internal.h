@@ -14,8 +14,8 @@
 
 #include "vpp_sdk_types.h"
 
-/* SDK 期望的插件版本（caps.version）；不一致时写操作返回 -ENOSYS（06 §11.4）。 */
-#define VPP_SDK_SRCPOLICY_VERSION_EXPECT 3
+/* SDK 期望的插件版本（caps.version，sgcore SG_VERSION = 1；06 R-S1 已确认）。不一致时写操作返回 -ENOSYS。 */
+#define VPP_SDK_SRCPOLICY_VERSION_EXPECT 1
 
 struct vpp_sdk_srcpolicy_ops {
 	int (*caps_get)(struct vpp_sdk_srcpolicy_caps *out);

@@ -19,6 +19,7 @@
 #define SGM_MAX_IFS 8
 #define SGM_MAX_ROWS 32
 #define SGM_MAX_EV 2048
+#define SGM_MAX_AUD 256
 
 struct sgm_if {
 	char name[VPP_SDK_SG_IFNAME_MAX + 1];
@@ -46,10 +47,17 @@ struct sgm_state {
 	struct vpp_sdk_scanguard_stats st[SGM_MAX_ROWS];	/* 与 rows 同下标 */
 	int n_rows;
 
-	/* 告警 */
+	/* 告警与审计 */
 	bool want_alerts;
 	struct vpp_sdk_scanguard_alert ev[SGM_MAX_EV];
 	int n_ev;
+	struct vpp_sdk_scanguard_audit aud[SGM_MAX_AUD];	/* 审计记录（最旧在前） */
+	int n_aud;
+	struct vpp_sdk_scanguard_audit aud_ev[SGM_MAX_AUD];	/* 待投递的审计事件 */
+	int n_aud_ev;
+	uint32_t max_ifs;			/* P-6：默认 256 */
+	uint32_t alert_ring;			/* 默认 1024 */
+	uint32_t audit_retain;			/* 默认 1000 */
 
 	/* 注入 */
 	int next_rv;			/* 下一次写调用返回该值（一次性）；0 关闭 */
@@ -74,6 +82,10 @@ void sgm_put_row(uint32_t sw, int attack, const struct vpp_sdk_scanguard_attack_
 void sgm_set_stats(uint32_t sw, int attack, uint64_t triggered);
 /* 排队一个告警事件，由下一次 dispatch 投递。 */
 void sgm_emit(const struct vpp_sdk_scanguard_alert *a);
+/* 直接排队一条审计事件（由下一次 dispatch 投递）。 */
+void sgm_emit_audit(const struct vpp_sdk_scanguard_audit *a);
+/* 接口索引对应的接口名（未知为空串）。 */
+const char *sgm_ifname_for(uint32_t sw);
 
 int sgm_find(const char *prefix, int from);
 int sgm_count(const char *prefix);

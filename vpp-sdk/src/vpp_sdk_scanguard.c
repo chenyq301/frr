@@ -38,6 +38,7 @@ static struct {
 	const struct vpp_sdk_scanguard_ops *ops;
 
 	bool linked;		/* 最近一次后端调用成功（或连接后握手成功） */
+	bool caps_ok;		/* 握手已完成（功能位与上限有效） */
 	bool version_bad;	/* 插件版本与 SDK 期望不一致：写操作返回 -ENOSYS */
 	bool sgcore_avail;	/* 插件报告的 sgcore 可用性（V-6） */
 	uint32_t attack_mask;
@@ -56,12 +57,18 @@ static struct {
 
 	vpp_sdk_scanguard_alert_cb alert_cb;
 	void *alert_arg;
-	bool subscribed;
+	vpp_sdk_scanguard_audit_cb audit_cb;
+	void *audit_arg;
+	bool subscribed;	/* 插件事件订阅（告警与审计共用） */
+	uint32_t max_ifs;	/* 插件报告的接口数上限（0 表示未知） */
 
 	struct vpp_sdk_scanguard_alert q[SG_QUEUE_MAX];
 	size_t q_head;
 	size_t q_n;
 	uint64_t dropped;
+	struct vpp_sdk_scanguard_audit aq[SG_QUEUE_MAX];
+	size_t aq_head;
+	size_t aq_n;
 } sg;
 
 #ifdef VPP_SDK_SCANGUARD_TEST
@@ -365,6 +372,14 @@ static void entry_from_row(const struct vpp_sdk_scanguard_row *r, struct vpp_sdk
 	e->status = r->status;
 }
 
+static int handshake(struct vpp_sdk_scanguard_caps *out);
+
+/* 功能位依赖握手：新进程的第一次读取前先握手（已握手则直接返回）。 */
+static int ensure_caps(void)
+{
+	return sg.caps_ok ? 0 : handshake(NULL);
+}
+
 static int handshake(struct vpp_sdk_scanguard_caps *out)
 {
 	struct vpp_sdk_scanguard_caps tmp;
@@ -384,6 +399,8 @@ static int handshake(struct vpp_sdk_scanguard_caps *out)
 	sg.sgcore_avail = c->sgcore_available;
 	sg.alert_rate_cached = c->alert_rate_per_s;
 	sg.feat = feat;
+	sg.max_ifs = c->max_ifs;
+	sg.caps_ok = true;
 	return 0;
 }
 
@@ -448,6 +465,8 @@ int vpp_sdk_scanguard_global_get(struct vpp_sdk_scanguard_global *out)
 	vpp_sdk_lock();
 	if (!connected())
 		rv = -ENODEV;
+	else if ((rv = ensure_caps()) != 0)
+		;
 	else if (sg.feat & SG_FEAT_GLOBAL_GET)
 		rv = note(ops()->global_get(out));
 	else {
@@ -484,10 +503,12 @@ int vpp_sdk_scanguard_attack_set(const char *ifname, enum vpp_sdk_scanguard_atta
 		return rv;
 
 	vpp_sdk_lock();
-	/* V-6：含 DROP 或 BLOCK 且 sgcore 不可用（插件报告的状态，连接后有效） */
-	if (sg.linked && !sg.sgcore_avail && (cfg->actions & (VPP_SDK_SG_ACTION_DROP | VPP_SDK_SG_ACTION_BLOCK))) {
-		vpp_sdk_unlock();
-		return -ENOSYS;
+	/* V-6：含 DROP 或 BLOCK 且 sgcore 不可用（插件报告的状态；未握手时先握手） */
+	if ((cfg->actions & (VPP_SDK_SG_ACTION_DROP | VPP_SDK_SG_ACTION_BLOCK)) && connected()) {
+		if (ensure_caps() == 0 && !sg.sgcore_avail) {
+			vpp_sdk_unlock();
+			return -ENOSYS;
+		}
 	}
 	/* V-5：含 BLOCK 且 sgcore 的 auto_block 未许可（影子预检；读取失败时交给插件判定） */
 	if (cfg->actions & VPP_SDK_SG_ACTION_BLOCK) {
@@ -502,6 +523,11 @@ int vpp_sdk_scanguard_attack_set(const char *ifname, enum vpp_sdk_scanguard_atta
 		rv = settle_cfg(ifname, attack, cfg, -ENODEV);
 		vpp_sdk_unlock();
 		return rv;
+	}
+	/* P-6：接口数上限（影子中新接口超过插件上限时拒绝，不发送） */
+	if (sg.max_ifs && if_index(ifname) < 0 && sg.n_if >= sg.max_ifs) {
+		vpp_sdk_unlock();
+		return -ENOSPC;
 	}
 	rv = ops()->resolve_if(ifname, &sw);
 	if (rv) {
@@ -569,6 +595,11 @@ int vpp_sdk_scanguard_attack_status_get(const char *ifname, enum vpp_sdk_scangua
 		vpp_sdk_unlock();
 		return -ENODEV;
 	}
+	rv = ensure_caps();
+	if (rv) {
+		vpp_sdk_unlock();
+		return rv;
+	}
 	if (!(sg.feat & SG_FEAT_STATUS_FULL)) {
 		vpp_sdk_unlock();
 		return -ENOSYS;
@@ -593,31 +624,34 @@ int vpp_sdk_scanguard_attack_status_get(const char *ifname, enum vpp_sdk_scangua
 int vpp_sdk_scanguard_attack_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard_attack_cb cb, void *arg,
 				  uint32_t *next)
 {
-	struct vpp_sdk_scanguard_row *rows = NULL;
+	struct vpp_sdk_scanguard_row *rows;
 	struct vpp_sdk_scanguard_attack_entry e;
-	size_t n = 0, from = 0, cnt = 0, i;
-	uint32_t nx = 0;
+	size_t n = 0, i;
 	int rv = page_args(max, cb != NULL);
 
 	if (rv)
 		return rv;
+	rows = calloc(VPP_SDK_SG_DUMP_PAGE_MAX, sizeof(*rows));
+	if (!rows)
+		return -ENOMEM;
 	vpp_sdk_lock();
 	if (!connected()) {
 		vpp_sdk_unlock();
+		free(rows);
 		return -ENODEV;
 	}
-	rv = rows_fetch(~0u, &rows, &n);
+	rv = note(ops()->attack_page(~0u, start, max, rows, &n));
 	if (rv == 0) {
-		page_span(n, start, max, &from, &cnt, &nx);
-		for (i = 0; i < cnt; i++) {
-			entry_from_row(&rows[from + i], &e);
+		for (i = 0; i < n; i++) {
+			entry_from_row(&rows[i], &e);
 			cb(&e, arg);
 		}
+		/* 本页满则可能还有下一页；不满则结束 */
 		if (next)
-			*next = nx;
+			*next = n == max ? start + (uint32_t)n : 0;
 	}
-	free(rows);
 	vpp_sdk_unlock();
+	free(rows);
 	return rv;
 }
 
@@ -717,28 +751,44 @@ int vpp_sdk_scanguard_stats_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard
 
 /* ---------------- 告警与审计 ---------------- */
 
+/*
+ * 插件事件订阅（告警与审计共用）：只要有任一回调注册，就向插件订阅。
+ * 未连接时只记录 pending，连接后由 reconcile() 恢复订阅。
+ */
+static int sync_subscription(void)
+{
+	bool want = sg.alert_cb || sg.audit_cb;
+	int rv = 0;
+
+	if (!connected()) {
+		if (want)
+			sg.pending = true;
+		return 0;
+	}
+	if (want == sg.subscribed)
+		return 0;
+	rv = note(ops()->want_alerts(want));
+	if (rv == 0)
+		sg.subscribed = want;
+	else
+		mark_pending(rv);
+	return rv;
+}
+
 int vpp_sdk_scanguard_alert_register(vpp_sdk_scanguard_alert_cb cb, void *arg)
 {
-	int rv = 0;
+	int rv;
 
 	if (!cb)
 		return -EINVAL;
 	vpp_sdk_lock();
 	sg.alert_cb = cb;
 	sg.alert_arg = arg;
-	if (connected()) {
-		if (!sg.subscribed) {
-			rv = note(ops()->want_alerts(true));
-			if (rv) {
-				sg.alert_cb = NULL;
-				sg.alert_arg = NULL;
-			} else {
-				sg.subscribed = true;
-			}
-		}
-	} else {
-		/* 未连接：保留回调，连接后 reconcile() 恢复订阅 */
-		sg.pending = true;
+	rv = sync_subscription();
+	if (rv) {
+		sg.alert_cb = NULL;
+		sg.alert_arg = NULL;
+		sync_subscription();
 	}
 	vpp_sdk_unlock();
 	return rv;
@@ -746,16 +796,47 @@ int vpp_sdk_scanguard_alert_register(vpp_sdk_scanguard_alert_cb cb, void *arg)
 
 int vpp_sdk_scanguard_alert_unregister(void)
 {
-	int rv = 0;
+	int rv;
 
 	vpp_sdk_lock();
-	if (connected() && sg.subscribed)
-		rv = note(ops()->want_alerts(false));
 	sg.alert_cb = NULL;
 	sg.alert_arg = NULL;
-	sg.subscribed = false;
 	sg.q_head = 0;
 	sg.q_n = 0;
+	rv = sync_subscription();
+	vpp_sdk_unlock();
+	return rv;
+}
+
+int vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg)
+{
+	int rv;
+
+	if (!cb)
+		return -EINVAL;
+	vpp_sdk_lock();
+	sg.audit_cb = cb;
+	sg.audit_arg = arg;
+	rv = sync_subscription();
+	if (rv) {
+		sg.audit_cb = NULL;
+		sg.audit_arg = NULL;
+		sync_subscription();
+	}
+	vpp_sdk_unlock();
+	return rv;
+}
+
+int vpp_sdk_scanguard_audit_unregister(void)
+{
+	int rv;
+
+	vpp_sdk_lock();
+	sg.audit_cb = NULL;
+	sg.audit_arg = NULL;
+	sg.aq_head = 0;
+	sg.aq_n = 0;
+	rv = sync_subscription();
 	vpp_sdk_unlock();
 	return rv;
 }
@@ -794,6 +875,25 @@ int vpp_sdk_scanguard_poll(uint32_t timeout_ms)
 		if (cb)
 			cb(&a, arg);
 	}
+	for (;;) {
+		struct vpp_sdk_scanguard_audit a;
+		vpp_sdk_scanguard_audit_cb cb;
+		void *arg;
+
+		vpp_sdk_lock();
+		if (sg.aq_n == 0) {
+			vpp_sdk_unlock();
+			break;
+		}
+		a = sg.aq[sg.aq_head];
+		sg.aq_head = (sg.aq_head + 1) % SG_QUEUE_MAX;
+		sg.aq_n--;
+		cb = sg.audit_cb;
+		arg = sg.audit_arg;
+		vpp_sdk_unlock();
+		if (cb)
+			cb(&a, arg);
+	}
 	return 0;
 }
 
@@ -812,6 +912,19 @@ void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a)
 	sg.q_n++;
 }
 
+void vpp_sdk_scanguard_audit_ingest(const struct vpp_sdk_scanguard_audit *a)
+{
+	size_t idx;
+
+	if (!a || !sg.audit_cb)
+		return;
+	if (sg.aq_n == SG_QUEUE_MAX)
+		return;
+	idx = (sg.aq_head + sg.aq_n) % SG_QUEUE_MAX;
+	sg.aq[idx] = *a;
+	sg.aq_n++;
+}
+
 uint64_t vpp_sdk_scanguard_alert_dropped(void)
 {
 	uint64_t v;
@@ -822,12 +935,34 @@ uint64_t vpp_sdk_scanguard_alert_dropped(void)
 	return v;
 }
 
-int vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg)
+int vpp_sdk_scanguard_audit_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard_audit_cb cb, void *arg,
+				 uint32_t *next)
 {
-	(void)arg;
-	if (!cb)
-		return -EINVAL;
-	return -ENOSYS;
+	struct vpp_sdk_scanguard_audit *rows;
+	size_t n = 0, i;
+	int rv = page_args(max, cb != NULL);
+
+	if (rv)
+		return rv;
+	rows = calloc(VPP_SDK_SG_DUMP_PAGE_MAX, sizeof(*rows));
+	if (!rows)
+		return -ENOMEM;
+	vpp_sdk_lock();
+	if (!connected()) {
+		vpp_sdk_unlock();
+		free(rows);
+		return -ENODEV;
+	}
+	rv = note(ops()->audit_page(start, max, rows, &n));
+	if (rv == 0) {
+		for (i = 0; i < n; i++)
+			cb(&rows[i], arg);
+		if (next)
+			*next = n == max ? start + (uint32_t)n : 0;
+	}
+	vpp_sdk_unlock();
+	free(rows);
+	return rv;
 }
 
 /* ---------------- 导入与对账 ---------------- */
@@ -952,9 +1087,9 @@ int vpp_sdk_scanguard_reconcile(void)
 			}
 		}
 	}
-	if (sg.alert_cb) {
-		rv = note(ops()->want_alerts(true));
-		sg.subscribed = rv == 0;
+	if (sg.alert_cb || sg.audit_cb) {
+		sg.subscribed = false;
+		rv = sync_subscription();
 		if (rv) {
 			if (!first)
 				first = rv;

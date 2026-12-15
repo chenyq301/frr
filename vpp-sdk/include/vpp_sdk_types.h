@@ -326,6 +326,9 @@ struct vpp_sdk_scanguard_caps {
 	uint32_t workers;
 	bool     sgcore_available;
 	uint32_t alert_rate_per_s;	/* 插件当前值 */
+	uint32_t max_ifs;		/* P-6：接口数上限（影子与插件共同受限） */
+	uint32_t alert_ring;		/* P-6：告警环深度 */
+	uint32_t audit_retain;		/* P-6：审计保留条数（C-20，sgcore 参数） */
 };
 
 /* 统计（快照，无清零；口径见 01 §3.7）。 */
@@ -371,7 +374,7 @@ struct vpp_sdk_scanguard_alert {
 	uint64_t degraded_since_ms;
 };
 
-/* 审计（接口预留，C-20；插件侧待实现）。 */
+/* 审计（C-20）：插件环形记录，事件推送与分页查询（P-8）。 */
 enum vpp_sdk_scanguard_audit_op {
 	VPP_SDK_SG_AUDIT_ATTACK_SET = 1,
 	VPP_SDK_SG_AUDIT_IF_CLEAR,

@@ -38,7 +38,7 @@ int vpp_sdk_scanguard_attack_get(const char *ifname, enum vpp_sdk_scanguard_atta
 int vpp_sdk_scanguard_attack_status_get(const char *ifname, enum vpp_sdk_scanguard_attack attack,
 					struct vpp_sdk_scanguard_attack_status *out);
 int vpp_sdk_scanguard_attack_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard_attack_cb cb, void *arg,
-				  uint32_t *next);
+				  uint32_t *next);	/* 分页：序号为已配置行的顺序（接口、类） */
 int vpp_sdk_scanguard_if_clear(const char *ifname, const char *reason);
 
 /* ---- 统计 ---- */
@@ -52,7 +52,10 @@ int      vpp_sdk_scanguard_alert_register(vpp_sdk_scanguard_alert_cb cb, void *a
 int      vpp_sdk_scanguard_alert_unregister(void);
 int      vpp_sdk_scanguard_poll(uint32_t timeout_ms);
 uint64_t vpp_sdk_scanguard_alert_dropped(void);
-int      vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg);	/* 预留：-ENOSYS */
+int      vpp_sdk_scanguard_audit_register(vpp_sdk_scanguard_audit_cb cb, void *arg);
+int      vpp_sdk_scanguard_audit_unregister(void);
+int      vpp_sdk_scanguard_audit_dump(uint32_t start, uint32_t max, vpp_sdk_scanguard_audit_cb cb, void *arg,
+				      uint32_t *next);
 
 /* ---- 导入与对账（02 §6） ---- */
 int  vpp_sdk_scanguard_import(void);		/* 影子为空时从插件导入；否则 -EBUSY */

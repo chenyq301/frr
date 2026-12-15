@@ -47,6 +47,16 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 # libvapiclient 只有 vapi_*，不含 stats。
 LDLIBS    = -lvppapiclient -lvapiclient -lvppinfra
 
+# srcpolicy 后端：默认为 vapi 桩（全部 -ENOSYS）；VPP_SDK_ENABLE_SRCPOLICY=1 时编入 sgcore vapi 后端
+# （需要 sgcore 的 vapi 头文件，见 VPP_SDK_EXTRA_INCLUDES）。
+ifeq ($(VPP_SDK_ENABLE_SRCPOLICY),1)
+SRCPOLICY_BE = src/vpp_sdk_srcpolicy_vapi.c
+SRCPOLICY_DEFS = -DVPP_SDK_ENABLE_SRCPOLICY
+else
+SRCPOLICY_BE = src/vpp_sdk_srcpolicy_be.c
+SRCPOLICY_DEFS =
+endif
+
 # scanguard 插件在新方案中尚未实现，默认不编入 libvppsdk.so（避免依赖
 # 其 vapi 头）。等插件就绪后以 VPP_SDK_ENABLE_SCANGUARD=1 打开。
 ifeq ($(VPP_SDK_ENABLE_SCANGUARD),1)
@@ -64,7 +74,7 @@ SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosgu
        src/vpp_sdk_bond.c src/vpp_sdk_bond_util.c \
        src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
        $(SCANGUARD_SRCS) \
-       src/vpp_sdk_srcpolicy.c src/vpp_sdk_srcpolicy_be.c \
+       src/vpp_sdk_srcpolicy.c $(SRCPOLICY_BE) \
        src/vpp_sdk_stats_delta.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libvppsdk.so
@@ -89,11 +99,12 @@ TEST_BOND_LIVE = tests/test_bond_live
 TEST_SRCPOLICY_TYPES = tests/test_srcpolicy_types
 TEST_SRCPOLICY_MOCK = tests/test_srcpolicy_mock
 TEST_SCANGUARD_LIVE = tests/test_scanguard_live
+TEST_SRCPOLICY_LIVE = tests/test_srcpolicy_live
 
 all: $(LIB)
 
 $(LIB): $(SRCS)
-	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) $(VPP_SDK_DEFS) $(SCANGUARD_DEFS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) $(VPP_SDK_DEFS) $(SCANGUARD_DEFS) $(SRCPOLICY_DEFS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(TEST_UTIL): tests/test_util.c src/vpp_sdk_util.c src/vpp_sdk_util.h
 	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ tests/test_util.c src/vpp_sdk_util.c
@@ -204,6 +215,14 @@ $(TEST_SRCPOLICY_MOCK): tests/test_srcpolicy_mock.c tests/mock_srcpolicy.c tests
 
 # if 模块 live 测试：链接真实 libvppsdk，需要 VPP 运行时（不参加 make test）。
 # scanguard 在线联调（需要运行中的 VPP，加载 sgcore 与 scanguard 插件；需 VPP_SDK_ENABLE_SCANGUARD=1）。
+# srcpolicy 在线联调（需要运行中的 VPP，加载 sgcore 插件；需 VPP_SDK_ENABLE_SRCPOLICY=1）。
+$(TEST_SRCPOLICY_LIVE): tests/test_srcpolicy_live.c $(LIB) include/vpp_sdk.h include/vpp_sdk_srcpolicy.h
+	$(CC) $(CFLAGS) -Iinclude $(VPP_SDK_EXTRA_INCLUDES) -o $@ tests/test_srcpolicy_live.c \
+		-L. -L$(VPP_LIB_DIR) \
+		-Wl,--allow-shlib-undefined \
+		-Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR) \
+		-lvppsdk -lvapiclient -lvlibapi -lsvm -lvppinfra
+
 $(TEST_SCANGUARD_LIVE): tests/test_scanguard_live.c $(LIB) include/vpp_sdk.h include/vpp_sdk_scanguard.h
 	$(CC) $(CFLAGS) -Iinclude $(VPP_SDK_EXTRA_INCLUDES) -o $@ tests/test_scanguard_live.c \
 		-L. -L$(VPP_LIB_DIR) \

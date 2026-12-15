@@ -655,6 +655,8 @@ int vpp_sdk_srcpolicy_sync_status_get(struct vpp_sdk_srcpolicy_sync_status *out)
 		return -EINVAL;
 	vpp_sdk_lock();
 	rv = note(ops()->sync_status_get(out));
+	if (rv == 0)
+		out->pending = sr.pending;
 	vpp_sdk_unlock();
 	return rv;
 }

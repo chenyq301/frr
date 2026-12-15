@@ -49,9 +49,14 @@ struct vpp_sdk_scanguard_ops {
 	int  (*if_clear)(uint32_t sw_if_index, const char *reason);
 	/*
 	 * 读取行。sw_if_index 为 ~0 表示全部接口。rows 容量为 cap；超出返回 -ENOSPC；
-	 * *n 返回实际条数。
+	 * *n 返回实际条数。attack_rows 为全量读取（后端按页循环）。
 	 */
 	int  (*attack_rows)(uint32_t sw_if_index, struct vpp_sdk_scanguard_row *rows, size_t cap, size_t *n);
+	/* 分页读取（P-2）：序号为已配置行的顺序，返回 [start, start+max) 的行。 */
+	int  (*attack_page)(uint32_t sw_if_index, uint32_t start, uint32_t max,
+			    struct vpp_sdk_scanguard_row *rows, size_t *n);
+	/* 审计分页读取（P-8）：最旧在前。 */
+	int  (*audit_page)(uint32_t start, uint32_t max, struct vpp_sdk_scanguard_audit *rows, size_t *n);
 
 	/* 统计 */
 	int  (*stats_get)(uint32_t sw_if_index, int attack, struct vpp_sdk_scanguard_stats *out);
@@ -74,6 +79,7 @@ void vpp_sdk_unlock(void);
 
 /* 业务层内部入口（vpp_sdk.c / vpp_sdk_vlan.c 使用）。 */
 void vpp_sdk_scanguard_alert_ingest(const struct vpp_sdk_scanguard_alert *a);
+void vpp_sdk_scanguard_audit_ingest(const struct vpp_sdk_scanguard_audit *a);
 void vpp_sdk_scanguard_fini(void);
 
 #ifdef VPP_SDK_SCANGUARD_TEST

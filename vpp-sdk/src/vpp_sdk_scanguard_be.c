@@ -125,6 +125,9 @@ sg_cb_caps_get(struct vapi_ctx_s *ctx, void *cb_ctx, vapi_error_e rv, bool is_la
 			c->out->workers = r->workers;
 			c->out->sgcore_available = r->sgcore_available;
 			c->out->alert_rate_per_s = r->alert_rate_per_s;
+			c->out->max_ifs = r->max_ifs;
+			c->out->alert_ring = r->alert_ring;
+			c->out->audit_retain = r->audit_retain;
 			*c->feat = r->features;	/* SG_FEAT_*（插件能力位） */
 		}
 	}
@@ -408,14 +411,14 @@ sg_be_if_clear(uint32_t sw_if_index, const char *reason)
 }
 
 /*
- * attack_dump（多条应答）。
- *   功能：列出 sw_if_index 上的攻击配置与状态；sw_if_index 为 ~0 时列出全部；
- *   请求字段：sw_if_index；
- *   应答：每个（接口、检测类）一条 attack_details，最后一条 is_last；
- *   注意：行数超过 rows 容量返回 -ENOSPC。
+ * attack_page（P-2，多条应答）。
+ *   功能：读取 sw_if_index 上 [start, start+max) 的攻击行（~0 为全部接口，序号为已配置行的顺序）；
+ *   请求字段：sw_if_index、start、max；
+ *   应答：每行一条 attack_details，控制消息结束；行数少于 max 表示已到末尾。
  */
 static int
-sg_be_attack_rows(uint32_t sw_if_index, struct vpp_sdk_scanguard_row *rows, size_t cap, size_t *n)
+sg_be_attack_page(uint32_t sw_if_index, uint32_t start, uint32_t max,
+		  struct vpp_sdk_scanguard_row *rows, size_t *n)
 {
 	struct sg_rows_call c;
 	vapi_msg_scanguard_attack_dump *msg;
@@ -424,12 +427,124 @@ sg_be_attack_rows(uint32_t sw_if_index, struct vpp_sdk_scanguard_row *rows, size
 
 	memset(&c, 0, sizeof(c));
 	c.rows = rows;
-	c.cap = cap;
+	c.cap = max;
 	msg = vapi_alloc_scanguard_attack_dump(vpp_sdk.ctx);
 	if (!msg)
 		return VPP_SDK_ERR;
 	msg->payload.sw_if_index = sw_if_index;
+	msg->payload.start = start;
+	msg->payload.max = max;
 	rv = vapi_scanguard_attack_dump(vpp_sdk.ctx, msg, sg_cb_attack_dump, &c);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	ret = vpp_sdk_wait(&c.call);
+	*n = c.n;
+	if (ret)
+		return ret;
+	return c.overflow ? -ENOSPC : 0;
+}
+
+/*
+ * attack_rows（全量）：按页循环调用 attack_page，直到末页。
+ *   rows 容量为 cap；超出返回 -ENOSPC。
+ */
+static int
+sg_be_attack_rows(uint32_t sw_if_index, struct vpp_sdk_scanguard_row *rows, size_t cap, size_t *n)
+{
+	const uint32_t page = 256;
+	size_t total = 0, got = 0;
+	uint32_t start = 0;
+	int rv;
+
+	*n = 0;
+	for (;;) {
+		size_t room = cap - total;
+		uint32_t want = room < page ? (uint32_t)room : page;
+
+		if (want == 0)
+			return -ENOSPC;
+		rv = sg_be_attack_page(sw_if_index, start, want, rows + total, &got);
+		if (rv)
+			return rv;
+		total += got;
+		start += (uint32_t)got;
+		if (got < want)
+			break;
+	}
+	*n = total;
+	return 0;
+}
+
+/* 审计行（应答）：ts、操作、接口、检测类、原因；接口名由端口表解析。 */
+struct sg_audit_call {
+	struct vpp_call_ctx call;
+	struct vpp_sdk_scanguard_audit *rows;
+	size_t cap;
+	size_t n;
+	bool overflow;
+};
+
+static void
+sg_fill_audit(struct vpp_sdk_scanguard_audit *a, uint64_t ts_ms, uint8_t op, uint32_t sw_if_index,
+	      uint8_t attack, const uint8_t *reason)
+{
+	memset(a, 0, sizeof(*a));
+	a->op = (enum vpp_sdk_scanguard_audit_op)op;
+	a->ts_ms = ts_ms;
+	(void)sg_be_ifname_of(sw_if_index, a->ifname, sizeof(a->ifname));
+	a->attack = attack == 0xff ? -1 : (int)attack;
+	memcpy(a->reason, reason, VPP_SDK_SG_REASON_MAX);
+	a->reason[VPP_SDK_SG_REASON_MAX] = '\0';
+}
+
+static vapi_error_e
+sg_cb_audit_dump(struct vapi_ctx_s *ctx, void *cb_ctx, vapi_error_e rv, bool is_last,
+		 vapi_payload_scanguard_audit_details *d)
+{
+	struct sg_audit_call *c = cb_ctx;
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		c->call.retval = VPP_SDK_ERR;
+		c->call.done = true;
+		return VAPI_OK;
+	}
+	if (is_last) {
+		c->call.done = true;
+		return VAPI_OK;
+	}
+	if (!d)
+		return VAPI_OK;
+	if (c->n >= c->cap) {
+		c->overflow = true;
+		return VAPI_OK;
+	}
+	sg_fill_audit(&c->rows[c->n++], d->ts_ms, d->op, d->sw_if_index, d->attack, d->reason);
+	return VAPI_OK;
+}
+
+/*
+ * audit_dump（P-8，多条应答）。
+ *   功能：读取审计记录 [start, start+max)，最旧在前；
+ *   请求字段：start、max；应答：每条 audit_details，控制消息结束。
+ */
+static int
+sg_be_audit_page(uint32_t start, uint32_t max, struct vpp_sdk_scanguard_audit *rows, size_t *n)
+{
+	struct sg_audit_call c;
+	vapi_msg_scanguard_audit_dump *msg;
+	vapi_error_e rv;
+	int ret;
+
+	memset(&c, 0, sizeof(c));
+	c.rows = rows;
+	c.cap = max;
+	msg = vapi_alloc_scanguard_audit_dump(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.start = start;
+	msg->payload.max = max;
+	rv = vapi_scanguard_audit_dump(vpp_sdk.ctx, msg, sg_cb_audit_dump, &c);
 	if (rv != VAPI_OK)
 		return VPP_SDK_ERR;
 	ret = vpp_sdk_wait(&c.call);
@@ -497,6 +612,31 @@ sg_alert_event_cb(vapi_ctx_t ctx, void *arg, void *msg)
 	return VAPI_OK;
 }
 
+static void
+sg_clear_events(void)
+{
+	vapi_clear_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_alert);
+	vapi_clear_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_audit);
+}
+
+/*
+ * 审计事件回调（scanguard_audit，分发时持锁）：转为业务层审计记录并入队。
+ */
+static vapi_error_e
+sg_audit_event_cb(vapi_ctx_t ctx, void *arg, void *msg)
+{
+	vapi_payload_scanguard_audit *p = msg;
+	struct vpp_sdk_scanguard_audit a;
+
+	(void)ctx;
+	(void)arg;
+	if (!p)
+		return VAPI_OK;
+	sg_fill_audit(&a, p->ts_ms, p->op, p->sw_if_index, p->attack, p->reason);
+	vpp_sdk_scanguard_audit_ingest(&a);
+	return VAPI_OK;
+}
+
 /*
  * want_alerts（autoreply）。
  *   功能：订阅或取消 scanguard_alert 事件；
@@ -510,25 +650,27 @@ sg_be_want_alerts(bool enable)
 	vapi_error_e rv;
 	int ret;
 
-	if (enable)
+	if (enable) {
 		vapi_set_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_alert, sg_alert_event_cb, NULL);
+		vapi_set_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_audit, sg_audit_event_cb, NULL);
+	}
 	memset(&call, 0, sizeof(call));
 	msg = vapi_alloc_scanguard_want_alerts(vpp_sdk.ctx);
 	if (!msg) {
 		if (enable)
-			vapi_clear_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_alert);
+			sg_clear_events();
 		return VPP_SDK_ERR;
 	}
 	msg->payload.enable = enable;
 	rv = vapi_scanguard_want_alerts(vpp_sdk.ctx, msg, sg_cb_want_alerts, &call);
 	if (rv != VAPI_OK) {
 		if (enable)
-			vapi_clear_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_alert);
+			sg_clear_events();
 		return VPP_SDK_ERR;
 	}
 	ret = vpp_sdk_wait(&call);
 	if (!enable || ret != 0)
-		vapi_clear_event_cb(vpp_sdk.ctx, vapi_msg_id_scanguard_alert);
+		sg_clear_events();
 	return ret;
 }
 
@@ -578,6 +720,8 @@ const struct vpp_sdk_scanguard_ops vpp_sdk_scanguard_be_ops = {
 	.attack_set = sg_be_attack_set,
 	.if_clear = sg_be_if_clear,
 	.attack_rows = sg_be_attack_rows,
+	.attack_page = sg_be_attack_page,
+	.audit_page = sg_be_audit_page,
 	.stats_get = sg_be_stats_get,
 	.want_alerts = sg_be_want_alerts,
 	.dispatch = sg_be_dispatch,
