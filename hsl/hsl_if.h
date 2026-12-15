@@ -64,6 +64,8 @@ int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 		      uint32_t *gport, uint16_t *l3if_id);
 int hsl_if_svi_delete(uint16_t vlan);
 int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex);
+/* 取 SVI（VPP BVI）接口 MAC（zebra 的 SVI 接口 hw_addr 对齐用）。 */
+int hsl_if_svi_mac(uint16_t vlan, uint8_t mac[6]);
 struct hsl_if_entry *hsl_if_svi_lookup(uint16_t vlan);
 struct hsl_if_entry *hsl_if_lookup_ifindex(uint32_t ifindex);
 /*

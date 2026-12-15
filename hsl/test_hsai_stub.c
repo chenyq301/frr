@@ -107,6 +107,7 @@ int hsai_agg_group_destroy(uint8_t tid) { (void)tid; return HSAI_STATUS_OK; }
 int hsai_agg_group_get(uint8_t tid, struct hsai_agg_group_info *out)
 { (void)tid; if (out) out->tid = tid; return HSAI_STATUS_OK; }
 int hsai_agg_group_gport_get(uint8_t tid, uint32_t *g) { (void)tid; if (g) *g = 0; return HSAI_STATUS_OK; }
+int hsai_agg_group_set_admin(uint8_t tid, bool up) { (void)tid; (void)up; return HSAI_STATUS_OK; }
 int hsai_agg_group_member_port_add(uint8_t tid, uint32_t g) { (void)tid; (void)g; return HSAI_STATUS_OK; }
 int hsai_agg_group_member_port_add_ex(uint8_t tid, uint32_t g, bool p, bool l)
 { (void)tid; (void)g; (void)p; (void)l; return HSAI_STATUS_OK; }

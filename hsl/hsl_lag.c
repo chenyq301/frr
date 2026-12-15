@@ -548,19 +548,45 @@ int hsl_lag_member_add(uint32_t lag_id, const char *name, uint32_t ifindex,
 			m->gport = 0;
 		m->selected = selected;
 		m->carrier_up = true;
+		m->hardware = false;
 
-		if (lag_sync_selected(g) != 0) {
-			*m = old;
-			if (was_new) {
-				memset(m, 0, sizeof(*m));
-				g->member_count--;
+		/*
+		 * 成员添加/删除走 HSAI 成员接口（而非整组 replace_ports）：
+		 *   selected 成员 -> hsl_sdk_ctc_lag_member_add(tid, gport)
+		 *     -> hsai_agg_group_member_port_add -> vpp_sdk_bond_member_add；
+		 *   非 selected 成员只记录 HSL 状态（VPP bond 只含 selected 成员，
+		 *   选中变化时在 set_selected 里 add/del）。
+		 */
+		if (selected) {
+			if (!m->gport) {
+				*m = old;
+				if (was_new) {
+					memset(m, 0, sizeof(*m));
+					g->member_count--;
+				}
+				HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+					"LAG %s member %s has no gport", g->name,
+					name);
+				return HSL_ERR_SDK;
 			}
-			return HSL_ERR_SDK;
+			if (hsl_sdk_ctc_lag_member_add(g->tid, m->gport) != HSL_OK) {
+				*m = old;
+				if (was_new) {
+					memset(m, 0, sizeof(*m));
+					g->member_count--;
+				}
+				HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+					"LAG %s member %s add failed (gport=%u)",
+					g->name, name, m->gport);
+				return HSL_ERR_SDK;
+			}
+			m->hardware = true;
 		}
 	}
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
-		"LAG member add: %s/%s ifindex=%u port_index=%u selected=%d lag_id=%u",
-		g->name, name, ifindex, port_index, selected, g->lag_id);
+		"LAG member add: %s/%s ifindex=%u port_index=%u gport=%u selected=%d hardware=%d lag_id=%u",
+		g->name, name, ifindex, port_index, m->gport, selected,
+		m->hardware, g->lag_id);
 	return HSL_OK;
 }
 
@@ -572,15 +598,23 @@ int hsl_lag_member_del(uint32_t lag_id, const char *name)
 
 	if (!g || !m)
 		return HSL_ERR_NOENT;
-	{
-		struct hsl_lag_member old = *m;
-
-		m->used = false;
-		if (lag_sync_selected(g) != 0) {
-			*m = old;
+	/*
+	 * 成员删除：若成员已下发到转发面（hardware），调成员删除接口
+	 *   hsl_sdk_ctc_lag_member_del(tid, gport)
+	 *     -> hsai_agg_group_member_port_del
+	 *       -> vpp_sdk_bond_member_remove(bond, member)（按组校验归属）；
+	 *   未下发（非 selected）只删 HSL 记录。
+	 */
+	if (m->hardware && m->gport) {
+		if (hsl_sdk_ctc_lag_member_del(g->tid, m->gport) != HSL_OK) {
+			HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+				"LAG %s member %s del failed (gport=%u)",
+				g->name, name, m->gport);
 			return HSL_ERR_SDK;
 		}
+		m->hardware = false;
 	}
+	memset(m, 0, sizeof(*m));
 	if (g->member_count)
 		g->member_count--;
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
@@ -599,18 +633,41 @@ int hsl_lag_member_set_selected(uint32_t lag_id, const char *name,
 		return HSL_ERR_NOENT;
 	if (m->selected == selected && m->hardware == selected)
 		return HSL_OK;
-	{
-		bool old = m->selected;
-
-		m->selected = selected;
-		if (lag_sync_selected(g) != 0) {
-			m->selected = old;
+	/*
+	 * selected 变化 -> 成员 add/del（HSAI 成员接口，而不是整组 replace）：
+	 *   selected=true  -> hsl_sdk_ctc_lag_member_add(tid, gport)
+	 *   selected=false -> hsl_sdk_ctc_lag_member_del(tid, gport)
+	 */
+	if (selected) {
+		if (!m->gport)
 			return HSL_ERR_SDK;
+		if (!m->hardware) {
+			if (hsl_sdk_ctc_lag_member_add(g->tid, m->gport) !=
+			    HSL_OK) {
+				HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+					"LAG %s member %s select add failed",
+					g->name, name);
+				return HSL_ERR_SDK;
+			}
+			m->hardware = true;
 		}
+		m->selected = true;
+	} else {
+		if (m->hardware) {
+			if (hsl_sdk_ctc_lag_member_del(g->tid, m->gport) !=
+			    HSL_OK) {
+				HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+					"LAG %s member %s select del failed",
+					g->name, name);
+				return HSL_ERR_SDK;
+			}
+			m->hardware = false;
+		}
+		m->selected = false;
 	}
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
-		"LAG member select: %s/%s selected=%d lag_id=%u", g->name, name,
-		selected, lag_id);
+		"LAG member select: %s/%s selected=%d hardware=%d lag_id=%u",
+		g->name, name, selected, m->hardware, lag_id);
 	return HSL_OK;
 }
 
@@ -648,6 +705,9 @@ int hsl_lag_group_up(uint32_t lag_id)
 		return HSL_ERR_NOENT;
 	if (lag_sync_selected(g) != 0)
 		return HSL_ERR_SDK;
+	/* 聚合口拉起（VPP BondEthernetN 默认 admin down；L3 聚合口配 IP 后
+	 * 接口 up 才会生成 connected 路由）。 */
+	(void)hsl_sdk_ctc_lag_group_set_admin(g->tid, true);
 	g->up = true;
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
 		"LAG group up: %s lag_id=%u members=%u", g->name, lag_id,
@@ -664,6 +724,7 @@ int hsl_lag_group_down(uint32_t lag_id)
 		return HSL_ERR_NOENT;
 	if (hsl_sdk_ctc_lag_replace_ports(g->tid, NULL, 0) != 0)
 		return HSL_ERR_SDK;
+	(void)hsl_sdk_ctc_lag_group_set_admin(g->tid, false);
 	for (uint16_t i = 0; i < HSL_LAG_MAX_MEMBERS; i++)
 		if (g->members[i].used)
 			g->members[i].hardware = false;

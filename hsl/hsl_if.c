@@ -5,6 +5,7 @@
 
 #include "hsl_if.h"
 #include "hsl_packet.h"
+#include "hsai/hsai_if.h"
 
 #include <errno.h>
 
@@ -296,6 +297,34 @@ int hsl_if_svi_delete(uint16_t vlan)
 struct hsl_if_entry *hsl_if_svi_lookup(uint16_t vlan)
 {
 	return if_find_vlan(vlan);
+}
+
+/*
+ * 取 SVI 的 BVI 接口 MAC（VPP l2_address）。
+ *
+ * 用途：zebra 的 SVI 接口（vlanN）没有内核 netdev，若 hw_addr 为空，
+ * zebra_arp 回复 SVI 地址的 ARP 时会取不到 MAC 或用到成员口 MAC，而 VPP
+ * BD 内只有目的 MAC == BVI MAC 的帧才会送往 BVI（L3）；因此创建 SVI 后
+ * 用 BVI 的真实 MAC 回填 zebra 接口 hw_addr。
+ */
+int hsl_if_svi_mac(uint16_t vlan, uint8_t mac[6])
+{
+	struct hsl_if_entry *e = if_find_vlan(vlan);
+	struct hsai_if_svi_info info;
+	int ret;
+
+	if (!mac)
+		return HSL_ERR_INVAL;
+	if (!e)
+		return HSL_ERR_NOENT;
+	ret = hsl_sdk_ctc_if_svi_get(vlan, &info);
+	if (ret != HSL_OK)
+		return ret;
+	if (!info.mac[0] && !info.mac[1] && !info.mac[2] && !info.mac[3] &&
+	    !info.mac[4] && !info.mac[5])
+		return HSL_ERR_NOENT;
+	memcpy(mac, info.mac, 6);
+	return HSL_OK;
 }
 
 int hsl_if_svi_ifindex(uint16_t vlan, uint32_t *ifindex)

@@ -202,4 +202,13 @@ int hsai_agg_group_global_load_balance_get(uint8_t *load_balance);
 /** 查询最大成员数。 */
 int hsai_agg_group_get_max_members(uint16_t *max_members);
 
+/*
+ * 设置聚合口（LLG 组对应的接口，VPP=BondEthernetN）的管理状态 up/down。
+ *
+ * 为什么需要：VPP bond_create 创建的 BondEthernetN 接口默认 admin down，
+ * 即使成员已 selected 也不会转发；HSL 在 LAG 组握手完成（group up）后
+ * 需把聚合口拉起（L3 口配 IP 后 connected 路由才会生效）。
+ */
+int hsai_agg_group_set_admin(uint8_t tid, bool up);
+
 #endif /* HSAI_AGG_H */

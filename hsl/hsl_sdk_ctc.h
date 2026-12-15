@@ -421,6 +421,9 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 			      const char *ifname, uint32_t *gport,
 			      uint16_t *l3if_id);
 int hsl_sdk_ctc_if_svi_delete(uint16_t vlan);
+/* 查询 SVI 信息（含 BVI MAC）：hsai_if_svi_get -> struct hsai_if_svi_info（hsai_if.h）。 */
+struct hsai_if_svi_info;
+int hsl_sdk_ctc_if_svi_get(uint16_t vlan, struct hsai_if_svi_info *info);
 
 /*
  * 接口 IP 地址增删（物理口 / SVI 通用）。
@@ -745,9 +748,21 @@ int hsl_sdk_ctc_lag_init(void);
 int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
 				 uint8_t *port_index, uint32_t *gport);
 int hsl_sdk_ctc_lag_group_destroy(uint8_t tid);
+int hsl_sdk_ctc_lag_group_set_admin(uint8_t tid, bool up);
 int hsl_sdk_ctc_lag_group_get(uint8_t tid, struct hsl_ctc_lag_group *g);
 int hsl_sdk_ctc_lag_add_port(uint8_t tid, uint8_t port_index);
 int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index);
+/*
+ * AGG 成员添加/删除（gport 维度，VPP 后端 gport = 成员 sw_if_index）。
+ *
+ * 与 add_port/remove_port（uint8_t port_index，板卡合成索引）对应：
+ *   VPP 的成员 sw_if_index 可能 > 255，不能经 uint8_t 截断，用 gport 直传；
+ *   链路：hsai_agg_group_member_port_add/_del(tid, gport)
+ *         -> vpp_sdk_bond_member_add / vpp_sdk_bond_member_remove(bond, gport)。
+ * 成员不在组内按幂等成功；tid 不存在返回 HSL_ERR_NOENT。
+ */
+int hsl_sdk_ctc_lag_member_add(uint8_t tid, uint32_t gport);
+int hsl_sdk_ctc_lag_member_del(uint8_t tid, uint32_t gport);
 int hsl_sdk_ctc_lag_replace_ports(uint8_t tid, const uint8_t *ports,
 				  uint16_t count);
 int hsl_sdk_ctc_lag_get_ports(uint8_t tid, uint8_t *ports, uint16_t *count);

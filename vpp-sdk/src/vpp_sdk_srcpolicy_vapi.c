@@ -478,6 +478,8 @@ sr_cb_verdict_dump(struct vapi_ctx_s *ctx, void *cb_ctx, vapi_error_e rv, bool i
 /* 消息不可用（插件未加载）返回 -ENOTSUP，不发送请求。 */
 #define SR_NEED_MSG(id)                                                     \
 	do {                                                                \
+		if (!vpp_sdk.ctx)                                           \
+			return -ENODEV;                                    \
 		if (!vapi_is_msg_available(vpp_sdk.ctx, id))                \
 			return -ENOTSUP;                                    \
 	} while (0)

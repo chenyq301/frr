@@ -19,6 +19,9 @@
  */
 #include "hsai/hsai.h"
 #include "hsai/hsai_route.h"
+/* hsl_lag_group_by_ifindex / hsl_lag_group_find / hsl_lag_name_valid：
+ * 聚合口（aggN）不在 hsl_if 表中，host/route 的 gport 需从 LAG 组解析。 */
+#include "hsl_lag.h"
 
 static int route_hsai_rc_to_hsl(int rc)
 {
@@ -441,6 +444,7 @@ void hsl_route_host_down(struct hsl_host_entry *host)
 static int host_resolve_gport(struct hsl_host_entry *host)
 {
 	struct hsl_if_entry *ifp;
+	struct hsl_lag_group *lag;
 
 	if (host->key.vlan != 0) {
 		ifp = hsl_if_svi_lookup(host->key.vlan);
@@ -450,6 +454,18 @@ static int host_resolve_gport(struct hsl_host_entry *host)
 		host->l3if_id = ifp->l3if_id;
 		if (host->key.ifindex == 0)
 			host->key.ifindex = ifp->ifindex;
+		return HSL_OK;
+	}
+
+	/*
+	 * 聚合口（aggN）上的邻居/主机路由（如 AGG1 互联场景的静态 ARP）：
+	 * agg 不在 hsl_if 表里，gport 在 hsl_lag 组对象（VPP = bond sw_if_index）；
+	 * 按 zebra 登记的内核 bond ifindex（hsl_lag_group_set_ifindex）查找。
+	 */
+	lag = hsl_lag_group_by_ifindex(host->key.ifindex);
+	if (lag && lag->gport) {
+		host->gport = lag->gport;
+		host->l3if_id = 0;
 		return HSL_OK;
 	}
 

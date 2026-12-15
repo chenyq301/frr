@@ -266,6 +266,7 @@ int hsai_vpp_if_svi_get(uint16_t vlan, struct hsai_if_svi_info *info)
 	info->gport = si.bvi_sw_if_index;
 	info->l3if_id = (uint16_t)(0x100 + vlan);
 	info->up = si.bvi_in_bd && si.admin_up;
+	memcpy(info->mac, si.mac, 6);
 	return 0;
 }
 

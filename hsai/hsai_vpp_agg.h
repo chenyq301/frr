@@ -157,6 +157,12 @@ static inline int hsai_vpp_agg_group_get_max_members(uint16_t *max_members)
 	return -1;
 }
 
+static inline int hsai_vpp_agg_group_set_admin(uint8_t tid, bool up)
+{
+	(void)tid; (void)up;
+	return -1;
+}
+
 #else /* HSL_USE_VPP_SDK：真实实现声明 */
 
 int hsai_vpp_agg_module_init(void);
@@ -184,6 +190,7 @@ int hsai_vpp_agg_group_load_balance_get(uint8_t tid, uint8_t *lb);
 int hsai_vpp_agg_group_global_load_balance_set(uint8_t lb);
 int hsai_vpp_agg_group_global_load_balance_get(uint8_t *lb);
 int hsai_vpp_agg_group_get_max_members(uint16_t *max_members);
+int hsai_vpp_agg_group_set_admin(uint8_t tid, bool up);
 
 #endif /* HSL_USE_VPP_SDK */
 

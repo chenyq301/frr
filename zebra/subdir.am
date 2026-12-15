@@ -429,14 +429,9 @@ xntapptpldir = $(datadir)/frr/xnt_app/hsai
 
 # 两种板型模板都分发，便于现场按 hardware_model 切换。
 dist_frrportmap_DATA =
-if HAVE_VPP_SDK
 dist_frrportmap_DATA += hsai/port-mapping.json
-else
-dist_frrportmap_DATA += xnt_app/hsai/port-mapping.json
-endif
 
 dist_hsaitpl_DATA = hsai/port-mapping.json
-dist_xntapptpl_DATA = xnt_app/hsai/port-mapping.json
 
 # Interfaces used internally by the switch/packet dataplane or by test labs.
 # They remain in the kernel but must not become zebra interfaces.
@@ -445,6 +440,4 @@ dist_zebra_ignore_DATA = \
 	zebra/zebra-ignore.json
 
 EXTRA_DIST += \
-	hsai/port-mapping.json \
-	xnt_app \
-	xnt_tl_doc
+	hsai/port-mapping.json

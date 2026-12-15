@@ -206,6 +206,7 @@ int hsai_vpp_agg_group_get(uint8_t t, struct hsai_agg_group_info *o)
 int hsai_vpp_agg_group_get_ports(uint8_t t, uint32_t *g, uint16_t *c)
 { (void)t;(void)g; if (c) *c = 0; return 0; }
 int hsai_vpp_agg_group_get_max_members(uint16_t *m) { if (m) *m = 32; return 0; }
+int hsai_vpp_agg_group_set_admin(uint8_t t, bool up) { (void)t; (void)up; return 0; }
 int hsai_vpp_agg_group_gport_get(uint8_t t, uint32_t *g) { (void)t; if (g) *g = 0; return 0; }
 int hsai_vpp_agg_group_member_port_add_ex(uint8_t t, uint32_t g, bool p, bool l)
 { (void)t;(void)g;(void)p;(void)l; return 0; }

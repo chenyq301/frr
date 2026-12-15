@@ -440,6 +440,7 @@ struct vpp_sdk_svi_info {
 	bool link_up;
 	uint32_t ip4_table;		/* IPv4 VRF 表 */
 	uint32_t ip6_table;		/* IPv6 VRF 表 */
+	uint8_t mac[6];			/* BVI 接口 MAC（VPP l2_address；0=未取到） */
 };
 
 /* 回调：每个 port 一条；返回 false 时 SDK 停止遍历。 */
@@ -1837,8 +1838,24 @@ int vpp_sdk_bond_member_add(uint32_t bond_sw_if_index,
 
 /**
  * 成员移出 bond。幂等：成员不在任何 bond 时返回 0。
+ *
+ * 注意：VPP 的 bond_detach_member 只按成员 sw_if_index（无 bond 参数），
+ * 无法校验成员是否属于指定 bond；需要按组删除成员请用
+ * vpp_sdk_bond_member_remove()。
  */
 int vpp_sdk_bond_member_del(uint32_t member_sw_if_index);
+
+/**
+ * 成员从指定 bond 移出（bond 维度校验）。
+ *
+ * 实现：dump 该 bond 的成员，确认 member 在其内才调用 bond_detach_member；
+ *       不在该 bond（或已不存在）按幂等返回 0；member 属于其它 bond 不会被误删
+ *       （返回 0 且不动作）。
+ * @param bond_sw_if_index   bond 的 sw_if_index；
+ * @param member_sw_if_index 成员 sw_if_index。
+ */
+int vpp_sdk_bond_member_remove(uint32_t bond_sw_if_index,
+			       uint32_t member_sw_if_index);
 
 /**
  * 遍历某 bond 的成员。回调返回 false 可提前停止。

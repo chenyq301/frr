@@ -52,6 +52,9 @@ struct hsai_if_svi_info {
 	uint32_t gport;		/* 逻辑端口（VPP 后端=BVI 的 sw_if_index） */
 	uint16_t l3if_id;	/* 三层接口 id（VPP 后端沿用 HSL 合成值） */
 	bool up;		/* 是否可转发（BVI admin up 且已入 BD） */
+	uint8_t mac[6];		/* BVI 接口 MAC（VPP 后端 l2_address；zebra
+				 * ARP 回复 SVI 地址时需用它，保证与 VPP BVI
+				 * 的 MAC 一致，否则 BD 内 l2-fwd 反射丢弃） */
 };
 
 /* ---- 端口 ---- */

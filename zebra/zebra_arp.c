@@ -357,19 +357,31 @@ static void zebra_arp_handle_request(struct interface *ifp,
 	if (!ifp || !sha || !spa.s_addr || !tpa.s_addr)
 		return;
 
-	local_tpa = if_lookup_address_local(&tpa, AF_INET, ifp->vrf->vrf_id) !=
-		    NULL;
-	if (local_tpa) {
-		if (zebra_arp_mac(ifp, mac) < 0)
+	{
+		struct interface *owner = NULL;
+
+		local_tpa = (owner = if_lookup_address_local(
+				     &tpa, AF_INET, ifp->vrf->vrf_id)) != NULL;
+		/*
+		 * 请求从成员口（to-hX）上送，而本机地址在 SVI（vlanN）上：
+		 * 回复需用地址所属接口（SVI）的 MAC（= VPP BVI MAC），
+		 * 这样对端把后续报文发给 BVI MAC，VPP 才会把帧送往 BVI(L3)。
+		 */
+		if (local_tpa) {
+			struct interface *reply_ifp = owner ? owner : ifp;
+
+			if (zebra_arp_mac(reply_ifp, mac) < 0)
+				return;
+			(void)tha;
+			(void)zebra_arp_send_frame(ifp, sha, mac, ARPOP_REPLY,
+						   tpa, spa, sha);
+			zlog_debug(
+				"ARP: reply on %s (via %s) for %pI4: %pI4 is-at %02x:%02x:%02x:%02x:%02x:%02x",
+				ifp->name, reply_ifp->name, &spa, &tpa,
+				mac[0], mac[1], mac[2], mac[3], mac[4],
+				mac[5]);
 			return;
-		(void)tha;
-		(void)zebra_arp_send_frame(ifp, sha, mac, ARPOP_REPLY, tpa,
-					   spa, sha);
-		zlog_debug(
-			"ARP: reply on %s: %pI4 is-at %02x:%02x:%02x:%02x:%02x:%02x",
-			ifp->name, &tpa, mac[0], mac[1], mac[2], mac[3],
-			mac[4], mac[5]);
-		return;
+		}
 	}
 
 	ai = zebra_arp_if_find(ifp);

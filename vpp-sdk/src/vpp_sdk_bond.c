@@ -907,6 +907,102 @@ int vpp_sdk_bond_member_dump(uint32_t bond_sw_if_index,
 }
 
 /*
+ * 成员从指定 bond 移出（bond 维度校验）。
+ *
+ * VPP 的 bond_detach_member 只带成员 sw_if_index（无 bond 参数），会把成员
+ * 从它所属的任意 bond detach；因此先 dump 该 bond 的成员确认归属，再调用
+ * detach（避免 HSL tid 传错时误删别的组的成员）。
+ * 幂等：成员不在该 bond（或已不存在）返回 0。
+ */
+int vpp_sdk_bond_member_remove(uint32_t bond_sw_if_index,
+			       uint32_t member_sw_if_index)
+{
+	struct bond_member_dump_ctx c;
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_bond_detach_member *msg;
+	vapi_error_e rv;
+	int rc;
+	bool member_in_bond = false;
+	uint32_t i;
+
+	if (!bond_sw_if_index || !member_sw_if_index ||
+	    bond_sw_if_index == member_sw_if_index)
+		return -EINVAL;
+
+	vpp_sdk_lock();
+	if (!vpp_sdk_is_ready()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+	if (!bond_supported_cached) {
+		vpp_sdk_unlock();
+		return -ENOSYS;
+	}
+
+	/* 1) 确认成员属于该 bond；dump 失败按错误返回。 */
+	memset(&c, 0, sizeof(c));
+	rc = bond_member_dump_locked(bond_sw_if_index, &c);
+	if (rc != 0) {
+		vpp_sdk_unlock();
+		return rc;
+	}
+	for (i = 0; i < c.n && i < VPP_SDK_BOND_MAX_MEMBERS; i++) {
+		if (c.out[i] == member_sw_if_index) {
+			member_in_bond = true;
+			break;
+		}
+	}
+	if (!member_in_bond) {
+		/* 成员不在该 bond：幂等成功，不 detach（可能在别的 bond）。 */
+		vpp_sdk_unlock();
+		vpp_sdk_clear_error();
+		return 0;
+	}
+
+	/* 2) VPP bond_detach_member { sw_if_index（成员） }。 */
+	msg = vapi_alloc_bond_detach_member(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("bond_detach_member: alloc failed");
+		vpp_sdk_unlock();
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = member_sw_if_index;
+	rv = vapi_bond_detach_member(vpp_sdk.ctx, msg, bond_detach_member_cb,
+				     &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_set_error("bond_detach_member: send failed: %d",
+				  (int)rv);
+		vpp_sdk_unlock();
+		return VPP_SDK_ERR;
+	}
+	rc = vpp_sdk_wait(&call);
+	if (rc != 0 && rc != VPP_ERR_INVALID_SW_IF &&
+	    rc != VPP_ERR_INVALID_INTERFACE) {
+		vpp_sdk_unlock();
+		return rc;
+	}
+
+	/* 3) 更新影子成员集合。 */
+	{
+		struct vpp_sdk_bond_shadow *g =
+			vpp_bond_shadow_find_idx(bond_sw_if_index);
+
+		if (g) {
+			for (uint16_t k = 0; k < g->nmembers; k++) {
+				if (g->members[k] == member_sw_if_index) {
+					g->members[k] =
+						g->members[--g->nmembers];
+					break;
+				}
+			}
+		}
+	}
+	vpp_sdk_clear_error();
+	vpp_sdk_unlock();
+	return 0;
+}
+
+/*
  * 设置成员权重。
  *
  * VPP binary API：sw_interface_set_bond_weight { sw_if_index, weight }

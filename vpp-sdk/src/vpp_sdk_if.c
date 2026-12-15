@@ -1313,6 +1313,7 @@ struct if_dump_entry {
 	uint16_t sub_outer_vlan_id;
 	uint16_t sub_inner_vlan_id;
 	uint32_t sub_if_flags;
+	uint8_t mac[6];
 	char name[65];
 };
 
@@ -1362,6 +1363,7 @@ static vapi_error_e if_dump_cb(struct vapi_ctx_s *ctx, void *arg,
 		e->sub_outer_vlan_id = reply->sub_outer_vlan_id;
 		e->sub_inner_vlan_id = reply->sub_inner_vlan_id;
 		e->sub_if_flags = reply->sub_if_flags;
+		memcpy(e->mac, reply->l2_address, 6);
 		memcpy(e->name, reply->interface_name, 64);
 		e->name[64] = '\0';
 		d->count++;
@@ -2545,6 +2547,7 @@ int vpp_sdk_svi_get(uint16_t vlan, struct vpp_sdk_svi_info *out)
 			if (entries[i].sw_if_index != bvi_idx)
 				continue;
 			mtu = entries[i].mtu;
+			memcpy(out->mac, entries[i].mac, 6);
 			out->admin_up = !!(entries[i].flags &
 					   IF_STATUS_API_FLAG_ADMIN_UP);
 			out->link_up = !!(entries[i].flags &

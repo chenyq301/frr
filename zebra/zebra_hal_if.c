@@ -59,6 +59,26 @@ int zebra_hal_if_svi_create(struct interface *ifp, uint16_t vlan)
 	/* Wake HOSTs that were waiting for this SVI/gport. */
 	(void)hsl_route_svi_ready(vlan, gport, l3if_id);
 
+	/*
+	 * SVI 接口 hw_addr 对齐 VPP BVI 的 MAC：
+	 *   - zebra 的 vlanN 是伪接口，无内核 netdev，无法 ioctl 取 MAC；
+	 *   - zebra_arp 回复 SVI 地址的 ARP 时，用自己的接口 MAC 作为 sender
+	 *     MAC；而 VPP BD 内只有目的 MAC == BVI MAC 的帧才会送往 BVI(L3)，
+	 *     不一致会被 l2-fwd 反射丢弃；因此把 BVI 的 MAC 写回 ifp->hw_addr。
+	 */
+	{
+		uint8_t mac[6];
+
+		if (hsl_if_svi_mac(vlan, mac) == HSL_OK) {
+			memcpy(ifp->hw_addr, mac, 6);
+			ifp->hw_addr_len = 6;
+			ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_SVI,
+				      "SVI %s hw_addr=%02x:%02x:%02x:%02x:%02x:%02x (BVI MAC)",
+				      ifp->name, mac[0], mac[1], mac[2], mac[3],
+				      mac[4], mac[5]);
+		}
+	}
+
 	{
 		uint32_t svi_ifindex = 0;
 

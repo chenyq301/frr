@@ -290,6 +290,25 @@ int hsl_sdk_ctc_if_svi_create(uint16_t vlan, uint32_t ifindex,
 	return HSL_OK;
 }
 
+int hsl_sdk_ctc_if_svi_get(uint16_t vlan, struct hsai_if_svi_info *info)
+{
+	int ret;
+
+	if (!info)
+		return HSL_ERR_INVAL;
+	ret = hsai_if_svi_get(vlan, info);
+	switch (ret) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_NOT_EXIST:
+		return HSL_ERR_NOENT;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
 int hsl_sdk_ctc_if_svi_delete(uint16_t vlan)
 {
 	int ret;
@@ -317,8 +336,10 @@ int hsl_sdk_ctc_if_addr_add_del(const char *ifname, uint32_t ifindex,
 				const char *addr, bool is_add, bool del_all)
 {
 	struct hsl_if_entry *ifp = NULL;
+	struct hsl_lag_group *lag = NULL;
 	uint32_t gport;
 	int ret;
+	const char *name = ifname && ifname[0] ? ifname : "-";
 
 	if (!del_all && (!addr || !addr[0]))
 		return HSL_ERR_INVAL;
@@ -328,26 +349,38 @@ int hsl_sdk_ctc_if_addr_add_del(const char *ifname, uint32_t ifindex,
 	 *   1) 按名字（首选）：物理口 to-h1、SVI vlan10 都在 hsl_if 表里；
 	 *   2) 按 ifindex（兜底）：物理口一定有效；伪接口在 NB APPLY
 	 *      阶段 ifindex 可能为 0，因此不能只靠它。
+	 *
+	 * 聚合口（aggN）：聚合口不在 hsl_if 表里，gport 在 hsl_lag 组对象中
+	 * （bond 的 VPP sw_if_index，创建时由 hsl_lag_group_create 得到）。
+	 * 按名字（interface aggN 的 name）或按 zebra 合成/内核 bond ifindex 查组。
 	 */
-	if (ifname && ifname[0])
+	if (ifname && ifname[0]) {
 		ifp = hsl_if_lookup_by_name(ifname);
-	if (!ifp && ifindex)
+		if (!ifp)
+			lag = hsl_lag_group_find(ifname);
+	}
+	if (!ifp && !lag && ifindex) {
 		ifp = hsl_if_lookup_ifindex(ifindex);
-	if (!ifp) {
+		if (!ifp)
+			lag = hsl_lag_group_by_ifindex(ifindex);
+	}
+	if (lag && !lag->gport)
+		lag = NULL;
+	if (!ifp && !lag) {
 		HSL_HSAI_LOG(HSL_DBG_IF | HSL_DBG_ERROR,
-			"if addr %s: %s(ifindex=%u) not mapped", addr,
-			ifname ? ifname : "-", ifindex);
+			"if addr %s: %s(ifindex=%u) not mapped", addr, name,
+			ifindex);
 		return HSL_ERR_NOTSUP;
 	}
-	gport = ifp->gport;
+	gport = ifp ? ifp->gport : lag->gport;
 
 	ret = hsai_if_addr_add_del(gport, addr, is_add, del_all);
 
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_IF,
-		"HSAI-API hsai_if_addr_add_del %s(ifindex=%u) gport=%u "
+		"HSAI-API hsai_if_addr_add_del %s%s(ifindex=%u) gport=%u "
 		"addr=%s add=%d all=%d ret=%d",
-		ifp->name, ifindex, gport, del_all ? "(all)" : addr, is_add,
-		del_all, ret);
+		name, lag ? " [agg]" : "", ifindex, gport,
+		del_all ? "(all)" : addr, is_add, del_all, ret);
 
 	switch (ret) {
 	case HSAI_STATUS_OK:
@@ -1995,6 +2028,21 @@ int hsl_sdk_ctc_lag_group_create(const struct hsl_ctc_lag_group *g,
 #endif
 }
 
+int hsl_sdk_ctc_lag_group_set_admin(uint8_t tid, bool up)
+{
+#ifdef HSL_USE_VPP_SDK
+	/* VPP 后端：hsai_agg_group_set_admin(tid, up) -> vpp_sdk_subif_set_admin
+	 * （聚合口 BondEthernetN 默认 admin down，LAG 组 up 后需拉起）。 */
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS)
+		return HSL_ERR_INVAL;
+	return hsai_status_to_hsl(hsai_agg_group_set_admin(tid, up));
+#else
+	(void)tid;
+	(void)up;
+	return HSL_OK;
+#endif
+}
+
 int hsl_sdk_ctc_lag_group_destroy(uint8_t tid)
 {
 #ifdef HSL_USE_VPP_SDK
@@ -2196,6 +2244,77 @@ int hsl_sdk_ctc_lag_remove_port(uint8_t tid, uint8_t port_index)
 		"HSAI-API hsai_agg_group_member_port_del tid=%u port_index=%u",
 		tid, port_index);
 	return sdk_done("hsai_agg_group_member_port_del", 0);
+#endif
+}
+
+int hsl_sdk_ctc_lag_member_add(uint8_t tid, uint32_t gport)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !gport)
+		return HSL_ERR_INVAL;
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：hsai_agg_group_member_port_add(tid, gport)
+	 *   -> vpp_sdk_bond_member_add(bond, gport)（同组成员幂等）。
+	 */
+	{
+		int rc = hsai_agg_group_member_port_add(tid, gport);
+
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_add tid=%u gport=%u",
+			tid, gport);
+		return HSL_OK;
+	}
+#else
+	/*
+	 * 板卡/宿主参考：HSAI 成员接口按 port_index（uint8_t），由 gport 反查
+	 * port_index 后转调 add_port；查不到时仅记录模拟成功（保持 host 单测）。
+	 */
+	{
+		uint32_t pi = hsl_lag_port_index_by_gport(gport);
+
+		if (pi && pi < HSL_SDK_LAG_MAX_PORTS)
+			return hsl_sdk_ctc_lag_add_port(tid, (uint8_t)pi);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_add tid=%u gport=%u",
+			tid, gport);
+		return sdk_done("hsai_agg_group_member_port_add", 0);
+	}
+#endif
+}
+
+int hsl_sdk_ctc_lag_member_del(uint8_t tid, uint32_t gport)
+{
+	if (!tid || tid > HSL_SDK_LAG_MAX_GROUPS || !gport)
+		return HSL_ERR_INVAL;
+#ifdef HSL_USE_VPP_SDK
+	/*
+	 * VPP 后端：hsai_agg_group_member_port_del(tid, gport)
+	 *   -> vpp_sdk_bond_member_remove(bond, gport)（按组校验归属；
+	 *      成员不在组内幂等成功）。
+	 */
+	{
+		int rc = hsai_agg_group_member_port_del(tid, gport);
+
+		if (rc != HSAI_STATUS_OK)
+			return hsai_status_to_hsl(rc);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_del tid=%u gport=%u",
+			tid, gport);
+		return HSL_OK;
+	}
+#else
+	{
+		uint32_t pi = hsl_lag_port_index_by_gport(gport);
+
+		if (pi && pi < HSL_SDK_LAG_MAX_PORTS)
+			return hsl_sdk_ctc_lag_remove_port(tid, (uint8_t)pi);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_LAG,
+			"HSAI-API hsai_agg_group_member_port_del tid=%u gport=%u",
+			tid, gport);
+		return sdk_done("hsai_agg_group_member_port_del", 0);
+	}
 #endif
 }
 

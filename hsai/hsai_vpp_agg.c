@@ -173,6 +173,17 @@ int hsai_vpp_agg_group_create_ex(uint8_t tid, uint8_t mode, uint8_t lb,
 		return rv;
 	}
 
+	/*
+	 * 说明：bond_create2 的 id=tid 只标识“bond 实例编号”（VPP 侧对
+	 * id 做唯一性检查），vpp-sdk 返回的 sw_if_index 才是后续所有
+	 * vpp_sdk_bond_* 调用的句柄（delete/get/member_add/member_remove/
+	 * member_dump/replace_members/set_mtu/set_mac/... 都按 sw_if_index）。
+	 * 这里把 VPP 返回的 sw_if_index 记入 agg_tbl，并作为 *gport 返回
+	 * 给 HSL（即 hsl_lag_group.gport）；HSL 后续以 gport(= sw_if_index)
+	 * 传回（如成员 gport / route 出接口），HSAI 内部再经
+	 * agg_find_tid(tid) 取 e->sw_if_index 调 vpp-sdk，不会把 tid 当作
+	 * sw_if_index 使用。
+	 */
 	e = &agg_tbl[tid];
 	memset(e, 0, sizeof(*e));
 	e->used = true;
@@ -271,7 +282,12 @@ int hsai_vpp_agg_group_member_port_del(uint8_t tid, uint32_t gport)
 
 	if (!e || !gport)
 		return -EINVAL;
-	rv = vpp_sdk_bond_member_del(gport);
+	/*
+	 * 按组删除成员：vpp_sdk_bond_member_remove(bond, member) 先校验成员
+	 * 属于该 bond 再 detach，避免 tid 传错时 detach 掉其它组的成员。
+	 * 成员不在组内按幂等成功。
+	 */
+	rv = vpp_sdk_bond_member_remove(e->sw_if_index, gport);
 	if (rv != 0)
 		HSAI_LOG(HSL_HSAI_DBG_LAG,
 			 "vpp_agg: member del tid=%u gport=%u rv=%d", tid,
@@ -457,6 +473,22 @@ int hsai_vpp_agg_group_get_max_members(uint16_t *max_members)
 		return -EINVAL;
 	*max_members = VPP_SDK_BOND_MAX_MEMBERS;
 	return 0;
+}
+
+int hsai_vpp_agg_group_set_admin(uint8_t tid, bool up)
+{
+	struct agg_tid_entry *e = agg_find_tid(tid);
+	int rv;
+
+	if (!e)
+		return -ENOENT;
+	/* vpp_sdk_subif_set_admin：按 sw_if_index 设置接口 admin up/down
+	 * （VPP bond 接口 create 后默认 admin down，需在组 up 时拉起）。 */
+	rv = vpp_sdk_subif_set_admin(e->sw_if_index, up);
+	HSAI_LOG(HSAI_DBG_COMMON,
+		 "vpp_agg: tid=%u gport=%u admin up=%d -> %d", tid,
+		 e->sw_if_index, up, rv);
+	return rv;
 }
 
 #endif /* HSL_USE_VPP_SDK */

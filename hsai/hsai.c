@@ -637,6 +637,16 @@ int hsai_agg_group_gport_get(uint8_t tid, uint32_t *gport)
 	}
 }
 
+int hsai_agg_group_set_admin(uint8_t tid, bool up)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_agg_group_set_admin(tid, up));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
 int hsai_agg_group_member_port_add(uint8_t tid, uint32_t gport)
 {
 	return hsai_agg_group_member_port_add_ex(tid, gport, false, false);
