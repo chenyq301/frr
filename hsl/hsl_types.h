@@ -20,6 +20,15 @@
 #define HSL_IFNAME_LEN 16
 #define HSL_MAX(a, b) ((a) > (b) ? (a) : (b))
 
+/* 通用 IPv4 地址/前缀（网络序；sgcore 与 scanguard 共用）。 */
+struct hsl_ip4 {
+	uint8_t addr[4];
+};
+struct hsl_prefix4 {
+	uint8_t addr[4];
+	uint8_t len; /* 0..32，主机位必须为 0 */
+};
+
 enum hsl_status {
 	HSL_OK = 0,
 	HSL_ERR_INVAL = -1,
@@ -30,6 +39,11 @@ enum hsl_status {
 	HSL_ERR_BUSY = -6,
 	HSL_ERR_SDK = -7,
 	HSL_ERR_PARTIAL = -8,
+	/* sgcore/srcpolicy HSL 扩展（沿用 09 §7.1 编号；-11 保留） */
+	HSL_ERR_NOSPC = -9,    /* -ENOSPC */
+	HSL_ERR_PERM = -10,    /* -EPERM */
+	HSL_ERR_NODEV = -12,   /* -ENODEV（未连接 pending / 接口未知） */
+	HSL_ERR_TIMEDOUT = -13,/* -ETIMEDOUT（结果未知） */
 };
 
 /*
@@ -56,6 +70,7 @@ enum hsl_debug_flag {
 	HSL_DBG_FDB = 1u << 12,
 	HSL_DBG_MIRROR = 1u << 13,
 	HSL_DBG_LAGUARD = 1u << 14,
+	HSL_DBG_SGCORE = 1u << 15,
 	HSL_DBG_ALL = 0xffffffffu,
 };
 
@@ -78,6 +93,7 @@ enum hsl_hsai_debug_flag {
 	HSL_HSAI_DBG_FDB = 1u << 8,
 	HSL_HSAI_DBG_COMMON = 1u << 9,
 	HSL_HSAI_DBG_LAGUARD = 1u << 10,
+	HSL_HSAI_DBG_SGCORE = 1u << 12,
 	HSL_HSAI_DBG_ALL = 0xffffffffu,
 };
 
@@ -102,6 +118,8 @@ void hsl_hsai_log(unsigned int flag, const char *fmt, ...);
 void hsl_log_raw(const char *fmt, ...);
 unsigned int hsl_hsai_flag_from_hsl(unsigned int hsl_flag);
 const char *hsl_status_str(enum hsl_status st);
+/* SDK 负 errno -> HSL 状态码（未知负值返回 HSL_ERR_SDK）。 */
+int hsl_status_from_errno(int rv);
 
 #define HSL_LOG(flag, fmt, ...) hsl_log((flag), fmt, ##__VA_ARGS__)
 

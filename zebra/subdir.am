@@ -35,14 +35,16 @@ zebra_zebra_LDADD = lib/libfrr.la $(LIBCAP) $(LIBYANG_LIBS) $(UST_LIBS)
 
 # 基础 CPPFLAGS 必须在条件块之前定义，否则非 VPP 构建时
 # automake 会把 zebra_zebra_CPPFLAGS 生成为空，导致找不到 zebra.h。
-zebra_zebra_CPPFLAGS = $(AM_CPPFLAGS)
+# vpp-sdk/include 必须无条件加入：vpp_sdk_types.h 是纯类型头，
+# HSAI（hsai_srcpolicy.h 等）在非 VPP 构建也需要包含它。
+zebra_zebra_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/vpp-sdk/include
 
 # VPP SDK backend: linked into zebra like libhsl.
 # The build wrapper mounts the directory containing libvppsdk.so here.
 # Enabled only with --with-vpp-sdk, so normal FRR builds are unaffected.
 if HAVE_VPP_SDK
 VPP_SDK_LIB = /vpp-sdk-lib
-zebra_zebra_CPPFLAGS += -I$(top_srcdir)/vpp-sdk/include -DHSL_USE_VPP_SDK
+zebra_zebra_CPPFLAGS += -DHSL_USE_VPP_SDK
 # 板型 FLAG：VPP 版型的端口映射模板是 src/hsai/port-mapping.json
 # （hardware_model=docker-vpp），HSL 端口映射加载器据此选择模板路径。
 # 非 VPP 构建不定义该宏，继续使用 xnt_app/hsai/port-mapping.json。
@@ -147,7 +149,11 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_switch_laguard.c \
 	zebra/zebra_switch_laguard_nb.c \
 	zebra/zebra_switch_laguard_cli.c \
+	zebra/zebra_switch_hal_srcpolicy.c \
+	zebra/zebra_switch_srcpolicy.c \
+	zebra/zebra_switch_srcpolicy_cli.c \
 	hsai/hsai_laguard.c \
+	hsai/hsai_srcpolicy.c \
 	zebra/zebra_switch_policy.c \
 	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_switch_qos_hal.c \
@@ -170,6 +176,7 @@ zebra_zebra_SOURCES = \
 	hsai/hsai_vpp_agg.c \
 	hsl/hsl_mirror.c \
 	hsl/hsl_laguard.c \
+	hsl/hsl_sgcore.c \
 	hsl/hsl_route.c \
 	hsl/hsl_packet.c \
 	hsl/hsl_packet_linux.c \
@@ -205,6 +212,7 @@ clippy_scan += \
 	zebra/zebra_mirror_show.c \
 	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_switch_laguard_cli.c \
+	zebra/zebra_switch_srcpolicy_cli.c \
 	zebra/zebra_arp.c \
 	zebra/zebra_hal_if.c \
 	# end
@@ -252,7 +260,10 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_mirror.h \
 	zebra/zebra_switch_laguard.h \
 	zebra/zebra_switch_laguard_nb.h \
+	zebra/zebra_switch_hal_srcpolicy.h \
+	zebra/zebra_switch_srcpolicy.h \
 	hsai/hsai_laguard.h \
+	hsai/hsai_srcpolicy.h \
 	zebra/zebra_switch_policy.h \
 	zebra/zebra_switch_qos_hal.h \
 	zebra/zebra_switch_acl_hal.h \
@@ -279,6 +290,7 @@ nobase_pkginclude_HEADERS += \
 	hsai/hsai_vpp_vlan.h \
 	hsl/hsl_mirror.h \
 	hsl/hsl_laguard.h \
+	hsl/hsl_sgcore.h \
 	hsl/hsl_route.h \
 	hsl/hsl_packet.h \
 	hsl/hsl_packet_linux.h \

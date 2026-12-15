@@ -2,6 +2,7 @@
 #include "hsl_types.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 
 unsigned int hsl_debug_mask;
@@ -27,6 +28,9 @@ static const struct hsl_debug_name hsl_debug_names[] = {
 	{"mirror", HSL_DBG_MIRROR},
 	{"span", HSL_DBG_MIRROR},
 	{"laguard", HSL_DBG_LAGUARD},
+	{"sgcore", HSL_DBG_SGCORE},
+	{"srcpolicy", HSL_DBG_SGCORE},
+	{"src-policy", HSL_DBG_SGCORE},
 	{"packet", HSL_DBG_PKT},
 	{"pkt", HSL_DBG_PKT},
 	{"qos", HSL_DBG_QOS},
@@ -56,6 +60,9 @@ static const struct hsl_debug_name hsl_hsai_debug_names[] = {
 	{"host", HSL_HSAI_DBG_HOST},
 	{"fdb", HSL_HSAI_DBG_FDB},
 	{"laguard", HSL_HSAI_DBG_LAGUARD},
+	{"sgcore", HSL_HSAI_DBG_SGCORE},
+	{"srcpolicy", HSL_HSAI_DBG_SGCORE},
+	{"src-policy", HSL_HSAI_DBG_SGCORE},
 	{"common", HSL_HSAI_DBG_COMMON},
 	{"sdk", HSL_HSAI_DBG_COMMON},
 	{"init", HSL_HSAI_DBG_COMMON},
@@ -136,6 +143,8 @@ unsigned int hsl_hsai_flag_from_hsl(unsigned int hsl_flag)
 		mask |= HSL_HSAI_DBG_HOST;
 	if (hsl_flag & HSL_DBG_FDB)
 		mask |= HSL_HSAI_DBG_FDB;
+	if (hsl_flag & HSL_DBG_SGCORE)
+		mask |= HSL_HSAI_DBG_SGCORE;
 	if (hsl_flag & (HSL_DBG_SDK | HSL_DBG_API))
 		mask |= HSL_HSAI_DBG_COMMON;
 	/* Errors must be visible whenever any HSAI module is enabled. */
@@ -299,6 +308,55 @@ const char *hsl_status_str(enum hsl_status st)
 		return "SDK";
 	case HSL_ERR_PARTIAL:
 		return "PARTIAL";
+	case HSL_ERR_NOSPC:
+		return "NOSPC";
+	case HSL_ERR_PERM:
+		return "PERM";
+	case HSL_ERR_NODEV:
+		return "NODEV";
+	case HSL_ERR_TIMEDOUT:
+		return "TIMEDOUT";
 	}
 	return "UNKNOWN";
+}
+
+/*
+ * hsl_status_from_errno - 把 SDK 返回的负 errno 统一映射为 HSL 状态码。
+ *
+ * 用法：
+ *   int rc = hsl_status_from_errno(sdk_rv);
+ *   if (rc != HSL_OK) { ... }
+ *
+ * 注意：
+ *   - 成功 0 映射为 HSL_OK；
+ *   - 未知负值统一落到 HSL_ERR_SDK，调用方日志里应同时打印原始 rv。
+ */
+int hsl_status_from_errno(int rv)
+{
+	if (rv == 0)
+		return HSL_OK;
+	switch (rv) {
+	case -EINVAL:
+		return HSL_ERR_INVAL;
+	case -ENOMEM:
+		return HSL_ERR_NOMEM;
+	case -ENOSYS:
+		return HSL_ERR_NOTSUP;
+	case -EEXIST:
+		return HSL_ERR_EXIST;
+	case -ENOENT:
+		return HSL_ERR_NOENT;
+	case -ENOSPC:
+		return HSL_ERR_NOSPC;
+	case -EPERM:
+		return HSL_ERR_PERM;
+	case -EBUSY:
+		return HSL_ERR_BUSY;
+	case -ENODEV:
+		return HSL_ERR_NODEV;
+	case -ETIMEDOUT:
+		return HSL_ERR_TIMEDOUT;
+	default:
+		return HSL_ERR_SDK;
+	}
 }
