@@ -30,7 +30,8 @@
  * punt 报文描述符（8 字节，packed）。
  *
  * 与 core punt 的 punt_packetdesc_t 布局一致；
- * 上送方向 action 复用为"为什么上送"（2=COPY，3=REDIRECT）。
+ * 上送方向 action 复用为"为什么上送"（2=COPY、3=REDIRECT、4=EXCEPTION、
+ * 5=FORWARD_TO_CPU、6=FWD_CPU、7=IP_EXCEPTION）。
  */
 struct vpp_pkt_desc {
 	uint32_t sw_if_index;

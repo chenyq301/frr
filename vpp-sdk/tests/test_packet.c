@@ -168,10 +168,42 @@ static void test_action_map(void)
 	      "U6.3 4=EXCEPTION");
 	CHECK(vpp_pkt_action_from_vpp(5) == VPP_SDK_PKT_FORWARD_TO_CPU,
 	      "U6.4 5=FORWARD_TO_CPU");
+	CHECK(vpp_pkt_action_from_vpp(6) == VPP_SDK_PKT_FWD_CPU,
+	      "U6.5 6=FWD_CPU");
+	CHECK(vpp_pkt_action_from_vpp(7) == VPP_SDK_PKT_IP_EXCEPTION,
+	      "U6.6 7=IP_EXCEPTION");
 	CHECK(vpp_pkt_action_from_vpp(0) == VPP_SDK_PKT_COPY,
-	      "U6.5 0 兜底为 COPY");
+	      "U6.7 0 兜底为 COPY");
 	CHECK(vpp_pkt_action_from_vpp(99) == VPP_SDK_PKT_COPY,
-	      "U6.6 未知值兜底为 COPY");
+	      "U6.8 未知值兜底为 COPY");
+	CHECK(VPP_SDK_PKT_FWD_CPU == 6 && VPP_SDK_PKT_IP_EXCEPTION == 7,
+	      "U6.9 FWD_CPU=6 / IP_EXCEPTION=7 与 VPP l2_punt_action 一致");
+	CHECK(VPP_SDK_PKT_REASON_FWD_CPU == 7 &&
+		      VPP_SDK_PKT_REASON_IP_EXCEPTION == 8,
+	      "U6.10 pkt reason FWD_CPU=7 / IP_EXCEPTION=8");
+}
+
+/* U8：IP 路由 CPU nexthop 上送报文解析（action=6 FWD_CPU / 7 IP_EXCEPTION）。 */
+static void test_parse_cpu_punt(void)
+{
+	uint8_t frame[64], buf[128];
+	size_t flen = build_lacp(frame);
+	size_t n;
+	struct vpp_sdk_pkt_rx rx;
+	const uint8_t *f;
+	size_t l;
+
+	n = build_punt(buf, 1, 6, frame, flen);
+	CHECK(vpp_pkt_parse(buf, n, &rx, &f, &l) == 0, "U8.1 FWD_CPU 解析成功");
+	CHECK(rx.action == VPP_SDK_PKT_FWD_CPU, "U8.2 action=FWD_CPU(6)");
+	CHECK(rx.sw_if_index == 1 && l == flen, "U8.3 sw_if_index/len 正确");
+
+	n = build_punt(buf, 2, 7, frame, flen);
+	CHECK(vpp_pkt_parse(buf, n, &rx, &f, &l) == 0,
+	      "U8.4 IP_EXCEPTION 解析成功");
+	CHECK(rx.action == VPP_SDK_PKT_IP_EXCEPTION,
+	      "U8.5 action=IP_EXCEPTION(7)");
+	CHECK(rx.sw_if_index == 2 && l == flen, "U8.6 sw_if_index/len 正确");
 }
 
 /* U7：帧很短但 desc 完整（防御）。 */
@@ -206,6 +238,7 @@ int main(void)
 	test_parse_bpdu();
 	test_parse_short_frame();
 	test_action_map();
+	test_parse_cpu_punt();
 	test_parse_tiny_frame();
 
 	printf("\n=== 结果：%d PASS / %d FAIL ===\n", g_pass, g_fail);

@@ -23,7 +23,7 @@ struct vpp_sdk_punt_policy_shadow vpp_sdk_punt_policy_shadow;
 
 /* ---------------- 名称工具（纯逻辑） ---------------- */
 
-static const char *const pp_reason_names[8] = {
+static const char *const pp_reason_names[9] = {
 	[0] = "bpdu",
 	[1] = "lacp",
 	[2] = "eapol",
@@ -31,7 +31,8 @@ static const char *const pp_reason_names[8] = {
 	[4] = "ptp",
 	[5] = "arp",
 	[6] = "other",
-	[7] = "reserved",
+	[7] = "FWD_CPU",
+	[8] = "IP_EXCEPTION",
 };
 
 const char *
@@ -41,9 +42,7 @@ vpp_sdk_punt_policy_reason_name(int reason)
 		return "unknown";
 	if (reason >= VPP_SDK_PUNT_POLICY_REASON_CUSTOM_BASE)
 		return "custom";
-	if (reason == VPP_SDK_PUNT_POLICY_REASON_RESERVED)
-		return "reserved";
-	if (reason >= 8)
+	if (reason >= 9)
 		return "custom";
 	return pp_reason_names[reason];
 }
@@ -87,7 +86,7 @@ vpp_sdk_punt_policy_reason_from_name(const char *name)
 
 	if (!name)
 		return -1;
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 9; i++)
 		if (!strcmp(name, pp_reason_names[i]))
 			return i;
 	return -1;
@@ -112,15 +111,15 @@ static void
 pp_reason_default_fill(uint16_t reason,
 		       struct vpp_sdk_punt_policy_reason *r)
 {
-	/* 0..7 知名/预留的默认表；8..64 预留、65..320 自定义：全 0（不限速、
-	 * 不告警、color none、prio 7、over DROP）。 */
+	/* 0..8 知名 reason 的默认表（7=FWD_CPU、8=IP_EXCEPTION）；9..64 预留、
+	 * 65..320 自定义：全 0（不限速、不告警、color none、prio 7、over DROP）。 */
 	static const struct {
 		uint32_t pps;
 		uint32_t burst;
 		uint8_t color;
 		uint8_t prio;
 		uint8_t alert;
-	} tbl[8] = {
+	} tbl[9] = {
 		/* per-reason 初始值（合计 850 > global 500，单协议风暴不能
 		 * 吃光总配额；burst 约为 pps 的 ~2 秒量级，吸收小突发）。 */
 		[VPP_SDK_PUNT_POLICY_REASON_BPDU] = { 150, 32,
@@ -137,13 +136,15 @@ pp_reason_default_fill(uint16_t reason,
 			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 3, 1 },
 		[VPP_SDK_PUNT_POLICY_REASON_OTHER] = { 100, 16,
 			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 4, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_RESERVED] = { 0, 0,
-			VPP_SDK_PUNT_POLICY_COLOR_NONE, 7, 0 },
+		[VPP_SDK_PUNT_POLICY_REASON_FWD_CPU] = { 2000, 256,
+			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 5, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_IP_EXCEPTION] = { 2000, 256,
+			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 5, 1 },
 	};
 
 	memset(r, 0, sizeof(*r));
 	r->reason = reason;
-	if (reason < 8) {
+	if (reason < 9) {
 		r->pps = tbl[reason].pps;
 		r->burst = tbl[reason].burst;
 		r->color = tbl[reason].color;
@@ -420,7 +421,7 @@ vpp_sdk_punt_policy_defaults_apply(void)
 	if (rv)
 		return rv;
 	vpp_sdk_punt_policy_shadow.global = g;
-	/* 0..7 恢复默认；8..64 预留/65..320 自定义全部复位为全 0。 */
+	/* 0..8 恢复默认（7=FWD_CPU、8=IP_EXCEPTION）；9..64 预留/65..320 自定义全部复位为全 0。 */
 	{
 		int i;
 		for (i = 0; i < VPP_SDK_PUNT_POLICY_REASON_MAX; i++) {
@@ -643,8 +644,8 @@ vpp_sdk_punt_policy_init_apply(void)
 		return rv;
 	}
 
-	/* 2) per-reason 0..7：VPP 默认表（旧值/0）与 SDK 默认不同则下发。 */
-	for (i = 0; i < 8; i++) {
+	/* 2) per-reason 0..8：VPP 默认表（旧值/0）与 SDK 默认不同则下发。 */
+	for (i = 0; i < 9; i++) {
 		struct vpp_sdk_punt_policy_reason cur, *w = &sh->reason[i];
 
 		rv = vpp_sdk_punt_policy_api_reason_get((uint16_t) i, &cur);

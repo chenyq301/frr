@@ -88,6 +88,15 @@ static void *vpp_pkt_rx_loop(void *arg)
 			continue;
 		}
 
+		/*
+		 * 把 VPP 上送 desc.action 映射为 SDK 动作枚举（enum
+		 * vpp_sdk_pkt_action）：数值 2..5 与 VPP 一致；6=FWD_CPU、
+		 * 7=IP_EXCEPTION 为 IP 路由 CPU nexthop 上送；未知值按 COPY
+		 * 兜底。上层（hsai/hsl）据此区分报文来源。
+		 */
+		meta.action =
+			(uint8_t)vpp_pkt_action_from_vpp(meta.action);
+
 		rx->rx_pkts++;
 		rx->rx_bytes += flen;
 
@@ -120,6 +129,11 @@ static vapi_enum_l2_punt_action map_action(enum vpp_sdk_pkt_action a)
 		return L2_PUNT_API_ACTION_EXCEPTION;
 	case VPP_SDK_PKT_FORWARD_TO_CPU:
 		return L2_PUNT_API_ACTION_FORWARD_TO_CPU;
+	/*
+	 * VPP_SDK_PKT_FWD_CPU / IP_EXCEPTION 是上送描述符专用的动作码，
+	 * l2_punt 没有对应的可配动作，配置路径不应下发；这里落到 default
+	 * 按 FWD 处理（防御）。
+	 */
 	case VPP_SDK_PKT_FWD:
 	default:
 		return L2_PUNT_API_ACTION_FWD;
@@ -170,6 +184,13 @@ static int do_itf_class_set(uint32_t sw_if_index, uint8_t cls,
 	vapi_msg_l2_punt_itf_class_set *msg;
 	vapi_error_e rv;
 
+	/* FWD_CPU / IP_EXCEPTION 仅为上送描述符动作码，不可配置为策略动作。 */
+	if (action >= VPP_SDK_PKT_ACTION_MAX || action == VPP_SDK_PKT_FWD_CPU ||
+	    action == VPP_SDK_PKT_IP_EXCEPTION) {
+		vpp_sdk_set_error("l2_punt_itf_class_set: invalid action %d",
+				  (int)action);
+		return -EINVAL;
+	}
 	msg = vapi_alloc_l2_punt_itf_class_set(vpp_sdk.ctx);
 	if (!msg) {
 		vpp_sdk_set_error("l2_punt_itf_class_set: alloc failed");
@@ -379,7 +400,9 @@ int vpp_sdk_packet_global_class_set(enum vpp_sdk_pkt_class cls, bool enable,
 {
 	int rv;
 
-	if (cls >= VPP_SDK_PKT_CLASS_MAX)
+	if (cls >= VPP_SDK_PKT_CLASS_MAX || action >= VPP_SDK_PKT_ACTION_MAX ||
+	    action == VPP_SDK_PKT_FWD_CPU ||
+	    action == VPP_SDK_PKT_IP_EXCEPTION)
 		return -EINVAL;
 
 	vpp_sdk_lock();
@@ -402,7 +425,10 @@ int vpp_sdk_packet_port_action_set(uint32_t sw_if_index,
 {
 	int rv;
 
-	if (!sw_if_index || cls >= VPP_SDK_PKT_CLASS_MAX)
+	if (!sw_if_index || cls >= VPP_SDK_PKT_CLASS_MAX ||
+	    action >= VPP_SDK_PKT_ACTION_MAX ||
+	    action == VPP_SDK_PKT_FWD_CPU ||
+	    action == VPP_SDK_PKT_IP_EXCEPTION)
 		return -EINVAL;
 
 	vpp_sdk_lock();
@@ -440,7 +466,9 @@ int vpp_sdk_packet_port_reason_set(uint32_t sw_if_index, uint16_t reason,
 	int rv;
 
 	if (!sw_if_index || reason >= VPP_SDK_PKT_REASON_CUSTOM_MAX ||
-	    action >= VPP_SDK_PKT_ACTION_MAX)
+	    action >= VPP_SDK_PKT_ACTION_MAX ||
+	    action == VPP_SDK_PKT_FWD_CPU ||
+	    action == VPP_SDK_PKT_IP_EXCEPTION)
 		return -EINVAL;
 
 	vpp_sdk_lock();

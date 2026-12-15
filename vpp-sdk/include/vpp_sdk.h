@@ -948,7 +948,12 @@ int vpp_sdk_ddosguard_action_classify(uint8_t actions);
 #define VPP_SDK_PUNT_POLICY_REASON_PTP      4
 #define VPP_SDK_PUNT_POLICY_REASON_ARP      5
 #define VPP_SDK_PUNT_POLICY_REASON_OTHER    6
-#define VPP_SDK_PUNT_POLICY_REASON_RESERVED 7
+/* 7=FWD_CPU、8=IP_EXCEPTION：IP 路由 CPU nexthop 上送的 punt reason
+ * （与 VPP punt-policy 的 PUNT_POLICY_REASON_FWD_CPU / IP_EXCEPTION 一致） */
+#define VPP_SDK_PUNT_POLICY_REASON_FWD_CPU      7
+#define VPP_SDK_PUNT_POLICY_REASON_IP_EXCEPTION 8
+/* 兼容旧名：7 过去为保留位，现由 FWD_CPU 占用；保留位从 9 开始 */
+#define VPP_SDK_PUNT_POLICY_REASON_RESERVED 9
 #define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_BASE 65
 #define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_END 321
 
@@ -1484,6 +1489,14 @@ enum vpp_sdk_pkt_class {
 #define VPP_SDK_PKT_REASON_CUSTOM_COUNT 256
 #define VPP_SDK_PKT_REASON_CUSTOM_MAX 321
 
+/* IP 路由 CPU nexthop 上送的 punt-policy reason（7=FWD_CPU、8=IP_EXCEPTION），
+ * 与 VPP punt-policy 插件的 reason 编号及 vpp_pkt_desc.action=6/7 对应：
+ *   FWD_CPU      : /32 本机路由命中，报文送 CPU 交内核（action=6）
+ *   IP_EXCEPTION : 网段路由命中（网段内非本机地址/ARP miss），
+ *                  报文送 CPU 触发 ARP request（action=7） */
+#define VPP_SDK_PKT_REASON_FWD_CPU 7
+#define VPP_SDK_PKT_REASON_IP_EXCEPTION 8
+
 /* punt_policy 的 reason 最大值（0..320；含知名 0..7 与自定义 65..320） */
 #define VPP_SDK_PUNT_POLICY_REASON_MAX 321
 #define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_BASE 65
@@ -1514,7 +1527,17 @@ enum vpp_sdk_pkt_action {
 	VPP_SDK_PKT_REDIRECT = 3,	/* 只送 CPU，原帧不转发（旧语义） */
 	VPP_SDK_PKT_EXCEPTION = 4,	/* 协议/异常报文上 CPU（最高优先级，受限速） */
 	VPP_SDK_PKT_FORWARD_TO_CPU = 5,	/* 普通上送 CPU（受限速） */
-	VPP_SDK_PKT_ACTION_MAX = 6,
+	/*
+	 * IP 路由 CPU nexthop 上送（VPP FIB_API_PATH_TYPE_CPU，数值与 VPP
+	 * l2_punt.api 的 L2_PUNT_API_ACTION_FWD_CPU / _IP_EXCEPTION 一致）：
+	 *   FWD_CPU      6：/32 本机路由命中 -> 报文送 CPU 交内核
+	 *   IP_EXCEPTION 7：网段路由命中（ARP miss）-> 报文送 CPU 触发 ARP
+	 * 仅作为上送报文 rx.action 的取值；不能用于配置下发（l2-punt 没有
+	 * 对应的可配动作，端口/全局动作配置会拒绝）。
+	 */
+	VPP_SDK_PKT_FWD_CPU = 6,
+	VPP_SDK_PKT_IP_EXCEPTION = 7,
+	VPP_SDK_PKT_ACTION_MAX = 8,
 };
 
 /* 语义别名（与用户术语对齐）：COPY_TO_CPU / EXCEPTION / FORWARD_TO_CPU。 */
@@ -1539,7 +1562,8 @@ enum vpp_sdk_pkt_action {
 struct vpp_sdk_pkt_rx {
 	uint32_t sw_if_index;	/* 入口接口 */
 	uint8_t cls;		/* enum vpp_sdk_pkt_class */
-	uint8_t action;		/* 触发上送的动作 */
+	uint8_t action;		/* 触发上送的动作（enum vpp_sdk_pkt_action；
+				 * 含 VPP_SDK_PKT_FWD_CPU / IP_EXCEPTION） */
 	uint16_t len;		/* 帧长（不含 punt 描述符） */
 };
 

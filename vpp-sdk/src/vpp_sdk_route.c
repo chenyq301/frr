@@ -1380,12 +1380,23 @@ int vpp_sdk_if_add_del_addr(uint32_t sw_if_index, const char *addr,
 	/*
 	 * 添加地址前使能对应地址族的 L3 处理。
 	 *
-	 * 为什么必须做：VPP 接口只有使能 ip4-input / ip6-input 之后才会
-	 * 处理三层报文。否则报文落进 ip4-drop，表现为"地址配了但 ping 不通、
-	 * ARP 不回"（实测踩到）。
+	 * 注意（IPv4 与 IPv6 不同，VPP 26.10 实测踩坑后修正）：
+	 *   - IPv4：不要在这里调用 vpp_if_ip_enable(..., false, true)！
+	 *     VPP 26.10 的 sw_interface_ip4_enable_disable API handler 把
+	 *     enable 直接传给 vnet_feature_enable_disable("ip4-unicast",
+	 *     "ip4-not-enabled", sw, enable)：enable=1 反而"加"上了
+	 *     ip4-not-enabled 丢弃特性（与 API 文档语义相反），再叠加
+	 *     sw_interface_add_del_address 内部 ip4_sw_interface_enable_disable
+	 *     只去掉一份特性，最终接口 ip4-unicast 仍剩 ip4-not-enabled，
+	 *     IP 报文全被丢（端口 IP 数据面不通）。
+	 *     添加地址时 VPP 自身（ip4_add_del_interface_address_internal）
+	 *     会调用 ip4_sw_interface_enable_disable(sw, 1) 完成 IPv4 使能，
+	 *     这里不再预调用。
+	 *   - IPv6：sw_interface_ip6_enable_disable 的 handler 调
+	 *     ip6_link_enable()，语义正确，添加 IPv6 地址前必须先使能。
 	 */
-	if (!del_all && is_add)
-		(void)vpp_if_ip_enable(sw_if_index, pfx.af == 1, true);
+	if (!del_all && is_add && pfx.af == 1)
+		(void)vpp_if_ip_enable(sw_if_index, true, true);
 
 	rv = vpp_if_add_del_addr(sw_if_index, is_add, del_all,
 				 del_all ? NULL : &pfx);

@@ -9,6 +9,10 @@
  *   L4  收到上送报文（外部打流）
  *   L5  vpp_sdk_packet_tx() 模式 A（BYPASS）
  *   L6  参数校验
+ *   C1  IP 路由 CPU nexthop 上送（FWD_CPU action=6 / IP_EXCEPTION action=7）
+ *       需要 VPP 侧已通过 fib_cpu_tool 下发 10.40.1.1/32(nh=1) 与
+ *       10.40.1.0/24(nh=2) CPU 路由，并由外部向 host-p1 发往 10.40.1.1 与
+ *       10.40.1.99 的 IP 报文（见 run-fib-cpu-poc.sh）。
  *
  * 用法（容器内）：
  *   ./test_packet_live            跑全部
@@ -26,6 +30,10 @@ static int g_pass, g_fail;
 static volatile int g_rx_count;
 static volatile uint32_t g_rx_sw_if;
 static volatile uint16_t g_rx_etype;
+static volatile uint8_t g_rx_action;
+static volatile uint32_t g_cpu_rx_count;
+static volatile uint32_t g_fwd_cpu_count;
+static volatile uint32_t g_ip_exc_count;
 
 #define CHECK(cond, fmt, ...)                                                \
 	do {                                                                 \
@@ -47,6 +55,14 @@ static void on_pkt(const struct vpp_sdk_pkt_rx *rx, const uint8_t *frame,
 	(void)frame;
 	g_rx_count++;
 	g_rx_sw_if = rx->sw_if_index;
+	g_rx_action = rx->action;
+	if (rx->action == VPP_SDK_PKT_FWD_CPU) {
+		g_cpu_rx_count++;
+		g_fwd_cpu_count++;
+	} else if (rx->action == VPP_SDK_PKT_IP_EXCEPTION) {
+		g_cpu_rx_count++;
+		g_ip_exc_count++;
+	}
 	if (rx->len >= 14)
 		g_rx_etype = ((uint16_t)frame[12] << 8) | frame[13];
 }
@@ -76,6 +92,63 @@ int main(int argc, char **argv)
 	uint8_t frame[64];
 
 	printf("=== packet 模块 live 测试 (group=%s) ===\n", group);
+
+	if (strcmp(group, "cpu") == 0) {
+		/*
+		 * C1：IP 路由 CPU nexthop 上送。依赖 VPP 侧 CPU 路由与外部发包：
+		 *   等待 10 秒，收到 FWD_CPU(6)/IP_EXCEPTION(7) 各至少 1 个。
+		 */
+		rv = vpp_sdk_init(NULL);
+		if (rv != VPP_SDK_OK) {
+			printf("FAIL init: %s\n", vpp_sdk_last_error());
+			return 1;
+		}
+		CHECK(vpp_sdk_packet_supported(), "C0 l2-punt 插件可用");
+		g_rx_count = 0;
+		g_cpu_rx_count = 0;
+		g_fwd_cpu_count = 0;
+		g_ip_exc_count = 0;
+		rv = vpp_sdk_packet_rx_start(on_pkt, NULL);
+		CHECK(rv == 0, "C1 启动收包 rc=%d", rv);
+		if (rv == 0) {
+			printf("--- 等待 CPU nexthop 上送报文 10 秒（请另行发 10.40.1.1 / 10.40.1.99）---\n");
+			fflush(stdout);
+			for (i = 0; i < 50 && g_cpu_rx_count < 2; i++)
+				usleep(200000);
+			CHECK(g_fwd_cpu_count >= 1,
+			      "C1.1 收到 FWD_CPU(6) 报文（%u 个）",
+			      g_fwd_cpu_count);
+			CHECK(g_ip_exc_count >= 1,
+			      "C1.2 收到 IP_EXCEPTION(7) 报文（%u 个）",
+			      g_ip_exc_count);
+			{
+				/* 参数校验：FWD_CPU/IP_EXCEPTION 不可用于配置 */
+				CHECK(vpp_sdk_packet_port_reason_set(
+					      1, VPP_SDK_PKT_REASON_FWD_CPU,
+					      VPP_SDK_PKT_FWD_CPU) == -EINVAL,
+				      "C1.3 FWD_CPU 作为配置动作被拒绝");
+				CHECK(vpp_sdk_packet_port_reason_set(
+					      1,
+					      VPP_SDK_PKT_REASON_IP_EXCEPTION,
+					      VPP_SDK_PKT_IP_EXCEPTION) ==
+					      -EINVAL,
+				      "C1.4 IP_EXCEPTION 作为配置动作被拒绝");
+				CHECK(vpp_sdk_packet_global_class_set(
+					      VPP_SDK_PKT_OTHER, true,
+					      VPP_SDK_PKT_FWD_CPU) == -EINVAL,
+				      "C1.5 global_class_set 拒绝 FWD_CPU 动作");
+				CHECK(vpp_sdk_packet_port_action_set(
+					      1, VPP_SDK_PKT_OTHER,
+					      VPP_SDK_PKT_IP_EXCEPTION) ==
+					      -EINVAL,
+				      "C1.6 port_action_set 拒绝 IP_EXCEPTION 动作");
+			}
+		}
+		vpp_sdk_fini();
+		printf("\n=== 结果：%d PASS / %d FAIL ===\n", g_pass,
+		       g_fail);
+		return g_fail ? 1 : 0;
+	}
 
 	if (strcmp(group, "neg") == 0) {
 		vpp_sdk_init(NULL);

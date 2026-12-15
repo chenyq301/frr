@@ -142,7 +142,9 @@ $(TEST_LAGUARD): tests/test_laguard_mock.c tests/mock_vpp_sdk.c \
 # packet 模块 live 测试：需要 VPP 运行时 + l2-punt 插件。
 $(TEST_PACKET_LIVE): tests/test_packet_live.c $(LIB) include/vpp_sdk.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_packet_live.c \
-		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
+		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR) \
+		-Wl,-rpath-link,$(VPP_ROOT)/lib/x86_64-linux-gnu \
+		-Wl,--allow-shlib-undefined
 
 # route 模块 live 测试：需要 VPP 运行时。
 $(TEST_ROUTE_LIVE): tests/test_route_live.c $(LIB) include/vpp_sdk.h

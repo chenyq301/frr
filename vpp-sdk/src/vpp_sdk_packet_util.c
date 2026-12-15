@@ -73,7 +73,8 @@ int vpp_pkt_parse_ethertype(const uint8_t *frame, size_t flen,
  *
  * 插件上送时 action 是"为什么上送"（与 l2_punt.api 的 l2_punt_action
  * 数值一致）：2=COPY、3=REDIRECT、4=EXCEPTION、5=FORWARD_TO_CPU；
- * 其他值按 COPY 处理（防御）。
+ * 6=FWD_CPU、7=IP_EXCEPTION 为 IP 路由 CPU nexthop 上送（l2-punt 插件
+ * l2-punt-cpu-tx 节点按 punt reason 填写）；其他值按 COPY 处理（防御）。
  */
 enum vpp_sdk_pkt_action vpp_pkt_action_from_vpp(uint32_t vpp_action)
 {
@@ -84,6 +85,10 @@ enum vpp_sdk_pkt_action vpp_pkt_action_from_vpp(uint32_t vpp_action)
 		return VPP_SDK_PKT_EXCEPTION;
 	case 5:
 		return VPP_SDK_PKT_FORWARD_TO_CPU;
+	case 6:
+		return VPP_SDK_PKT_FWD_CPU;
+	case 7:
+		return VPP_SDK_PKT_IP_EXCEPTION;
 	case 2:
 	default:
 		return VPP_SDK_PKT_COPY;

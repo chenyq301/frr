@@ -49,10 +49,12 @@ test_names(void)
 	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(0), "bpdu"), "name: 0");
 	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(3), "lldp"), "name: 3");
 	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(6), "other"), "name: 6");
-	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(7), "reserved"),
-	      "name: 7");
-	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(8), "custom"),
-	      "name: 8 (reserved->custom)");
+	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(7), "FWD_CPU"),
+	      "name: 7 (FWD_CPU)");
+	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(8), "IP_EXCEPTION"),
+	      "name: 8 (IP_EXCEPTION)");
+	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(9), "custom"),
+	      "name: 9 (reserved->custom)");
 	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(64), "custom"),
 	      "name: 64");
 	CHECK(!strcmp(vpp_sdk_punt_policy_reason_name(65), "custom"),
@@ -82,7 +84,7 @@ test_names(void)
 	      "from_name custom -1");
 	CHECK(vpp_sdk_punt_policy_color_from_name("yellow") == 2,
 	      "color from_name yellow");
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 9; i++)
 		CHECK(vpp_sdk_punt_policy_reason_from_name(
 			      vpp_sdk_punt_policy_reason_name(i)) == i,
 		      "from_name roundtrip");
@@ -118,14 +120,20 @@ test_defaults(void)
 		      (unsigned) sum > VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS,
 		      "default: per-reason sum 850 > global 500");
 	}
+	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_FWD_CPU,
+					   &r);
+	CHECK(r.pps == 2000 && r.burst == 256 && r.color == 2 &&
+	      r.priority == 5 && r.alert_enable == 1,
+	      "default: 7 FWD_CPU 2000/256 yellow prio5 alert");
+	vpp_sdk_punt_policy_reason_default(
+		VPP_SDK_PUNT_POLICY_REASON_IP_EXCEPTION, &r);
+	CHECK(r.pps == 2000 && r.burst == 256 && r.color == 2 &&
+	      r.priority == 5 && r.alert_enable == 1,
+	      "default: 8 IP_EXCEPTION 2000/256 yellow prio5 alert");
 	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_RESERVED,
 					   &r);
 	CHECK(r.pps == 0 && r.burst == 0 && r.color == 0 && r.priority == 7 &&
-	      r.alert_enable == 0, "default: reserved all zero");
-	vpp_sdk_punt_policy_reason_default(8, &r);
-	CHECK(r.pps == 0 && r.alert_enable == 0 &&
-	      r.priority == VPP_SDK_PUNT_POLICY_PRIO_MAX && r.color == 0,
-	      "default: 8 (reserved slot) all zero");
+	      r.alert_enable == 0, "default: reserved(9) all zero");
 	vpp_sdk_punt_policy_reason_default(65, &r);
 	CHECK(r.pps == 0 && r.alert_enable == 0 && r.color == 0,
 	      "default: 65 (custom) all zero");

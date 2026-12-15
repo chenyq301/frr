@@ -2588,11 +2588,16 @@ int vpp_sdk_svi_add_addr(uint16_t vlan, const char *addr)
 
 	/*
 	 * 加地址前先使能对应地址族的 L3 处理：
-	 *   - IPv4 必须使能 ip4-input，否则 bvi0 上的报文会落进 ip4-drop
-	 *     （实测表现为 ARP 不回、ping 不通）；
-	 *   - IPv6 同理，否则 ND 不生效。
+	 *   - IPv4 不在此处调 vpp_if_ip_enable：VPP 26.10 的
+	 *     sw_interface_ip4_enable_disable API handler 语义反相
+	 *     （enable=1 实为加 ip4-not-enabled 丢弃特性），会导致
+	 *     bvi 的 ip4-unicast 残留 ip4-not-enabled、IPv4 报文被丢；
+	 *     添加地址时 VPP 内部 ip4_sw_interface_enable_disable(sw,1)
+	 *     已使能 IPv4（详见 vpp_sdk_if_add_del_addr 注释）；
+	 *   - IPv6 需要（ip6_link_enable 语义正确），否则 ND 不生效。
 	 */
-	(void)vpp_if_ip_enable(bvi_idx, pfx.af == 1, true);
+	if (pfx.af == 1)
+		(void)vpp_if_ip_enable(bvi_idx, true, true);
 
 	rv = vpp_if_add_del_addr(bvi_idx, true, false, &pfx);
 	/* -105 ADDRESS_IN_USE：重复添加，按幂等处理。 */

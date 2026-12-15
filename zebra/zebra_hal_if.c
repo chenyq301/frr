@@ -21,6 +21,19 @@
 
 static bool zebra_hal_if_inited;
 
+bool zebra_hal_if_is_vpp_port(const struct interface *ifp)
+{
+	struct hsl_if_entry *e;
+
+	if (!ifp || !ifp->name[0])
+		return false;
+	/* 物理口（port-mapping）与 SVI（vlan<N>）都在 hsl_if 表里。 */
+	e = hsl_if_lookup_by_name(ifp->name);
+	if (!e)
+		e = hsl_if_lookup_ifindex((uint32_t)ifp->ifindex);
+	return e != NULL;
+}
+
 int zebra_hal_if_svi_create(struct interface *ifp, uint16_t vlan)
 {
 	uint32_t gport = 0;
