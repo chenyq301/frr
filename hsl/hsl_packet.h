@@ -52,7 +52,17 @@ enum hsl_pkt_action {
 	HSL_PKT_ACTION_REDIRECT = 3,
 	HSL_PKT_ACTION_EXCEPTION = 4,
 	HSL_PKT_ACTION_FORWARD_TO_CPU = 5,
-	HSL_PKT_ACTION_MAX = 6,
+	/*
+	 * IP 路由 CPU nexthop 上送（HSL_PKT_ACTION_MAX 亦作为"未指定动作"
+	 * 传入 hsl_packet_rx_action，表示走原有端口/class 策略流程）。
+	 *   FWD_CPU      6：/32 本机路由命中 -> 报文交内核
+	 *   IP_EXCEPTION 7：网段路由命中 -> 触发 IP_EXCEPTION 回调（zebra_arp 发 ARP）
+	 */
+	HSL_PKT_ACTION_FWD_CPU = 6,
+	HSL_PKT_ACTION_IP_EXCEPTION = 7,
+	HSL_PKT_ACTION_SPECIFIED_MAX = 8,
+	HSL_PKT_ACTION_UNSPECIFIED = 0xFF,
+	HSL_PKT_ACTION_MAX = HSL_PKT_ACTION_SPECIFIED_MAX,
 };
 
 /* per-port × reason 表："未配置"标记（回退接口 class 规则/全局默认）。 */
@@ -73,6 +83,9 @@ enum hsl_pkt_action {
 #define HSL_PKT_REASON_PTP 4
 #define HSL_PKT_REASON_ARP 5
 #define HSL_PKT_REASON_OTHER 6
+/* IP 路由 CPU nexthop 上送的 punt-policy reason（与 VPP punt-policy 一致）。 */
+#define HSL_PKT_REASON_FWD_CPU 7
+#define HSL_PKT_REASON_IP_EXCEPTION 8
 
 /* 端口类型（由 HSL 按端口角色变化下发 per-port reason 规则）。 */
 enum hsl_packet_port_role {
@@ -97,6 +110,7 @@ struct hsl_pkt_meta {
 	uint8_t reason;
 	uint8_t cls;
 	uint8_t flags;
+	uint8_t action;		/* 上送动作（hsl_pkt_action；0xFF=未指定） */
 	uint16_t len;
 	uint64_t timestamp_ns;
 	uint8_t src_mac[6];
@@ -226,6 +240,31 @@ int hsl_packet_send_class(uint8_t cls, uint32_t port_index, uint16_t vlan,
  * invokes the registered consumer. */
 void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 		   uint16_t vlan, uint16_t outer_vlan, uint8_t reason);
+
+/*
+ * RX entry（带 VPP/HSAI 上送动作）：
+ *   action == HSL_PKT_ACTION_FWD_CPU      -> 报文交内核（经 hsl_packet_send
+ *                                            发回入口，VPP host-interface 出 →
+ *                                            内核接口收）
+ *   action == HSL_PKT_ACTION_IP_EXCEPTION -> 调用 IP_EXCEPTION 回调（zebra_arp
+ *                                            发 ARP request）
+ *   其他（含 HSL_PKT_ACTION_UNSPECIFIED） -> 原有端口/class 策略流程。
+ */
+void hsl_packet_rx_action(uint32_t port_index, const uint8_t *data,
+			  size_t len, uint16_t vlan, uint16_t outer_vlan,
+			  uint8_t reason, uint8_t action);
+
+/*
+ * IP_EXCEPTION 上送回调（IP 路由 CPU nexthop 2 命中）：
+ * 由 zebra_packet 注册，内部调用 zebra_arp 向目的 IP 发 ARP request。
+ * @param port_index 入口 port_index（Linux ifindex）
+ * @param vlan       报文 VLAN（0=untagged）
+ * @param frame      完整以太帧（含 L3 IP 头）
+ */
+typedef void (*hsl_pkt_ip_exception_cb)(uint32_t port_index, uint16_t vlan,
+					const uint8_t *frame, size_t len,
+					void *cookie);
+void hsl_packet_set_ip_exception_cb(hsl_pkt_ip_exception_cb cb, void *cookie);
 
 const struct hsl_packet_stats *hsl_packet_stats_get(void);
 void hsl_packet_stats_clear(void);

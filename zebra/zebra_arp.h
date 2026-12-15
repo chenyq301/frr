@@ -53,6 +53,12 @@ int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
 			 struct ethaddr *mac, bool add);
 int zebra_arp_proxy_set(struct interface *ifp, bool enable);
 int zebra_arp_send_gratuitous(struct interface *ifp, struct in_addr ip);
+/*
+ * 发送 ARP Request（IP_EXCEPTION 上送触发：VPP 网段路由 CPU nexthop 2
+ * 命中、目的 IP 未解析时，由 zebra_arp 向目标 IP 发 ARP Request）。
+ * 源 IP 取接口上的 IPv4 地址（找不到时用 0.0.0.0）。
+ */
+int zebra_arp_send_request(struct interface *ifp, struct in_addr ip);
 int zebra_arp_acd_start(struct interface *ifp, struct in_addr ip);
 void zebra_arp_acd_stop(struct interface *ifp);
 void zebra_arp_show(struct vty *vty, const char *ifname, bool use_json);

@@ -28,8 +28,12 @@ int hsai_if_addr_add_del(uint32_t gport, const char *addr, bool is_add, bool del
   return HSAI_STATUS_OK; }
 int hsai_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 		       uint32_t *gport, uint16_t *l3if_id)
-{ (void)vlan; (void)ifindex; (void)ifname; (void)gport;
-  (void)l3if_id; return HSAI_STATUS_OK; }
+{ (void)ifname;
+  /* host 测试用确定性假 gport（与 VPP 后端 BVI sw_if_index 无关）。 */
+  if (gport) *gport = 0x100u + vlan;
+  if (l3if_id) *l3if_id = (uint16_t)vlan;
+  (void)ifindex;
+  return HSAI_STATUS_OK; }
 int hsai_if_svi_delete(uint16_t vlan) { (void)vlan; return HSAI_STATUS_OK; }
 int hsai_if_svi_get(uint16_t vlan, struct hsai_if_svi_info *info)
 { (void)vlan; (void)info; return HSAI_STATUS_NOTSUP; }

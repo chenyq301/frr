@@ -352,7 +352,10 @@ enum hsl_sdk_pkt_action {
 	HSL_SDK_PKT_ACTION_REDIRECT = 3,
 	HSL_SDK_PKT_ACTION_EXCEPTION = 4,
 	HSL_SDK_PKT_ACTION_FORWARD_TO_CPU = 5,
-	HSL_SDK_PKT_ACTION_MAX = 6,
+	/* IP 路由 CPU nexthop 上送（与 VPP l2_punt.api / vpp-sdk / hsai 一致） */
+	HSL_SDK_PKT_ACTION_FWD_CPU = 6,
+	HSL_SDK_PKT_ACTION_IP_EXCEPTION = 7,
+	HSL_SDK_PKT_ACTION_MAX = 8,
 };
 
 enum hsl_sdk_pkt_tx_flags {
@@ -371,6 +374,7 @@ struct hsl_sdk_pkt_meta {
 	uint8_t reason;
 	uint8_t cls;
 	uint8_t flags;
+	uint8_t action;		/* 上送动作（hsl_sdk_pkt_action） */
 	uint16_t len;
 	uint64_t timestamp_ns;
 };
@@ -495,13 +499,6 @@ int hsl_sdk_ctc_route_update_gport(uint16_t vrf_id, uint32_t prefix,
 				   uint8_t len, uint32_t nh_ip,
 				   uint32_t flags, uint32_t gport);
 int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len);
-int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,
-			       uint32_t gport, const uint8_t *mac,
-			       uint32_t flags);
-int hsl_sdk_ctc_host_route_update(uint16_t vrf_id, uint32_t ip, uint8_t len,
-				  uint32_t gport, const uint8_t *mac,
-				  uint32_t flags);
-int hsl_sdk_ctc_host_route_del(uint16_t vrf_id, uint32_t ip, uint8_t len);
 
 int hsl_sdk_ctc_acl_create_group(const struct hsl_ctc_acl_group *g);
 int hsl_sdk_ctc_acl_install_group(const struct hsl_ctc_acl_group *g);

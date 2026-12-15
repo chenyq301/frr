@@ -6,6 +6,7 @@
 #include "hsl_packet.h"
 #include "hsl_packet_lacpd.h"
 #include "hsl_packet_lldpd.h"
+#include "hsl_if.h"
 
 #include <arpa/inet.h>
 #include <string.h>
@@ -31,6 +32,15 @@ static hsl_pkt_tx_fn pkt_tx_fn;
 static bool pkt_inited;
 static uint8_t packet_switch_mode = HSL_PACKET_MODE_LINUX;
 static hsl_pkt_kernel_send_fn kernel_send_fn;
+static hsl_pkt_ip_exception_cb ip_exception_cb;
+static void *ip_exception_cookie;
+
+void hsl_packet_set_ip_exception_cb(hsl_pkt_ip_exception_cb cb, void *cookie)
+{
+	HSL_ENTER(HSL_DBG_PKT, "");
+	ip_exception_cb = cb;
+	ip_exception_cookie = cookie;
+}
 
 void hsl_packet_set_tx_fn(hsl_pkt_tx_fn fn)
 {
@@ -109,8 +119,8 @@ static void hsl_packet_sdk_rx(const struct hsl_sdk_pkt_meta *meta,
 	(void)cookie;
 	if (!meta)
 		return;
-	hsl_packet_rx(meta->port_index, data, len, meta->vlan,
-		      meta->outer_vlan, meta->reason);
+	hsl_packet_rx_action(meta->port_index, data, len, meta->vlan,
+			     meta->outer_vlan, meta->reason, meta->action);
 }
 
 const char *hsl_packet_class_str(uint8_t cls)
@@ -150,6 +160,10 @@ const char *hsl_packet_action_str(uint8_t action)
 		return "exception";
 	case HSL_PKT_ACTION_FORWARD_TO_CPU:
 		return "forward-to-cpu";
+	case HSL_PKT_ACTION_FWD_CPU:
+		return "fwd-cpu";
+	case HSL_PKT_ACTION_IP_EXCEPTION:
+		return "ip-exception";
 	default:
 		return "unknown";
 	}
@@ -723,6 +737,14 @@ static uint8_t pkt_classify(const uint8_t *data, size_t len, uint16_t vlan,
 void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 		   uint16_t vlan, uint16_t outer_vlan, uint8_t reason)
 {
+	hsl_packet_rx_action(port_index, data, len, vlan, outer_vlan, reason,
+			     HSL_PKT_ACTION_UNSPECIFIED);
+}
+
+void hsl_packet_rx_action(uint32_t port_index, const uint8_t *data,
+			  size_t len, uint16_t vlan, uint16_t outer_vlan,
+			  uint8_t reason, uint8_t action_in)
+{
 	HSL_ENTER(HSL_DBG_PKT, "");
 	struct hsl_packet_port *port;
 	struct hsl_packet_port fallback;
@@ -743,6 +765,42 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 	if (pkt_parse_l2(data, len, &vlan, &outer_vlan, &ethertype, dst, src,
 			 &l2_off) < 0) {
 		pkt_stats.drop_invalid++;
+		return;
+	}
+
+	/*
+	 * IP 路由 CPU nexthop 上送（VPP FIB_API_PATH_TYPE_CPU 命中后经
+	 * vpp-sdk -> hsai -> hsl 上送），不走端口/class 策略流程：
+	 *   FWD_CPU      ：报文交内核（发回入口，VPP host-interface 出 ->
+	 *                  内核接口收；内核持有接口 IP，负责 ICMP 本机应答）
+	 *   IP_EXCEPTION ：网段路由命中（ARP miss）-> 通知 zebra_arp 向目的
+	 *                  IP 发 ARP request
+	 */
+	if (action_in == HSL_PKT_ACTION_FWD_CPU ||
+	    action_in == HSL_PKT_ACTION_IP_EXCEPTION) {
+		if (action_in == HSL_PKT_ACTION_FWD_CPU) {
+			int ret;
+
+			HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+				"packet RX port=%u action=fwd-cpu len=%zu "
+				"-> kernel (hsl_packet_send)",
+				port_index, len);
+			ret = hsl_packet_send(port_index, vlan, data, len);
+			if (ret != HSL_OK)
+				HSL_LOG(HSL_DBG_ERROR | HSL_DBG_PKT,
+					"packet RX port=%u fwd-cpu to kernel "
+					"failed: %d",
+					port_index, ret);
+			return;
+		}
+		/* IP_EXCEPTION */
+		HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+			"packet RX port=%u action=ip-exception len=%zu "
+			"-> ip_exception_cb",
+			port_index, len);
+		if (ip_exception_cb)
+			ip_exception_cb(port_index, vlan, data, len,
+					ip_exception_cookie);
 		return;
 	}
 
@@ -841,6 +899,7 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 	meta.ethertype = ethertype;
 	meta.reason = reason;
 	meta.cls = cls;
+	meta.action = action_in;
 	meta.flags = (vlan || outer_vlan) ? HSL_PKT_FLAG_TAGGED : 0;
 	meta.len = (uint16_t)(len > 0xffff ? 0xffff : len);
 	meta.timestamp_ns = pkt_now_ns();

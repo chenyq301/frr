@@ -6,10 +6,16 @@
  * feeds manually constructed BPDU/LACP/EAPOL/LLDP/ARP frames through it.
  */
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include "hsl_packet.h"
+#include "hsl_packet_lldpd.h"
 
 static int pass;
 static int fail;
@@ -33,6 +39,10 @@ struct seen {
 	unsigned int arp;
 	unsigned int other;
 };
+
+/* LLDP 直连通道测试状态（lldpd 侧接收 socket + 临时目录）。 */
+static int test_lldpd_fd = -1;
+static char *test_lldpd_dir;
 
 static void rx_cb(const struct hsl_pkt_meta *meta, const uint8_t *data,
 		  size_t len, void *cookie)
@@ -208,6 +218,43 @@ static size_t build_arp(uint8_t *p)
 	return 42;
 }
 
+/*
+ * LLDP 直连通道测试辅助：在临时目录建 lldpd 侧接收 socket（lldpd-lldp.sock），
+ * 通过 FRR_LACP_SOCK_DIR 让 HSL 的 hsl_packet_lldpd 把 LLDPDU 直送这里。
+ * 返回 fd（-1 失败）；lldpd_path 输出 socket 路径。
+ */
+static int lldpd_test_sock(const char *dir, char *path, size_t pathlen)
+{
+	struct sockaddr_un addr;
+	int fd;
+
+	snprintf(path, pathlen, "%s/%s", dir,
+		 HSL_PACKET_LLDP_LLDPD_SOCK_NAME);
+	unlink(path);
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* 非阻塞读取 lldpd socket 一帧；返回 >0 时 buf 为 8 字节 hdr + 以太帧。 */
+static ssize_t lldpd_test_recv(int fd, uint8_t *buf, size_t buflen)
+{
+	ssize_t n;
+
+	do {
+		n = recv(fd, buf, buflen, MSG_DONTWAIT);
+	} while (n < 0 && errno == EINTR);
+	return n;
+}
+
 int main(void)
 {
 	struct seen seen = {0};
@@ -217,6 +264,22 @@ int main(void)
 	const struct hsl_packet_stats *st;
 
 	printf("HSL packet unit test\n");
+
+	/*
+	 * LLDP 直连 lldpd：用临时目录充当 /run/frr，建 lldpd 接收 socket，
+	 * 验证 hsl_packet_rx 对 LLDP 帧直送 lldpd（不经过 consumer）。
+	 */
+	{
+		char dir[] = "/tmp/hsl-pkt-lldp-XXXXXX";
+		char lldpd_path[108];
+
+		if (mkdtemp(dir)) {
+			setenv("FRR_LACP_SOCK_DIR", dir, 1);
+			test_lldpd_fd = lldpd_test_sock(dir, lldpd_path,
+							sizeof(lldpd_path));
+			test_lldpd_dir = strdup(dir);
+		}
+	}
 
 	hsl_packet_init();
 	CHECK(hsl_packet_port_add(1, 0x100, "p1") == HSL_OK,
@@ -251,9 +314,34 @@ int main(void)
 	hsl_packet_rx(1, frame, len, 0, 0, 0);
 	CHECK(seen.eapol == 1, "EAPOL classified and dispatched");
 
+	/*
+	 * LLDP 直连 lldpd（不走 consumer）：hsl_packet_rx 把完整帧经 AF_UNIX
+	 * 数据报直送 lldpd-lldp.sock（8 字节 wire_hdr + 以太帧）。
+	 */
 	len = build_lldp(frame);
 	hsl_packet_rx(1, frame, len, 0, 0, 0);
-	CHECK(seen.lldp == 1, "LLDP classified and dispatched");
+	{
+		uint8_t wire[HSL_LLDP_WIRE_MAX];
+		ssize_t wn = test_lldpd_fd >= 0
+			     ? lldpd_test_recv(test_lldpd_fd, wire,
+					       sizeof(wire))
+			     : -1;
+		struct hsl_packet_lldp_wire_hdr hdr;
+
+		CHECK(wn > 0, "LLDP delivered to lldpd socket (n=%zd)", wn);
+		if (wn >= (ssize_t)sizeof(hdr)) {
+			memcpy(&hdr, wire, sizeof(hdr));
+			CHECK(hdr.port_index == 1 && hdr.len == len &&
+				      wn == (ssize_t)(sizeof(hdr) + len) &&
+				      memcmp(wire + sizeof(hdr), frame, len) ==
+					      0,
+			      "LLDP wire hdr port=1 len=%zu frame 一致",
+			      len);
+		}
+		CHECK(seen.lldp == 0, "LLDP 不走 consumer（直连 lldpd）");
+	}
+	CHECK(hsl_packet_lldp_stats_get()->rx_deliver_ok == 1,
+	      "LLDP deliver stats rx_deliver_ok=1");
 
 	len = build_arp(frame);
 	hsl_packet_rx(1, frame, len, 0, 0, 0);
@@ -263,11 +351,22 @@ int main(void)
 	CHECK(hsl_packet_class_set(HSL_PKT_CLASS_LLDP, false,
 				   HSL_PKT_ACTION_REDIRECT) == HSL_OK,
 	      "disable LLDP class");
-	len = build_lldp(frame);
-	hsl_packet_rx(1, frame, len, 0, 0, 0);
-	CHECK(seen.lldp == 1, "disabled LLDP not dispatched");
-	CHECK(hsl_packet_stats_get()->drop_disabled > 0,
-	      "disabled drop counted");
+	{
+		uint64_t drop0 = hsl_packet_stats_get()->drop_disabled;
+		uint64_t ok0 = hsl_packet_lldp_stats_get()->rx_deliver_ok;
+		uint8_t wire[HSL_LLDP_WIRE_MAX];
+
+		len = build_lldp(frame);
+		hsl_packet_rx(1, frame, len, 0, 0, 0);
+		CHECK(hsl_packet_lldp_stats_get()->rx_deliver_ok == ok0 &&
+			      (test_lldpd_fd < 0 ||
+			       lldpd_test_recv(test_lldpd_fd, wire,
+					       sizeof(wire)) <= 0),
+		      "disabled LLDP not delivered to lldpd");
+		CHECK(seen.lldp == 0, "disabled LLDP not dispatched to consumer");
+		CHECK(hsl_packet_stats_get()->drop_disabled > drop0,
+		      "disabled drop counted");
+	}
 
 	/* Per-port discard for EAPOL. */
 	CHECK(hsl_packet_port_action_set(1, HSL_PKT_CLASS_EAPOL,
@@ -301,6 +400,18 @@ int main(void)
 	       (unsigned long long)st->drop_disabled);
 
 	hsl_packet_fini();
+	if (test_lldpd_fd >= 0)
+		close(test_lldpd_fd);
+	if (test_lldpd_dir) {
+		char p[128];
+
+		snprintf(p, sizeof(p), "%s/%s", test_lldpd_dir,
+			 HSL_PACKET_LLDP_LLDPD_SOCK_NAME);
+		unlink(p);
+		rmdir(test_lldpd_dir);
+		free(test_lldpd_dir);
+		test_lldpd_dir = NULL;
+	}
 	printf("[Summary] PASS=%d FAIL=%d\n", pass, fail);
 	return fail ? 1 : 0;
 }

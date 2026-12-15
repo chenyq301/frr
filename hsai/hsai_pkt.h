@@ -60,8 +60,21 @@ enum hsai_pkt_action {
 	HSAI_PKT_ACTION_REDIRECT = 3,	/* 只送 CPU，原帧不转发（旧语义保留） */
 	HSAI_PKT_ACTION_EXCEPTION = 4,	/* 协议/异常报文上 CPU（最高优先级，受限速） */
 	HSAI_PKT_ACTION_FORWARD_TO_CPU = 5, /* 普通上送 CPU（受限速） */
-	HSAI_PKT_ACTION_MAX = 6,
+	/*
+	 * IP 路由 CPU nexthop 上送（VPP FIB_API_PATH_TYPE_CPU，数值与
+	 * vpp-sdk VPP_SDK_PKT_FWD_CPU / IP_EXCEPTION 及 VPP l2_punt.api 一致）：
+	 *   FWD_CPU      6：/32 本机路由命中 -> 报文交内核
+	 *   IP_EXCEPTION 7：网段路由命中（ARP miss）-> 触发 zebra_arp 发 ARP
+	 * 仅作为上送报文 meta.action 的取值，不能用于配置下发。
+	 */
+	HSAI_PKT_ACTION_FWD_CPU = 6,
+	HSAI_PKT_ACTION_IP_EXCEPTION = 7,
+	HSAI_PKT_ACTION_MAX = 8,
 };
+
+/* IP 路由 CPU nexthop 上送的 punt-policy reason（与 VPP punt-policy 一致）。 */
+#define HSAI_PKT_REASON_FWD_CPU 7
+#define HSAI_PKT_REASON_IP_EXCEPTION 8
 
 /*
  * 发送标志（与 HSL_SDK_PKT_TX_F_* 对应）。

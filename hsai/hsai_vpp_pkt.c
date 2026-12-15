@@ -42,6 +42,12 @@ static enum vpp_sdk_pkt_action map_action(uint8_t a)
 		return VPP_SDK_PKT_EXCEPTION;
 	case HSAI_PKT_ACTION_FORWARD_TO_CPU:
 		return VPP_SDK_PKT_FORWARD_TO_CPU;
+	/*
+	 * HSAI_PKT_ACTION_FWD_CPU / IP_EXCEPTION 是 IP 路由 CPU nexthop 的
+	 * 上送动作码，不能作为配置下发（SDK 对它们返回 -EINVAL）。
+	 */
+	case HSAI_PKT_ACTION_FWD_CPU:
+	case HSAI_PKT_ACTION_IP_EXCEPTION:
 	case HSAI_PKT_ACTION_FWD:
 	default:
 		return VPP_SDK_PKT_FWD;
@@ -120,11 +126,24 @@ static void vpp_pkt_cb(const struct vpp_sdk_pkt_rx *rx, const uint8_t *frame,
 	parse_frame(frame, rx->len, &meta);
 	cls = classify_ethertype(meta.ethertype);
 	meta.cls = cls;
-	meta.reason = cls; /* CPU reason：VPP 后端用 class 占位 */
+	if (rx->action == VPP_SDK_PKT_FWD_CPU)
+		meta.action = HSAI_PKT_ACTION_FWD_CPU;
+	else if (rx->action == VPP_SDK_PKT_IP_EXCEPTION)
+		meta.action = HSAI_PKT_ACTION_IP_EXCEPTION;
+	/*
+	 * CPU reason：IP 路由 CPU nexthop 上送用 punt-policy reason
+	 * 7=FWD_CPU / 8=IP_EXCEPTION；其余 VPP 后端用 class 占位。
+	 */
+	if (meta.action == HSAI_PKT_ACTION_FWD_CPU)
+		meta.reason = HSAI_PKT_REASON_FWD_CPU;
+	else if (meta.action == HSAI_PKT_ACTION_IP_EXCEPTION)
+		meta.reason = HSAI_PKT_REASON_IP_EXCEPTION;
+	else
+		meta.reason = cls;
 
 	HSAI_LOG(HSL_HSAI_DBG_PKT,
-		 "vpp_pkt: rx gport=%u cls=%u action=%u len=%u",
-		 meta.gport, meta.cls, meta.action, meta.len);
+		 "vpp_pkt: rx gport=%u cls=%u action=%u reason=%u len=%u",
+		 meta.gport, meta.cls, meta.action, meta.reason, meta.len);
 
 	g_hsai_pkt_cb(&meta, frame, rx->len, g_hsai_pkt_cookie);
 }

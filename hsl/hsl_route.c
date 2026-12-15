@@ -13,6 +13,66 @@
 #include "hsl_if.h"
 #include "hsl_sdk_ctc.h"
 
+/*
+ * HSAI route 边界：host route（/32）由 HSL 直接调用 hsai_route_* 下发，
+ * 不再经过 hsl_sdk_ctc_host_route_*（已删除）。
+ */
+#include "hsai/hsai.h"
+#include "hsai/hsai_route.h"
+
+static int route_hsai_rc_to_hsl(int rc)
+{
+	switch (rc) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	case HSAI_STATUS_EXIST:
+		return HSL_ERR_EXIST;
+	case HSAI_STATUS_NOT_EXIST:
+		return HSL_ERR_NOENT;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
+/*
+ * 非 VPP/非真实 HSAI 构建（host 单元测试）没有 hsai 后端实现：
+ * 提供 hsai_route_* 弱桩，避免 hsl_route.c 直连 hsai_route_* 后链接失败。
+ */
+#if !defined(HSL_USE_VPP_SDK) && !defined(HSL_USE_REAL_HSAI)
+__attribute__((weak)) int hsai_route_add_gport(uint16_t vrf_id,
+						uint32_t prefix, uint8_t len,
+						uint32_t nh_ip, uint8_t type,
+						uint8_t flags, uint32_t gport)
+{
+	(void)vrf_id; (void)prefix; (void)len; (void)nh_ip;
+	(void)type; (void)flags; (void)gport;
+	return HSAI_STATUS_OK;
+}
+
+__attribute__((weak)) int hsai_route_update_gport(uint16_t vrf_id,
+						   uint32_t prefix,
+						   uint8_t len,
+						   uint32_t nh_ip,
+						   uint8_t type, uint8_t flags,
+						   uint32_t gport)
+{
+	(void)vrf_id; (void)prefix; (void)len; (void)nh_ip;
+	(void)type; (void)flags; (void)gport;
+	return HSAI_STATUS_OK;
+}
+
+__attribute__((weak)) int hsai_route_del(uint16_t vrf_id, uint32_t prefix,
+					  uint8_t len)
+{
+	(void)vrf_id; (void)prefix; (void)len;
+	return HSAI_STATUS_OK;
+}
+#endif
+
 static struct hsl_host_entry host_table[HSL_ROUTE_MAX_HOSTS];
 static struct hsl_route_entry route_table[HSL_ROUTE_MAX_ROUTES];
 static struct hsl_fdb_entry fdb_table[HSL_ROUTE_MAX_FDB];
@@ -203,14 +263,18 @@ int hsl_route_host_sync(struct hsl_host_entry *host)
 	route->installed = false;
 	route->last_update_ns = now_ns();
 
-	ret = is_new ? hsl_sdk_ctc_host_route_add(host->key.vrf_id,
-						  host->key.ip, 32,
-						  host->gport, host->mac,
-						  HSL_ROUTE_F_HOST_ROUTE)
-		     : hsl_sdk_ctc_host_route_update(host->key.vrf_id,
-						     host->key.ip, 32,
-						     host->gport, host->mac,
-						     HSL_ROUTE_F_HOST_ROUTE);
+	/*
+	 * host route（/32）：HSL 直接调 HSAI route 模块（hsai_route_*），
+	 * 带下一跳出接口 gport 与 HOST_ROUTE 标志（下一跳即主机地址本身）。
+	 */
+	ret = is_new ? route_hsai_rc_to_hsl(hsai_route_add_gport(
+				host->key.vrf_id, host->key.ip, 32,
+				host->key.ip, HSAI_ROUTE_TYPE_DEFAULT,
+				HSAI_ROUTE_F_HOST_ROUTE, host->gport))
+		     : route_hsai_rc_to_hsl(hsai_route_update_gport(
+				host->key.vrf_id, host->key.ip, 32,
+				host->key.ip, HSAI_ROUTE_TYPE_DEFAULT,
+				HSAI_ROUTE_F_HOST_ROUTE, host->gport));
 	if (ret != HSL_OK) {
 		route->state = HSL_ROUTE_ERROR;
 		route->last_error = ret;
@@ -249,8 +313,8 @@ int hsl_route_host_remove(struct hsl_host_entry *host)
 		return HSL_ERR_NOENT;
 
 	if (route->installed)
-		(void)hsl_sdk_ctc_host_route_del(host->key.vrf_id,
-						 host->key.ip, 32);
+		(void)route_hsai_rc_to_hsl(hsai_route_del(host->key.vrf_id,
+							  host->key.ip, 32));
 
 	route->used = false;
 	route_stats.host_routes--;

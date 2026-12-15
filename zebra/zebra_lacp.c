@@ -238,6 +238,16 @@ static void zebra_lacp_group_delete(struct zebra_lacp_group *group)
 			zebra_lag_kernel_member_master(group, member->name,
 						       member->ifindex, false);
 		}
+		/*
+		 * 清除成员口的 LAG 成员标记（zebra_if->lag_member / lag_group）：
+		 * 否则组删除后接口仍被视为 LAG 成员，zebra_switchport 的
+		 * NB VALIDATE 会拒绝其 L2 配置（"... is a member of aggN;
+		 * L2 configuration is not allowed"）。zebra_lacp_member_remove()
+		 * 有清除，组删除路径此前漏了。
+		 */
+		zebra_lag_member_flag(
+			if_lookup_by_name(member->name, VRF_DEFAULT), false,
+			NULL);
 		XFREE(MTYPE_ZEBRA_LACP_MEMBER, member);
 	}
 

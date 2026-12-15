@@ -16,6 +16,19 @@
 #include "hsai/hsai.h"
 #include "hsai/hsai_pkt.h"
 #include "hsai/hsai_vpp_pkt.h"
+/* 只声明测试用到的 vpp_sdk packet 类型（避免与 mock 函数原型冲突）。 */
+struct vpp_sdk_pkt_rx {
+	uint32_t sw_if_index;
+	uint8_t cls;
+	uint8_t action;
+	uint16_t len;
+};
+#define VPP_SDK_PKT_COPY 2
+#define VPP_SDK_PKT_FWD_CPU 6
+#define VPP_SDK_PKT_IP_EXCEPTION 7
+#define VPP_SDK_PKT_FWD 0
+typedef void (*vpp_sdk_pkt_rx_cb_t)(const struct vpp_sdk_pkt_rx *rx,
+				    const uint8_t *data, void *arg);
 
 #include <errno.h>
 #include <stdbool.h>
@@ -119,12 +132,12 @@ bool vpp_sdk_packet_supported(void)
 {
 	return true;
 }
-int vpp_sdk_packet_rx_start(void (*cb)(const struct vpp_sdk_pkt_rx *,
-				       const uint8_t *, void *),
-			    void *arg)
+static vpp_sdk_pkt_rx_cb_t rx_cb;
+static void *rx_cb_arg;
+int vpp_sdk_packet_rx_start(vpp_sdk_pkt_rx_cb_t cb, void *arg)
 {
-	(void)cb;
-	(void)arg;
+	rx_cb = cb;
+	rx_cb_arg = arg;
 	return 0;
 }
 
@@ -209,6 +222,18 @@ int hsai_vpp_agg_group_load_balance_set(uint8_t t, uint8_t l) { (void)t;(void)l;
 int hsai_vpp_agg_group_load_balance_get(uint8_t t, uint8_t *l) { (void)t;(void)l; return 0; }
 int hsai_vpp_agg_group_global_load_balance_set(uint8_t l) { (void)l; return 0; }
 int hsai_vpp_agg_group_global_load_balance_get(uint8_t *l) { if (l) *l = 0; return 0; }
+
+/* RX 回调记录器（H8）：保存 meta 与调用次数。 */
+static struct hsai_pkt_meta *g_test_meta;
+static void test_rx_cb(const struct hsai_pkt_meta *meta, const uint8_t *data,
+		       size_t len, void *cookie)
+{
+	(void)len;
+	(void)data;
+	if (meta && g_test_meta)
+		*g_test_meta = *meta;
+	(*(int *)cookie)++;
+}
 
 /* --------------------------------------------------------------- 用例 */
 
@@ -312,6 +337,77 @@ int main(void)
 		      calls[0].action == 5,
 	      "port BPDU=FORWARD_TO_CPU -> action=5");
 
+	printf("\n[H8] RX 上送：FWD_CPU / IP_EXCEPTION（vpp_pkt_cb 转换）\n");
+	CHECK(HSAI_PKT_ACTION_FWD_CPU == 6 &&
+		      HSAI_PKT_ACTION_IP_EXCEPTION == 7,
+	      "HSAI FWD_CPU=6 / IP_EXCEPTION=7");
+	CHECK(HSAI_PKT_REASON_FWD_CPU == 7 &&
+		      HSAI_PKT_REASON_IP_EXCEPTION == 8,
+	      "HSAI reason FWD_CPU=7 / IP_EXCEPTION=8");
+	{
+		static struct hsai_pkt_meta got;
+		static uint8_t frame[60];
+		struct vpp_sdk_pkt_rx rx = {0};
+		int got_n = 0;
+
+		memset(&got, 0, sizeof(got));
+		memset(frame, 0, sizeof(frame));
+		frame[12] = 0x08;
+		frame[13] = 0x00;
+		frame[26] = 10; frame[29] = 1;
+		frame[30] = 10; frame[33] = 2;
+		frame[34] = 0x45;
+
+		rx_cb = NULL;
+		g_test_meta = &got;
+		rc = hsai_pkt_init(test_rx_cb, &got_n);
+		CHECK(rc == HSAI_STATUS_OK && rx_cb != NULL,
+		      "hsai_pkt_init 启动 rx（rx_cb 已注册）");
+
+		/* FWD_CPU（action=6）：gport=1 -> meta.action=6 reason=7 */
+		rx.sw_if_index = 1;
+		rx.action = VPP_SDK_PKT_FWD_CPU;
+		rx.len = sizeof(frame);
+		if (rx_cb)
+			rx_cb(&rx, frame, rx_cb_arg);
+		CHECK(got_n == 1, "FWD_CPU 回调触发 (%d)", got_n);
+		CHECK(got.action == HSAI_PKT_ACTION_FWD_CPU,
+		      "meta.action=FWD_CPU(6) got=%u", got.action);
+		CHECK(got.reason == HSAI_PKT_REASON_FWD_CPU,
+		      "meta.reason=7 got=%u", got.reason);
+		CHECK(got.cls == HSAI_PKT_CLASS_OTHER && got.ethertype == 0x0800,
+		      "meta.cls=OTHER(6) ethertype=0x0800");
+
+		/* IP_EXCEPTION（action=7）：gport=2 -> meta.action=7 reason=8 */
+		rx.sw_if_index = 2;
+		rx.action = VPP_SDK_PKT_IP_EXCEPTION;
+		if (rx_cb)
+			rx_cb(&rx, frame, rx_cb_arg);
+		CHECK(got_n == 2, "IP_EXCEPTION 回调触发 (%d)", got_n);
+		CHECK(got.action == HSAI_PKT_ACTION_IP_EXCEPTION &&
+			      got.reason == HSAI_PKT_REASON_IP_EXCEPTION &&
+			      got.gport == 2,
+		      "meta.action=IP_EXCEPTION(7) reason=8 gport=2");
+
+		/* 普通 L2 上送（action=2 COPY）：reason 仍为 cls */
+		rx.action = VPP_SDK_PKT_COPY;
+		frame[12] = 0x88;
+		frame[13] = 0xcc;
+		if (rx_cb)
+			rx_cb(&rx, frame, rx_cb_arg);
+		CHECK(got.action == VPP_SDK_PKT_COPY &&
+			      got.cls == HSAI_PKT_CLASS_LLDP &&
+			      got.reason == HSAI_PKT_CLASS_LLDP,
+		      "COPY+LLDP reason 仍为 cls(3)");
+
+		/* FWD_CPU/IP_EXCEPTION 不可作为配置动作 */
+		n_calls = 0;
+		rc = hsai_pkt_port_reason_set(0x2000, HSAI_PKT_REASON_FWD_CPU,
+					      HSAI_PKT_ACTION_FWD_CPU);
+		CHECK(rc == HSAI_STATUS_OK && n_calls == 1 &&
+			      calls[0].action == VPP_SDK_PKT_FWD,
+		      "配置路径 FWD_CPU 动作降级 FWD（防御）");
+	}
 	printf("\n=== 结果：%d PASS / %d FAIL ===\n", pass, fail);
 	return fail ? 1 : 0;
 }

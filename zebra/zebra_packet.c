@@ -51,6 +51,116 @@ static struct event *packet_kernel_event;
 static struct event *packet_lacp_event;
 static struct event *packet_lldp_event;
 
+/*
+ * vpp-sdk 收包线程 -> zebra 主线程投递队列。
+ *
+ * 为什么需要：hsl_packet 的 consumer 回调（zebra_packet_arp_rx /
+ * zebra_packet_hsl_rx）与 IP_EXCEPTION 回调运行在 vpp-sdk 收包线程。
+ * 这些回调里会调用 zebra_arp_rx_frame -> zebra_neigh_add ->
+ * zebra_hal_host_add -> hsl_host_add -> hsl_route_host_sync ->
+ * hsai_route_add_gport -> vpp_sdk_route_set（vapi 同步请求），而 vapi
+ * 不是线程安全的，必须由 zebra 主线程串行调用，否则 vpp_sdk_wait 会
+ * 与主线程并发 dispatch 导致 5s 超时（-ETIMEDOUT）。因此收包线程只做
+ * 拷贝入队，通过 event_add_event 把处理搬到主线程。
+ */
+enum zebra_packet_rx_kind {
+	ZEBRA_PACKET_RX_HSL = 0,
+	ZEBRA_PACKET_RX_ARP,
+	ZEBRA_PACKET_RX_IP_EXCEPTION,
+};
+
+struct zebra_packet_rx_msg {
+	struct zebra_packet_rx_msg *next;
+	uint8_t kind;
+	struct hsl_pkt_meta meta;
+	size_t len;
+	uint8_t data[];
+};
+
+static struct zebra_packet_rx_msg *pkt_rx_head, *pkt_rx_tail;
+static pthread_mutex_t pkt_rx_mtx = PTHREAD_MUTEX_INITIALIZER;
+static bool pkt_rx_scheduled;
+static struct event *pkt_rx_event;
+
+static void zebra_packet_rx_dispatch_main(struct event *event);
+
+static void zebra_packet_rx_enqueue(uint8_t kind,
+				    const struct hsl_pkt_meta *meta,
+				    const uint8_t *data, size_t len)
+{
+	struct zebra_packet_rx_msg *msg;
+	bool schedule;
+
+	if (!zrouter.master || len > 0xffff)
+		return;
+	msg = calloc(1, sizeof(*msg) + len);
+	if (!msg)
+		return;
+	msg->kind = kind;
+	if (meta)
+		msg->meta = *meta;
+	msg->len = len;
+	if (len)
+		memcpy(msg->data, data, len);
+
+	pthread_mutex_lock(&pkt_rx_mtx);
+	if (pkt_rx_tail)
+		pkt_rx_tail->next = msg;
+	else
+		pkt_rx_head = msg;
+	pkt_rx_tail = msg;
+	schedule = !pkt_rx_scheduled;
+	if (schedule)
+		pkt_rx_scheduled = true;
+	pthread_mutex_unlock(&pkt_rx_mtx);
+
+	if (schedule)
+		event_add_event(zrouter.master, zebra_packet_rx_dispatch_main,
+				NULL, 0, &pkt_rx_event);
+}
+
+static void zebra_packet_hsl_rx_worker(const struct hsl_pkt_meta *meta,
+				       const uint8_t *data, size_t len);
+static void zebra_packet_arp_rx_worker(const struct hsl_pkt_meta *meta,
+				       const uint8_t *data, size_t len);
+static void zebra_packet_ip_exception_worker(uint32_t port_index,
+					     uint16_t vlan,
+					     const uint8_t *frame, size_t len);
+
+/* 主线程：逐个弹出并执行收包处理（vapi 调用在 zebra 主线程串行执行）。 */
+static void zebra_packet_rx_dispatch_main(struct event *event)
+{
+	struct zebra_packet_rx_msg *msg;
+
+	(void)event;
+	pkt_rx_event = NULL;
+	for (;;) {
+		pthread_mutex_lock(&pkt_rx_mtx);
+		msg = pkt_rx_head;
+		pkt_rx_head = msg ? msg->next : NULL;
+		if (!pkt_rx_head)
+			pkt_rx_tail = NULL;
+		if (!msg)
+			pkt_rx_scheduled = false;
+		pthread_mutex_unlock(&pkt_rx_mtx);
+		if (!msg)
+			break;
+
+		if (msg->kind == ZEBRA_PACKET_RX_HSL)
+			zebra_packet_hsl_rx_worker(&msg->meta, msg->data,
+						   msg->len);
+		else if (msg->kind == ZEBRA_PACKET_RX_ARP)
+			zebra_packet_arp_rx_worker(&msg->meta, msg->data,
+						   msg->len);
+		else if (msg->kind == ZEBRA_PACKET_RX_IP_EXCEPTION)
+			zebra_packet_ip_exception_worker(msg->meta.port_index,
+							 msg->meta.vlan,
+							 msg->data,
+							 msg->len);
+		free(msg);
+	}
+}
+
 static const char *packet_class_str(uint8_t cls)
 {
 	return hsl_packet_class_str(cls);
@@ -132,8 +242,66 @@ static void zebra_packet_send_rx(struct zebra_packet_sub *sub,
 static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
 				const uint8_t *data, size_t len, void *cookie);
 
-static void zebra_packet_arp_rx(const struct hsl_pkt_meta *meta,
-				const uint8_t *data, size_t len, void *cookie)
+/*
+ * IP 路由 CPU nexthop 2（IP_EXCEPTION）上送回调：
+ *   VPP 网段路由（nexthop id=2，reason 8）命中、目的 IP 尚未解析时，
+ *   报文经 vpp-sdk -> hsai -> hsl 上送到这里；解析目的 IPv4 后调用
+ *   zebra_arp_send_request() 向目的 IP 发 ARP Request（ARP reply 回来后
+ *   由 zebra_arp_rx_frame 学习并生成 /32 host route）。
+ */
+static void zebra_packet_ip_exception_worker(uint32_t port_index,
+					     uint16_t vlan,
+					     const uint8_t *frame, size_t len)
+{
+	struct interface *ifp;
+	size_t off = 14;
+	uint16_t ethertype;
+	struct in_addr dst;
+
+	(void)vlan;
+	if (!frame || len < 34)
+		return;
+	ethertype = ((uint16_t)frame[12] << 8) | frame[13];
+	if (ethertype == 0x8100) {
+		if (len < 38)
+			return;
+		ethertype = ((uint16_t)frame[16] << 8) | frame[17];
+		off = 18;
+	}
+	if (ethertype != 0x0800 || len < off + 20)
+		return;
+	/* IPv4 目的地址在 IP 头偏移 16..19。 */
+	memcpy(&dst, frame + off + 16, 4);
+	if (!dst.s_addr)
+		return;
+	ifp = if_lookup_by_index(port_index, VRF_DEFAULT);
+	if (!ifp)
+		return;
+	zebra_arp_send_request(ifp, dst);
+	if (IS_ZEBRA_DEBUG_PACKET)
+		zlog_debug("packet: IP_EXCEPTION ifindex=%u dst=%pI4 -> ARP request",
+			   port_index, &dst);
+}
+
+/* 收包线程回调：IP_EXCEPTION 只入队，主线程执行 worker（发 ARP request）。 */
+static void zebra_packet_ip_exception_rx(uint32_t port_index, uint16_t vlan,
+					 const uint8_t *frame, size_t len,
+					 void *cookie)
+{
+	struct hsl_pkt_meta meta;
+
+	(void)cookie;
+	if (!frame || len < 34)
+		return;
+	memset(&meta, 0, sizeof(meta));
+	meta.port_index = port_index;
+	meta.vlan = vlan;
+	zebra_packet_rx_enqueue(ZEBRA_PACKET_RX_IP_EXCEPTION, &meta, frame,
+				len);
+}
+
+static void zebra_packet_arp_rx_worker(const struct hsl_pkt_meta *meta,
+				       const uint8_t *data, size_t len)
 {
 	struct interface *ifp;
 
@@ -158,15 +326,23 @@ static void zebra_packet_arp_rx(const struct hsl_pkt_meta *meta,
 				   meta->port_index, len);
 	}
 
-	(void)cookie;
+	(void)meta;
 }
 
-static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
+/* 收包线程回调：只拷贝入队，主线程执行 worker。 */
+static void zebra_packet_arp_rx(const struct hsl_pkt_meta *meta,
 				const uint8_t *data, size_t len, void *cookie)
 {
-	struct zebra_packet_sub *sub;
-
 	(void)cookie;
+	if (!meta || !data)
+		return;
+	zebra_packet_rx_enqueue(ZEBRA_PACKET_RX_ARP, meta, data, len);
+}
+
+static void zebra_packet_hsl_rx_worker(const struct hsl_pkt_meta *meta,
+				       const uint8_t *data, size_t len)
+{
+	struct zebra_packet_sub *sub;
 
 	if (!meta || !data)
 		return;
@@ -179,6 +355,16 @@ static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
 			continue;
 		zebra_packet_send_rx(sub, meta, data, len);
 	}
+}
+
+/* 收包线程回调：只拷贝入队，主线程执行 worker。 */
+static void zebra_packet_hsl_rx(const struct hsl_pkt_meta *meta,
+				const uint8_t *data, size_t len, void *cookie)
+{
+	(void)cookie;
+	if (!meta || !data)
+		return;
+	zebra_packet_rx_enqueue(ZEBRA_PACKET_RX_HSL, meta, data, len);
 }
 
 static struct zebra_packet_sub *
@@ -687,6 +873,8 @@ void zebra_packet_init(void)
 					   zebra_packet_hsl_rx, NULL);
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_ARP,
 					   zebra_packet_arp_rx, NULL);
+	/* IP 路由 CPU nexthop 2（IP_EXCEPTION）-> zebra_arp 发 ARP Request */
+	hsl_packet_set_ip_exception_cb(zebra_packet_ip_exception_rx, NULL);
 
 #if !ZEBRA_ARP_VPP_ONLY
 	/*
@@ -759,6 +947,7 @@ void zebra_packet_fini(void)
 					     zebra_packet_hsl_rx, NULL);
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_ARP,
 					     zebra_packet_arp_rx, NULL);
+	hsl_packet_set_ip_exception_cb(NULL, NULL);
 
 	hsl_packet_fini();
 	hook_unregister(zserv_client_close, zebra_packet_client_close);

@@ -2599,6 +2599,9 @@ static uint8_t pkt_action_to_hsai(uint8_t action)
 		return HSAI_PKT_ACTION_EXCEPTION;
 	case HSL_SDK_PKT_ACTION_FORWARD_TO_CPU:
 		return HSAI_PKT_ACTION_FORWARD_TO_CPU;
+	/* 上送专用动作码（不可配置为策略动作）：落 default 按 FWD 处理 */
+	case HSL_SDK_PKT_ACTION_FWD_CPU:
+	case HSL_SDK_PKT_ACTION_IP_EXCEPTION:
 	case HSL_SDK_PKT_ACTION_FWD:
 	default:
 		return HSAI_PKT_ACTION_FWD;
@@ -2663,6 +2666,7 @@ static void hsl_sdk_pkt_vpp_rx(const struct hsai_pkt_meta *meta,
 	out.reason = meta->reason;
 	out.cls = meta->cls;
 	out.flags = 0;
+	out.action = meta->action;
 	out.len = meta->len;
 	out.timestamp_ns = 0;
 
@@ -3042,6 +3046,21 @@ int hsl_sdk_ctc_host_add(uint16_t vrf_id, uint32_t ip, const uint8_t *mac,
 		return HSL_ERR_INVAL;
 
 	/*
+	 * 单测失败注入兼容：历史单测用 hsl_sdk_ctc_fail_set(
+	 * "hsai_ipuc_arp_ipv4_add", ...) 注入 hsai_nbr_add 失败，保留该注入点。
+	 */
+	{
+		int injected = hsl_sdk_ctc_fail_hit("hsai_ipuc_arp_ipv4_add");
+
+		if (injected) {
+			HSL_HSAI_LOG(HSL_DBG_SDK | HSL_DBG_ERROR,
+				     "HSAI-API hsai_ipuc_arp_ipv4_add ret=%d (injected failure)",
+				     injected);
+			return HSL_ERR_SDK;
+		}
+	}
+
+	/*
 	 * 真实下发：hsai_nbr_add -> hsai_vpp_nbr_add -> vpp_sdk_nbr_set。
 	 *
 	 * gport 就是 VPP 的 sw_if_index（由 hsl_if_svi_lookup /
@@ -3263,55 +3282,6 @@ int hsl_sdk_ctc_route_del(uint16_t vrf_id, uint32_t prefix, uint8_t len)
 	default:
 		return HSL_ERR_SDK;
 	}
-}
-
-int hsl_sdk_ctc_host_route_add(uint16_t vrf_id, uint32_t ip, uint8_t len,
-			       uint32_t gport, const uint8_t *mac,
-			       uint32_t flags)
-{
-	int ret = hsai_done("hsai_ipuc_fib_host_add", 0);
-
-	if (ret)
-		return HSL_ERR_SDK;
-
-	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
-		"HSAI-API hsai_ipuc_fib_host_add vrf=%u ip=0x%08x/%u "
-		"gport=%u mac=%02x:%02x:%02x:%02x:%02x:%02x flags=0x%x",
-		vrf_id, ip, len, gport, mac ? mac[0] : 0, mac ? mac[1] : 0,
-		mac ? mac[2] : 0, mac ? mac[3] : 0, mac ? mac[4] : 0,
-		mac ? mac[5] : 0, flags);
-	return HSL_OK;
-}
-
-int hsl_sdk_ctc_host_route_update(uint16_t vrf_id, uint32_t ip, uint8_t len,
-				  uint32_t gport, const uint8_t *mac,
-				  uint32_t flags)
-{
-	int ret = hsai_done("hsai_ipuc_fib_host_update", 0);
-
-	if (ret)
-		return HSL_ERR_SDK;
-
-	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
-		"HSAI-API hsai_ipuc_fib_host_update vrf=%u ip=0x%08x/%u "
-		"gport=%u mac=%02x:%02x:%02x:%02x:%02x:%02x flags=0x%x",
-		vrf_id, ip, len, gport, mac ? mac[0] : 0, mac ? mac[1] : 0,
-		mac ? mac[2] : 0, mac ? mac[3] : 0, mac ? mac[4] : 0,
-		mac ? mac[5] : 0, flags);
-	return HSL_OK;
-}
-
-int hsl_sdk_ctc_host_route_del(uint16_t vrf_id, uint32_t ip, uint8_t len)
-{
-	int ret = hsai_done("hsai_ipuc_fib_host_del", 0);
-
-	if (ret)
-		return HSL_ERR_SDK;
-
-	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_ROUTE,
-		"HSAI-API hsai_ipuc_fib_host_del vrf=%u ip=0x%08x/%u",
-		vrf_id, ip, len);
-	return HSL_OK;
 }
 
 /* =========================================================================

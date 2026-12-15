@@ -616,6 +616,39 @@ int zebra_arp_send_gratuitous(struct interface *ifp, struct in_addr ip)
 	return 0;
 }
 
+/*
+ * 发送 ARP Request：向 ip 询问 MAC。
+ *
+ * 源 IP 取该接口上第一个 IPv4 地址（if_connected）；报文经 zebra_arp_send_frame
+ * -> hsl_packet_send -> hsai_pkt_tx -> vpp_sdk_packet_tx -> VPP PUNT_L2 发出。
+ * VPP 模式（ZEBRA_ARP_VPP_ONLY）下不依赖内核 ARP。
+ */
+int zebra_arp_send_request(struct interface *ifp, struct in_addr ip)
+{
+	uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+	uint8_t mac[6];
+	struct in_addr spa = { .s_addr = 0 };
+	struct connected *ifc;
+
+	if (!ifp || !ip.s_addr)
+		return -1;
+	if (zebra_arp_mac(ifp, mac) < 0)
+		return -1;
+
+	if (ifp->connected)
+		frr_each (if_connected, ifp->connected, ifc) {
+			if (ifc->address && ifc->address->family == AF_INET) {
+				spa = ifc->address->u.prefix4;
+				break;
+			}
+		}
+
+	zlog_debug("ARP: send request on %s for %pI4 (spa %pI4)", ifp->name,
+		   &ip, &spa);
+	return zebra_arp_send_frame(ifp, bcast, mac, ARPOP_REQUEST, spa, ip,
+				    NULL);
+}
+
 static void zebra_arp_gratuitous_ifp(struct interface *ifp)
 {
 	struct ifaddrs *ifas, *ifa;
