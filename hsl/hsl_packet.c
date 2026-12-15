@@ -286,14 +286,10 @@ void hsl_packet_init(void)
 		if (!pkt_ports[i].used)
 			continue;
 		for (uint8_t cls = HSL_PKT_CLASS_BPDU;
-		     cls < HSL_PKT_CLASS_MAX; cls++) {
-			if (!pkt_classes[cls].enabled)
-				continue;
+		     cls < HSL_PKT_CLASS_MAX; cls++)
 			pkt_ports[i].action[cls] = pkt_classes[cls].action;
-			(void)hsl_sdk_ctc_pkt_port_action_set(
-				pkt_ports[i].port_index, hsl_cls_to_sdk(cls),
-				pkt_classes[cls].action);
-		}
+		/* 同时补下发提前登记的 per-port reason 规则（如默认 L3 的 ARP）。 */
+		pkt_port_apply_all(&pkt_ports[i]);
 	}
 	hsl_if_walk(pkt_port_if_walk_cb, NULL);
 

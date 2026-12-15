@@ -47,8 +47,11 @@ LDFLAGS   = -shared -pthread -L$(VPP_ROOT)/lib/x86_64-linux-gnu \
 # libvapiclient 只有 vapi_*，不含 stats。
 LDLIBS    = -lvppapiclient -lvapiclient -lvppinfra
 
-# srcpolicy 后端：默认为 vapi 桩（全部 -ENOSYS）；VPP_SDK_ENABLE_SRCPOLICY=1 时编入 sgcore vapi 后端
-# （需要 sgcore 的 vapi 头文件，见 VPP_SDK_EXTRA_INCLUDES）。
+# srcpolicy 后端：默认编入 sgcore vapi 后端（正式纳入 SDK 编译）。
+#   - sgcore.api.vapi.h 由 VPP 构建（VPP_PLUGINS 含 sgcore）生成并安装到
+#     $(VPP_ROOT)/include/vapi；
+#   - 如需临时关闭（无 sgcore vapi 头的环境）：VPP_SDK_ENABLE_SRCPOLICY=0。
+VPP_SDK_ENABLE_SRCPOLICY ?= 1
 ifeq ($(VPP_SDK_ENABLE_SRCPOLICY),1)
 SRCPOLICY_BE = src/vpp_sdk_srcpolicy_vapi.c
 SRCPOLICY_DEFS = -DVPP_SDK_ENABLE_SRCPOLICY
@@ -57,8 +60,12 @@ SRCPOLICY_BE = src/vpp_sdk_srcpolicy_be.c
 SRCPOLICY_DEFS =
 endif
 
-# scanguard 插件在新方案中尚未实现，默认不编入 libvppsdk.so（避免依赖
-# 其 vapi 头）。等插件就绪后以 VPP_SDK_ENABLE_SCANGUARD=1 打开。
+# scanguard 后端：默认编入（正式纳入 SDK 编译）。
+#   - scanguard.api.vapi.h 由 VPP 构建（VPP_PLUGINS 含 scanguard）生成并安装到
+#     $(VPP_ROOT)/include/vapi；zebra 的 hsai_scanguard.c 依赖
+#     vpp_sdk_scanguard_* 符号，libvppsdk.so 必须包含该后端；
+#   - 如需临时关闭：VPP_SDK_ENABLE_SCANGUARD=0。
+VPP_SDK_ENABLE_SCANGUARD ?= 1
 ifeq ($(VPP_SDK_ENABLE_SCANGUARD),1)
 SCANGUARD_SRCS = src/vpp_sdk_scanguard.c src/vpp_sdk_scanguard_be.c
 SCANGUARD_DEFS = -DVPP_SDK_ENABLE_SCANGUARD

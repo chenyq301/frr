@@ -128,7 +128,15 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 	 * 这里先注册端口（默认未配置 per-port reason，继承全局）。
 	 */
 	if (type == HSL_IF_TYPE_PORT) {
+		/*
+		 * 物理口默认角色为三层物理口（zebra 默认非 switchport）：
+		 * 注册端口并按 L3 角色下发 ARP=EXCEPTION、L2 协议=FWD；
+		 * 若随后被配置为 switchport，hsl_vlan_port_apply 会改为
+		 * L2 / SVI_MEMBER 角色并覆盖规则。
+		 */
 		(void)hsl_packet_port_add(ifindex, gport, e->name);
+		(void)hsl_packet_port_role_update(
+			ifindex, HSL_PACKET_PORT_ROLE_L3, 0);
 	} else {
 		/* SVI（BVI）：注册端口并按 SVI 角色下发 ARP=EXCEPTION。 */
 		(void)hsl_packet_port_add(ifindex, gport, e->name);

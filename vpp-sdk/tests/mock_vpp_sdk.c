@@ -666,6 +666,23 @@ int vpp_sdk_punt_policy_api_reason_set(uint16_t reason, uint32_t mask,
 	return 0;
 }
 
+/*
+ * mock 版 punt_policy 默认值（真实实现位于 src/vpp_sdk_punt_policy.c，该文件
+ * 依赖 punt_policy vapi 消息 ID，不编入本 mock 测试；这里给最小默认，
+ * 只保证 mock_vpp_sdk 自足）。
+ */
+__attribute__((weak)) void
+vpp_sdk_punt_policy_reason_default(uint16_t reason,
+				   struct vpp_sdk_punt_policy_reason *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->reason = reason;
+	out->over_limit = VPP_SDK_PUNT_POLICY_OVER_DROP;
+	out->priority = 7;
+}
+
 int vpp_sdk_punt_policy_api_reason_get(uint16_t reason,
 	struct vpp_sdk_punt_policy_reason *out)
 {

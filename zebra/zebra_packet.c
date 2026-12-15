@@ -308,6 +308,7 @@ static int zebra_packet_client_close(struct zserv *client)
 	return 0;
 }
 
+#if !ZEBRA_ARP_VPP_ONLY
 static void zebra_packet_linux_read(struct event *event)
 {
 	(void)event;
@@ -315,6 +316,7 @@ static void zebra_packet_linux_read(struct event *event)
 	event_add_read(zrouter.master, zebra_packet_linux_read, NULL,
 		       hsl_packet_linux_fd(), &packet_read_event);
 }
+#endif
 
 static int packet_test_build(const char *kind, uint8_t *buf, size_t *len)
 {
@@ -505,7 +507,11 @@ DEFUN(show_packet_broker, show_packet_broker_cmd, "show packet broker",
 	struct zebra_packet_sub *sub;
 
 	vty_out(vty, "Packet broker: %s\n",
+#if ZEBRA_ARP_VPP_ONLY
+		"HSAI/SDK");
+#else
 		hsl_packet_linux_fd() >= 0 ? "Linux AF_PACKET" : "HSAI/SDK");
+#endif
 
 	vty_out(vty, "%-8s %-8s %-10s %-12s\n", "Class", "Enabled",
 		"Action", "RX");
@@ -558,6 +564,7 @@ DEFUN(show_packet_broker_stats, show_packet_broker_stats_cmd,
 	return CMD_SUCCESS;
 }
 
+#if !ZEBRA_ARP_VPP_ONLY
 static void zebra_packet_kernel_read(struct event *event)
 {
 	int fd;
@@ -569,6 +576,7 @@ static void zebra_packet_kernel_read(struct event *event)
 		event_add_read(zrouter.master, zebra_packet_kernel_read, NULL,
 			       fd, &packet_kernel_event);
 }
+#endif
 
 void zebra_packet_init(void)
 {
@@ -603,6 +611,13 @@ void zebra_packet_init(void)
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_ARP,
 					   zebra_packet_arp_rx, NULL);
 
+#if !ZEBRA_ARP_VPP_ONLY
+	/*
+	 * Linux AF_PACKET 后端（内核收发包）：VPP 模式屏蔽（ZEBRA_ARP_VPP_ONLY）——
+	 * 收包统一走 l2-punt/HSAI/VPP 上送；发包 hsl_packet_send 直连 hsai_pkt_tx。
+	 * 否则 hsl_packet_linux_init() 会注册 pkt_tx_fn 劫持 hsl_packet_send，
+	 * 且 ETH_P_ALL 抓包与 VPP 上送形成双路径。
+	 */
 	frr_with_privs(&zserv_privs) {
 		(void)hsl_packet_linux_init();
 	}
@@ -615,6 +630,10 @@ void zebra_packet_init(void)
 	if (kfd >= 0)
 		event_add_read(zrouter.master, zebra_packet_kernel_read, NULL,
 			       kfd, &packet_kernel_event);
+#else
+	fd = -1;
+	kfd = -1;
+#endif
 
 	hook_register(zserv_client_close, zebra_packet_client_close);
 
@@ -623,7 +642,11 @@ void zebra_packet_init(void)
 	install_element(ENABLE_NODE, &hsai_packet_rx_cmd);
 
 	zlog_info("packet: broker initialized (%s)",
+#if ZEBRA_ARP_VPP_ONLY
+		  "HSAI/VPP (linux backend masked)");
+#else
 		  fd >= 0 ? "Linux AF_PACKET" : "no backend");
+#endif
 }
 
 void zebra_packet_fini(void)
@@ -633,7 +656,9 @@ void zebra_packet_fini(void)
 	if (packet_kernel_event)
 		event_cancel(&packet_kernel_event);
 
+#if !ZEBRA_ARP_VPP_ONLY
 	hsl_packet_linux_fini();
+#endif
 
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_BPDU,
 					     zebra_packet_hsl_rx, NULL);

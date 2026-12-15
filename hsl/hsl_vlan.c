@@ -157,7 +157,7 @@ done:
 	 *   - no switchport（enabled=false）：三层物理口。
 	 * 规则内容见 hsl_packet_port_role_update()；下发失败不影响 VLAN 下发。
 	 */
-	if (ret == HSL_OK) {
+	if (ret == HSL_OK || ret == HSL_ERR_NOTSUP) {
 		uint8_t role;
 
 		if (!enabled)

@@ -6,6 +6,7 @@
 #include <net/if.h>
 
 #include "log.h"
+#include "frr_pthread.h"
 
 #include "hsl/hsl_acl.h"
 #include "hsl/hsl_if.h"
@@ -19,8 +20,36 @@
 #include "zebra/zebra_switch_acl_hal.h"
 #include "zebra/zebra_switch_policy.h"
 
+/*
+ * HSL/HSAI 日志回调。
+ *
+ * 说明：VPP 模式下 l2-punt 上送回调运行在 vpp-sdk 的收包 pthread（非 FRR
+ * 主线程）。libfrr 的 zlog 内部走 RCU/zlog TLS，非 FRR 线程直接 zlog 会在
+ * rcu_read_lock() 处断言崩溃（vpp_pkt_cb -> HSL/HSAI 日志）。
+ * 处理：首次在该线程打印日志时用 frr_pthread_non_controlled_startup()
+ * 注册为 FRR 外部线程并初始化 zlog TLS，之后再 zlog_info 即安全。
+ */
+static pthread_t hsl_log_main_tid;
+static bool hsl_log_main_tid_set;
+
 static void hsl_lib_log(const char *msg)
 {
+	if (!hsl_log_main_tid_set) {
+		hsl_log_main_tid = pthread_self();
+		hsl_log_main_tid_set = true;
+	}
+
+	if (!pthread_equal(pthread_self(), hsl_log_main_tid)) {
+		static __thread bool ext_registered;
+
+		if (!ext_registered) {
+			/* 注册外部线程（vpp-sdk 收包线程）以支持 zlog */
+			(void)frr_pthread_non_controlled_startup(
+				pthread_self(), "vpp-sdk-rx", "vpp-sdk-rx");
+			zlog_tls_buffer_init();
+			ext_registered = true;
+		}
+	}
 	zlog_info("HSL-LIB: %s", msg);
 }
 
