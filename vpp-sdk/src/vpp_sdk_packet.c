@@ -137,18 +137,24 @@ static vapi_error_e itf_class_set_cb(struct vapi_ctx_s *ctx, void *arg,
 	return VAPI_OK;
 }
 
-/* class_dst_add_del 的应答回调。 */
+/* class_dst_add_del 的应答回调（回填 reason_id）。 */
+struct class_dst_call_ctx {
+	struct vpp_call_ctx call;
+	uint16_t reason_id;
+};
+
 static vapi_error_e class_dst_cb(struct vapi_ctx_s *ctx, void *arg,
 				 vapi_error_e rv, bool is_last,
 				 vapi_payload_l2_punt_class_dst_add_del_reply
 				 *reply)
 {
-	struct vpp_call_ctx *call = arg;
+	struct class_dst_call_ctx *cc = arg;
 
 	(void)ctx;
 	(void)is_last;
-	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
-	call->done = true;
+	cc->call.retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	cc->reason_id = (rv == VAPI_OK && reply) ? reply->reason_id : 0;
+	cc->call.done = true;
 	return VAPI_OK;
 }
 
@@ -366,13 +372,15 @@ int vpp_sdk_packet_port_action_set(uint32_t sw_if_index,
 	return 0;
 }
 
-/* 内部：增删自定义匹配规则。 */
+/* 内部：增删自定义匹配规则（带 reason 绑定；reason_out 可 NULL）。 */
 static int do_class_dst(enum vpp_sdk_pkt_class cls, bool is_add,
-			const uint8_t dst_mac[6], uint16_t ethertype)
+			const uint8_t dst_mac[6], uint16_t ethertype,
+			uint16_t req_reason, uint16_t *reason_out)
 {
-	struct vpp_call_ctx call = { 0 };
+	struct class_dst_call_ctx cc = { 0 };
 	vapi_msg_l2_punt_class_dst_add_del *msg;
 	vapi_error_e rv;
+	int rc;
 
 	msg = vapi_alloc_l2_punt_class_dst_add_del(vpp_sdk.ctx);
 	if (!msg) {
@@ -386,31 +394,46 @@ static int do_class_dst(enum vpp_sdk_pkt_class cls, bool is_add,
 	msg->payload.mac_mask_valid = false;
 	msg->payload.ethertype = ethertype;
 	msg->payload.vlan = 0xffff;	/* 不限制 VLAN */
+	msg->payload.reason_id = req_reason;
 
 	rv = vapi_l2_punt_class_dst_add_del(vpp_sdk.ctx, msg, class_dst_cb,
-					    &call);
+					    &cc);
 	if (rv != VAPI_OK) {
 		vpp_sdk_set_error("l2_punt_class_dst_add_del: send failed: %d",
 				  (int)rv);
 		return VPP_SDK_ERR;
 	}
-	return vpp_sdk_wait(&call);
+	rc = vpp_sdk_wait(&cc.call);
+	if (reason_out && rc == 0)
+		*reason_out = cc.reason_id;
+	return rc;
 }
 
 int vpp_sdk_packet_class_dst_add(enum vpp_sdk_pkt_class cls,
 				 const uint8_t dst_mac[6], uint16_t ethertype)
 {
+	return vpp_sdk_packet_class_dst_add_reason(cls, dst_mac, ethertype,
+						   NULL);
+}
+
+int vpp_sdk_packet_class_dst_add_reason(enum vpp_sdk_pkt_class cls,
+					const uint8_t dst_mac[6],
+					uint16_t ethertype,
+					uint16_t *reason_id)
+{
 	int rv;
 
 	if (cls >= VPP_SDK_PKT_CLASS_MAX || !dst_mac)
 		return -EINVAL;
+	if (cls != VPP_SDK_PKT_OTHER)
+		return -EINVAL;	/* 只有 OTHER 自定义规则可绑定 reason */
 
 	vpp_sdk_lock();
 	if (!vpp_sdk_is_ready()) {
 		vpp_sdk_unlock();
 		return -ENODEV;
 	}
-	rv = do_class_dst(cls, true, dst_mac, ethertype);
+	rv = do_class_dst(cls, true, dst_mac, ethertype, 0, reason_id);
 	vpp_sdk_unlock();
 	if (rv)
 		return rv;
@@ -421,6 +444,14 @@ int vpp_sdk_packet_class_dst_add(enum vpp_sdk_pkt_class cls,
 int vpp_sdk_packet_class_dst_del(enum vpp_sdk_pkt_class cls,
 				 const uint8_t dst_mac[6], uint16_t ethertype)
 {
+	return vpp_sdk_packet_class_dst_del_reason(cls, dst_mac, ethertype, 0);
+}
+
+int vpp_sdk_packet_class_dst_del_reason(enum vpp_sdk_pkt_class cls,
+					const uint8_t dst_mac[6],
+					uint16_t ethertype,
+					uint16_t reason_id)
+{
 	int rv;
 
 	if (cls >= VPP_SDK_PKT_CLASS_MAX || !dst_mac)
@@ -431,7 +462,7 @@ int vpp_sdk_packet_class_dst_del(enum vpp_sdk_pkt_class cls,
 		vpp_sdk_unlock();
 		return -ENODEV;
 	}
-	rv = do_class_dst(cls, false, dst_mac, ethertype);
+	rv = do_class_dst(cls, false, dst_mac, ethertype, reason_id, NULL);
 	vpp_sdk_unlock();
 	if (rv)
 		return rv;

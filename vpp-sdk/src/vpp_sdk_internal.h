@@ -572,6 +572,59 @@ int vpp_sdk_ddosguard_dispatch(uint32_t timeout_ms);
 int vpp_sdk_ddosguard_parse_prefix(const char *prefix, uint8_t *af,
 				   uint8_t *plen, uint8_t addr[16]);
 
+/* ================= punt_policy（CPU 协议栈保护）内部定义 =================
+ *
+ * 对应 VPP 插件 src/plugins/punt-policy（punt_policy_plugin.so）。
+ * 公共结构体/API 在 include/vpp_sdk.h；本文件只放内部 caps/shadow/薄封装。
+ * 业务层 vpp_sdk_punt_policy.c；vapi 薄封装在 vpp_sdk.c。
+ * 设计文档：~/opencode/lldp/punt-policy/02-vpp-sdk-punt_policy-API设计.md
+ * ======================================================================== */
+#define VPP_SDK_PUNT_POLICY_ALERT_QUEUE 256
+
+struct vpp_sdk_punt_policy_caps {
+	bool global_set;
+	bool global_get;
+	bool reason_set;
+	bool reason_get;
+	bool stat_dump;
+	bool want_alert;
+	bool alert_event;
+	bool all_ok;
+};
+
+struct vpp_sdk_punt_policy_shadow {
+	bool inited;
+	struct vpp_sdk_punt_policy_global global;
+	struct vpp_sdk_punt_policy_reason reason[VPP_SDK_PUNT_POLICY_REASON_MAX];
+	struct vpp_sdk_punt_policy_alert alert_q[VPP_SDK_PUNT_POLICY_ALERT_QUEUE];
+	uint32_t alert_head, alert_tail;
+	uint64_t alert_rx, alert_dropped;
+	bool alert_wanted;
+	vpp_sdk_punt_policy_alert_cb_t alert_cb;
+	void *alert_arg;
+};
+
+extern struct vpp_sdk_punt_policy_caps vpp_sdk_punt_policy_caps;
+extern struct vpp_sdk_punt_policy_shadow vpp_sdk_punt_policy_shadow;
+
+/* vpp_sdk.c 中的薄封装（每个调用点带中文五要素注释） */
+int vpp_sdk_punt_policy_api_global_set(
+	const struct vpp_sdk_punt_policy_global *g);
+int vpp_sdk_punt_policy_api_global_get(struct vpp_sdk_punt_policy_global *g);
+int vpp_sdk_punt_policy_api_reason_set(uint16_t reason, uint32_t mask,
+	const struct vpp_sdk_punt_policy_reason *cfg);
+int vpp_sdk_punt_policy_api_reason_get(uint16_t reason,
+	struct vpp_sdk_punt_policy_reason *out);
+int vpp_sdk_punt_policy_api_stat_dump(uint16_t reason, uint32_t sw_if_index,
+	struct vpp_sdk_punt_policy_stat *out, size_t max, size_t *n_out);
+int vpp_sdk_punt_policy_api_want_alert(bool enable);
+int vpp_sdk_punt_policy_api_dispatch(uint32_t timeout_sec);
+
+void vpp_sdk_punt_policy_caps_probe(vapi_ctx_t ctx);
+void vpp_sdk_punt_policy_fini(void);
+vapi_error_e vpp_sdk_punt_policy_alert_event_cb(vapi_ctx_t ctx, void *arg,
+						void *msg);
+
 /* ================= scanguard（v3.5）：公共接口见 vpp_sdk_scanguard.h ================= */
 #include "vpp_sdk_scanguard.h"
 

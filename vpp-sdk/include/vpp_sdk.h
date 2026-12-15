@@ -914,6 +914,208 @@ const char *vpp_sdk_ddosguard_attack_name(int attack);
 int vpp_sdk_ddosguard_attack_from_name(const char *name);
 int vpp_sdk_ddosguard_action_classify(uint8_t actions);
 
+/* ==================================================================
+ * punt_policy（CPU 协议栈保护：l2-punt 上送按协议 reason 限速 + 告警）
+ *
+ * 对应 VPP 插件 src/plugins/punt-policy（punt_policy_plugin.so）。
+ * reason（u16）：
+ *   0..7    知名协议（bpdu/lacp/eapol/lldp/ptp/arp/other/reserved）
+ *   8..64   预留（未来知名协议）
+ *   65..320 自定义 reason（由 vpp_sdk_packet_class_dst_add_reason() 为
+ *           自定义 OTHER 规则分配，用于该规则的限速/统计/告警）
+ *
+ * 两级限速：
+ *   - global：所有 reason 上送 CPU 的总速率（global_pps/global_burst），
+ *     默认 0=关闭；
+ *   - reason：每个 reason 自己的速率（pps/burst，0=不限速）。
+ * 超过 pps 的报文被 drop（COPY 丢副本原帧转发；REDIRECT 丢原帧不回弧）
+ * 并按 alert_pps 限频发告警（携带 alert_reason 告警原因 + reason_name 协议名）。
+ *
+ * 使用顺序：
+ *   1) vpp_sdk_init()；
+ *   2) vpp_sdk_punt_policy_available() 探测插件（缺失时 API 返回 -ENOSYS）；
+ *   3) vpp_sdk_punt_policy_global_set()/reason_set() 配置；
+ *   4) 告警：vpp_sdk_punt_policy_alert_register() + vpp_sdk_punt_policy_alert_poll()。
+ *
+ * 设计文档：~/opencode/lldp/punt-policy/02-vpp-sdk-punt_policy-API设计.md
+ * ================================================================== */
+
+/* reason（与 VPP l2_punt / punt_policy 常量一致；u16） */
+#define VPP_SDK_PUNT_POLICY_REASON_BPDU     0
+#define VPP_SDK_PUNT_POLICY_REASON_LACP     1
+#define VPP_SDK_PUNT_POLICY_REASON_EAPOL    2
+#define VPP_SDK_PUNT_POLICY_REASON_LLDP     3
+#define VPP_SDK_PUNT_POLICY_REASON_PTP      4
+#define VPP_SDK_PUNT_POLICY_REASON_ARP      5
+#define VPP_SDK_PUNT_POLICY_REASON_OTHER    6
+#define VPP_SDK_PUNT_POLICY_REASON_RESERVED 7
+#define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_BASE 65
+#define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_END 321
+
+/* 颜色（报文/策略颜色标记） */
+#define VPP_SDK_PUNT_POLICY_COLOR_NONE     0
+#define VPP_SDK_PUNT_POLICY_COLOR_GREEN    1
+#define VPP_SDK_PUNT_POLICY_COLOR_YELLOW   2
+#define VPP_SDK_PUNT_POLICY_COLOR_RED      3
+#define VPP_SDK_PUNT_POLICY_COLOR_MAX      4
+
+/* 优先级（0 最高，7 最低） */
+#define VPP_SDK_PUNT_POLICY_PRIO_MIN       0
+#define VPP_SDK_PUNT_POLICY_PRIO_MAX       7
+
+/* 超限动作（本期固定 DROP；字段保留） */
+#define VPP_SDK_PUNT_POLICY_OVER_DROP      0
+#define VPP_SDK_PUNT_POLICY_OVER_FWD       1
+
+/* 告警原因（payload.alert_reason） */
+#define VPP_SDK_PUNT_POLICY_ALERT_RATE_EXCEEDED   1
+#define VPP_SDK_PUNT_POLICY_ALERT_BURST_EXCEEDED  2
+#define VPP_SDK_PUNT_POLICY_ALERT_COLOR_RED       3
+
+/* reason_set 的字段更新掩码（与 VPP PUNT_POLICY_F_* 一致） */
+#define VPP_SDK_PUNT_POLICY_F_PPS          (1u << 0)
+#define VPP_SDK_PUNT_POLICY_F_BURST        (1u << 1)
+#define VPP_SDK_PUNT_POLICY_F_COLOR        (1u << 2)
+#define VPP_SDK_PUNT_POLICY_F_PRIORITY     (1u << 3)
+#define VPP_SDK_PUNT_POLICY_F_OVER_LIMIT   (1u << 4)
+#define VPP_SDK_PUNT_POLICY_F_ALERT        (1u << 5)
+#define VPP_SDK_PUNT_POLICY_F_ALERT_PPS    (1u << 6)
+#define VPP_SDK_PUNT_POLICY_F_DROP_PPS     (1u << 7)
+#define VPP_SDK_PUNT_POLICY_F_COLOR_EN     (1u << 8)
+#define VPP_SDK_PUNT_POLICY_F_ALL          0x1ffu
+
+/* 默认值（与插件默认表一致；SDK 单一来源供上层预填表单） */
+#define VPP_SDK_PUNT_POLICY_DEF_PPS         1000u
+#define VPP_SDK_PUNT_POLICY_DEF_BURST       128u
+#define VPP_SDK_PUNT_POLICY_DEF_ALERT_PPS   10u
+
+/* 全局配置（get/set 共用） */
+struct vpp_sdk_punt_policy_global {
+	uint8_t enabled;        /* 0=关闭限速（policy 旁路） */
+	uint8_t alert_enable;   /* 0=关闭全部告警（drop 照常） */
+	uint16_t _pad;
+	uint32_t global_pps;    /* 所有 reason 合计的总上送速率（pps）；0=关闭 */
+	uint32_t global_burst;  /* 0 时取 global_pps */
+};
+
+/* 单 reason 策略（get/set 共用；全部字段可配） */
+struct vpp_sdk_punt_policy_reason {
+	uint16_t reason;        /* 0..7 知名；8..64 预留；65..320 自定义 */
+	uint8_t color;          /* VPP_SDK_PUNT_POLICY_COLOR_* */
+	uint8_t priority;       /* 0..7，越小越优先 */
+	uint8_t over_limit;     /* VPP_SDK_PUNT_POLICY_OVER_*（本期固定 DROP） */
+	uint8_t alert_enable;   /* 超限时是否发告警 */
+	uint8_t color_enable;   /* 1=按颜色分桶限速（green 全额/yellow 半额/red 1/10） */
+	uint8_t _pad;
+	uint32_t pps;           /* 允许上送速率（包/秒）；0=不限速 */
+	uint32_t burst;         /* 令牌桶深度；0 时取 pps */
+	uint32_t alert_pps;     /* 告警限频（条/秒）；0=默认 10 */
+	uint32_t drop_pps;      /* 预留 */
+};
+
+/* 单 reason 统计（stat_dump 返回） */
+struct vpp_sdk_punt_policy_stat {
+	uint16_t reason;
+	uint8_t color;
+	uint8_t priority;
+	uint32_t sw_if_index;   /* 0=聚合（接口维度预留） */
+	uint32_t pps;           /* 当前配置 pps */
+	uint32_t burst;
+	uint64_t passed;        /* 通过的报文数 */
+	uint64_t limited;       /* 超限（被限速）报文数 */
+	uint64_t dropped;       /* 被丢弃报文数 */
+	uint64_t alerted;       /* 已发告警条数 */
+	uint64_t tokens_x1000;  /* 当前令牌数 ×1000（诊断） */
+};
+
+/* 告警事件（SDK 内部拷贝，回调/poll 返回后由 SDK 管理） */
+struct vpp_sdk_punt_policy_alert {
+	uint16_t reason;             /* 协议 reason 0..320（65..320=自定义） */
+	uint8_t alert_reason;        /* 告警原因 VPP_SDK_PUNT_POLICY_ALERT_* */
+	uint8_t color;               /* 该 reason 策略颜色 */
+	uint8_t priority;            /* 该 reason 策略优先级 */
+	char reason_name[16];        /* 协议名："bpdu"/.../"custom" */
+	uint32_t sw_if_index;        /* 观测到超限的接口 */
+	uint32_t cfg_pps;            /* 配置的 pps 上限 */
+	uint32_t observed_pps;       /* 本周期观测到的上送请求速率 */
+	uint32_t dropped;            /* 本周期丢弃数 */
+	uint32_t duration_ms;        /* 连续超限持续时间 */
+	uint64_t ts_ms;              /* VPP 侧时间戳（毫秒） */
+};
+
+typedef void (*vpp_sdk_punt_policy_alert_cb_t)(
+	const struct vpp_sdk_punt_policy_alert *alert, void *arg);
+
+/* ---- 名称/工具（纯逻辑，不依赖 VPP，可单测） ---- */
+/* 协议名：0..7 知名/预留；8..320 返回 "custom"（自定义/预留槽）；
+ * 越界返回 "unknown"（与 VPP punt_policy_reason_name 一致）。 */
+const char *vpp_sdk_punt_policy_reason_name(int reason);
+const char *vpp_sdk_punt_policy_color_name(int color);
+const char *vpp_sdk_punt_policy_alert_reason_name(int alert_reason);
+/* 协议名反查：0..7；未知名返回 -1 */
+int vpp_sdk_punt_policy_reason_from_name(const char *name);
+/* 颜色名反查：0..3；未知返回 -1 */
+int vpp_sdk_punt_policy_color_from_name(const char *name);
+
+/* ---- 生命周期 ---- */
+/* 插件是否可用（连接成功且 punt_policy 消息能力探测通过）。 */
+bool vpp_sdk_punt_policy_available(void);
+
+/* ---- 全局配置（限制所有 reason 上送 CPU 的总速率） ---- */
+int vpp_sdk_punt_policy_global_set(const struct vpp_sdk_punt_policy_global *g);
+int vpp_sdk_punt_policy_global_get(struct vpp_sdk_punt_policy_global *g);
+
+/* ---- 每 reason 策略（限制该 reason 报文的上送速率） ---- */
+/**
+ * reason_set：设置某 reason 策略，按 mask 部分/全量更新。
+ * @param reason  reason（0..7；8..64 预留；65..320 自定义）
+ * @param cfg     策略字段（仅 mask 置位字段生效；mask==0 时全量）
+ * @param mask    VPP_SDK_PUNT_POLICY_F_*；0 = F_ALL
+ * 返回 0 / -EINVAL（参数非法，不下发）/ -ENOSYS / VPP retval。
+ * 幂等：合并后与影子一致时不发 VAPI。
+ */
+int vpp_sdk_punt_policy_reason_set(uint16_t reason,
+	const struct vpp_sdk_punt_policy_reason *cfg, uint32_t mask);
+int vpp_sdk_punt_policy_reason_get(uint16_t reason,
+	struct vpp_sdk_punt_policy_reason *out);
+/* 取默认策略（纯本地；SDK 单一来源默认表）与恢复默认 */
+void vpp_sdk_punt_policy_reason_default(uint16_t reason,
+	struct vpp_sdk_punt_policy_reason *out);
+int vpp_sdk_punt_policy_reason_reset(uint16_t reason);
+int vpp_sdk_punt_policy_defaults_apply(void);
+
+/* ---- 统计 ---- */
+/**
+ * 统计 dump（VAPI punt_policy_stat_dump stream）。
+ * @param reason      0..320 指定单一 reason；0xffff=全部（返回 321 条）
+ * @param sw_if_index 0=全部（当前为聚合，预留）
+ * @param out         输出数组
+ * @param max         out 容量（条）
+ * @param n_out       实际返回条数（可为 NULL）
+ * 容量不足时截断不报错（n_out=实际条数）。
+ */
+int vpp_sdk_punt_policy_stat_dump(uint16_t reason, uint32_t sw_if_index,
+	struct vpp_sdk_punt_policy_stat *out, size_t max, size_t *n_out);
+
+/* ---- 告警 ---- */
+int vpp_sdk_punt_policy_alert_register(vpp_sdk_punt_policy_alert_cb_t cb,
+	void *arg);
+int vpp_sdk_punt_policy_alert_subscribe(bool enable);
+/**
+ * 轮询取告警事件（非阻塞取队列；timeout_ms>0 时先 dispatch 等待）。
+ * 若注册了 cb，每条先回调 cb 再写入 out（两者都给）。
+ * @param out    输出数组（可为 NULL 当只用 cb）
+ * @param max    out 容量
+ * @param n_out  实际条数
+ * @return 0 成功；-EINVAL；-ENOSYS。
+ */
+int vpp_sdk_punt_policy_alert_poll(struct vpp_sdk_punt_policy_alert *out,
+	size_t max, size_t *n_out, uint32_t timeout_ms);
+void vpp_sdk_punt_policy_alert_stats(uint64_t *rx, uint64_t *dropped);
+
+/* ---- reconcile（VPP 重连/重启后按影子重放） ---- */
+int vpp_sdk_punt_policy_reconcile(void);
+
 /* ================================================================== */
 /* Stats：stat segment 读取（ACL/policer 计数）                        */
 /*                                                                    */
@@ -1238,6 +1440,20 @@ enum vpp_sdk_pkt_class {
 	VPP_SDK_PKT_CLASS_MAX = 7,
 };
 
+/* 自定义 reason 编号（绑定到 OTHER 自定义规则；u16）：
+ *   0..7   知名协议 reason（与 enum vpp_sdk_pkt_class 对齐，7 预留）
+ *   8..64  预留（未来知名协议扩展）
+ *   65..320 自定义 reason（packet_class_dst_add_reason 分配并返回）
+ * 与 VPP l2_punt.h L2_PUNT_REASON_* 一致。 */
+#define VPP_SDK_PKT_REASON_CUSTOM_BASE 65
+#define VPP_SDK_PKT_REASON_CUSTOM_COUNT 256
+#define VPP_SDK_PKT_REASON_CUSTOM_MAX 321
+
+/* punt_policy 的 reason 最大值（0..320；含知名 0..7 与自定义 65..320） */
+#define VPP_SDK_PUNT_POLICY_REASON_MAX 321
+#define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_BASE 65
+#define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_COUNT 256
+
 /* 处理动作（与 HSL hsl_pkt_action / 插件一致）。 */
 enum vpp_sdk_pkt_action {
 	VPP_SDK_PKT_FWD = 0,	/* 直通，不上送 */
@@ -1318,6 +1534,40 @@ int vpp_sdk_packet_class_dst_add(enum vpp_sdk_pkt_class cls,
 				 const uint8_t dst_mac[6], uint16_t ethertype);
 int vpp_sdk_packet_class_dst_del(enum vpp_sdk_pkt_class cls,
 				 const uint8_t dst_mac[6], uint16_t ethertype);
+
+/**
+ * 添加自定义分类规则，并返回该规则绑定的 reason（供 punt_policy 使用）。
+ *
+ * 语义：
+ *   - 仅 VPP_SDK_PKT_OTHER 适用；规则匹配键 (dst_mac, ethertype)；
+ *   - 命中该规则的报文由 l2-punt 分类为 reason=返回的 reason；
+ *   - 同一匹配键重复调用：返回已绑定的 reason（幂等）；
+ *   - VPP 自动分配空闲 reason（65..320）；256 个用满时规则仍接受但
+ *     按匿名 OTHER（reason=6）处理，返回 -ENOSPC？→ 当前返回 0 且
+ *     *reason_id=6（见 VPP 实现），调用方按 6 视为未绑定。
+ *   - 动作（FWD/COPY/REDIRECT/DROP）仍按 cls=OTHER 配置；
+ *     reason 用于 punt_policy 的限速/统计/告警维度。
+ *
+ * @param cls       固定 VPP_SDK_PKT_OTHER（其它返回 -EINVAL）
+ * @param dst_mac   目标 MAC（6 字节）
+ * @param ethertype 以太类型（如 0x0800）；0xFFFF=任意
+ * @param reason_id 输出：分配/绑定的 reason（65..320；6=未绑定匿名 OTHER）
+ * @return 0 成功；-EINVAL；-ENODEV/-ENOSYS；VPP retval。
+ */
+int vpp_sdk_packet_class_dst_add_reason(enum vpp_sdk_pkt_class cls,
+					const uint8_t dst_mac[6],
+					uint16_t ethertype,
+					uint16_t *reason_id);
+
+/**
+ * 删除自定义分类规则（并释放其 reason）。
+ * @param reason_id 0=按 (dst_mac, ethertype) 删除并释放；
+ *                  非 0=按 (dst_mac, ethertype, reason_id) 精确删除。
+ */
+int vpp_sdk_packet_class_dst_del_reason(enum vpp_sdk_pkt_class cls,
+					const uint8_t dst_mac[6],
+					uint16_t ethertype,
+					uint16_t reason_id);
 
 /**
  * 发送一个完整的以太帧。

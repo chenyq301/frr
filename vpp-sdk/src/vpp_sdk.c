@@ -60,6 +60,7 @@
 #include <vapi/vpe.api.vapi.h>
 #include <vapi/laguard.api.vapi.h>
 #include <vapi/ddosguard.api.vapi.h>
+#include <vapi/punt_policy.api.vapi.h>
 #include <vapi/acl.api.vapi.h>
 #include <vapi/policer.api.vapi.h>
 
@@ -90,6 +91,7 @@ DEFINE_VAPI_MSG_IDS_INTERFACE_API_JSON;
 DEFINE_VAPI_MSG_IDS_L2_API_JSON;
 DEFINE_VAPI_MSG_IDS_LAGUARD_API_JSON;
 DEFINE_VAPI_MSG_IDS_DDOSGUARD_API_JSON;
+DEFINE_VAPI_MSG_IDS_PUNT_POLICY_API_JSON;
 /* ACL 插件：stats 模块的计数开关与指纹依赖 acl_stats_intf_counters_enable、acl_dump */
 DEFINE_VAPI_MSG_IDS_ACL_API_JSON;
 /* policer：stats 模块的 policer 指纹依赖 policer_dump_v2 */
@@ -2056,6 +2058,9 @@ static int vpp_sdk_init_locked(const char *api_socket)
 	/* 可选能力：ddosguard（抗 DoS/DDoS）。插件缺失不阻断 VLAN。 */
 	vpp_sdk_ddosguard_caps_probe(vpp_sdk.ctx);
 
+	/* 可选能力：punt_policy（CPU 协议栈保护）。插件缺失不阻断其它模块。 */
+	vpp_sdk_punt_policy_caps_probe(vpp_sdk.ctx);
+
 	/* 可选能力：bond（linkagg）与 lacp 插件。缺失不阻断初始化。 */
 	vpp_sdk_bond_probe_locked();
 
@@ -2242,6 +2247,8 @@ static void vpp_sdk_fini_locked(void)
 	vpp_sdk_laguard_fini();
 	/* 清理 ddosguard 连接级状态（caps/订阅），保留影子配置。 */
 	vpp_sdk_ddosguard_fini();
+	/* 清理 punt_policy 连接级状态（caps/订阅），保留影子配置。 */
+	vpp_sdk_punt_policy_fini();
 	/* bond 影子表的 sw_if_index 连接失效后不再有效，清空。 */
 	vpp_bond_shadow_reset();
 
@@ -3854,3 +3861,362 @@ vpp_sdk_ddosguard_dispatch(uint32_t timeout_ms)
 	vpp_sdk_set_error("ddosguard dispatch failed: %d", (int) rv);
 	return VPP_SDK_ERR;
 }
+
+
+/* ==================================================================
+ * punt_policy：vapi 回调、薄封装
+ *
+ * 每个 vapi 调用点均带中文五要素注释（功能/方向/字段/用法/注意）。
+ * 业务层见 src/vpp_sdk_punt_policy.c。
+ * ================================================================== */
+
+
+static vapi_error_e
+pp_global_set_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_punt_policy_global_set_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx; (void)is_last;
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	call->done = true;
+	return VAPI_OK;
+}
+
+static vapi_error_e
+pp_reason_set_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_punt_policy_reason_set_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx; (void)is_last;
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	call->done = true;
+	return VAPI_OK;
+}
+
+static vapi_error_e
+pp_want_alert_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_punt_policy_want_alert_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx; (void)is_last;
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	call->done = true;
+	return VAPI_OK;
+}
+
+static vapi_error_e
+pp_global_get_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_punt_policy_global_get_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx; (void)is_last;
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	if (rv == VAPI_OK && reply && reply->retval == 0 && call->arg) {
+		struct vpp_sdk_punt_policy_global *g = call->arg;
+		g->enabled = reply->enabled;
+		g->alert_enable = reply->alert_enable;
+		g->global_pps = reply->global_pps;
+		g->global_burst = reply->global_burst;
+	}
+	call->done = true;
+	return VAPI_OK;
+}
+
+static vapi_error_e
+pp_reason_get_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		 vapi_payload_punt_policy_reason_get_reply *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx; (void)is_last;
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	if (rv == VAPI_OK && reply && reply->retval == 0 && call->arg) {
+		struct vpp_sdk_punt_policy_reason *r = call->arg;
+		r->reason = reply->reason;
+		r->color = reply->color;
+		r->priority = reply->priority;
+		r->over_limit = reply->over_limit;
+		r->alert_enable = reply->alert_enable;
+		r->color_enable = reply->color_enable;
+		r->pps = reply->pps;
+		r->burst = reply->burst;
+		r->alert_pps = reply->alert_pps;
+		r->drop_pps = reply->drop_pps;
+	}
+	call->done = true;
+	return VAPI_OK;
+}
+
+/* stat_dump：DUMP 模式回调（每条 details 一次；reply==NULL && is_last 结束）。 */
+struct pp_stat_call_ctx {
+	struct vpp_sdk_punt_policy_stat *out;
+	size_t max;
+	size_t n;
+	bool done;
+	int retval;
+	uint16_t want_reason;	/* 0xffff=不过滤；否则只收该 reason */
+};
+
+static vapi_error_e
+pp_stat_dump_cb(vapi_ctx_t ctx, void *arg, vapi_error_e rv, bool is_last,
+		vapi_payload_punt_policy_stat_details *d)
+{
+	struct pp_stat_call_ctx *cc = arg;
+
+	(void)ctx;
+	if (rv != VAPI_OK) {
+		if (cc) {
+			cc->retval = VPP_SDK_ERR;
+			cc->done = true;
+		}
+		return VAPI_OK;
+	}
+	if (!d) {
+		if (is_last && cc)
+			cc->done = true;
+		return VAPI_OK;
+	}
+	if (cc && cc->out && cc->n < cc->max &&
+	    (cc->want_reason == 0xffff || cc->want_reason == d->reason)) {
+		struct vpp_sdk_punt_policy_stat *s = &cc->out[cc->n];
+		memset(s, 0, sizeof(*s));
+		s->reason = d->reason;
+		s->color = d->color;
+		s->priority = d->priority;
+		s->sw_if_index = d->sw_if_index;
+		s->pps = d->pps;
+		s->burst = d->burst;
+		s->passed = d->passed;
+		s->limited = d->limited;
+		s->dropped = d->dropped;
+		s->alerted = d->alerted;
+		s->tokens_x1000 = d->tokens_x1000;
+		cc->n++;
+	}
+	return VAPI_OK;
+}
+
+/* 功能：下发 punt_policy 全局配置（总出口限速/告警总开关）。
+ * 方向：SDK -> VPP（autoreply request/reply）。
+ * 字段：enabled/alert_enable/global_pps/global_burst。
+ * 用法：alloc -> 填字段 -> vapi_* -> vpp_sdk_wait；retval 由回调写入。
+ * 注意：调用方已持 vpp_sdk_lock。 */
+int
+vpp_sdk_punt_policy_api_global_set(const struct vpp_sdk_punt_policy_global *g)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_punt_policy_global_set *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_punt_policy_global_set(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.enabled = g->enabled;
+	msg->payload.alert_enable = g->alert_enable;
+	msg->payload.global_pps = g->global_pps;
+	msg->payload.global_burst = g->global_burst;
+	rv = vapi_punt_policy_global_set(vpp_sdk.ctx, msg, pp_global_set_cb,
+					 &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/* 功能：读取 punt_policy 全局配置。
+ * 方向：SDK -> VPP（define + define_reply，service 声明）。
+ * 字段：enabled/alert_enable/global_pps/global_burst。
+ * 用法：alloc -> vapi_punt_policy_global_get -> wait；回调填 out。
+ * 注意：调用方已持锁；reply 结构与 request 不同（见 reply 回调）。 */
+int
+vpp_sdk_punt_policy_api_global_get(struct vpp_sdk_punt_policy_global *g)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_punt_policy_global_get *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_punt_policy_global_get(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	call.arg = g;
+	rv = vapi_punt_policy_global_get(vpp_sdk.ctx, msg, pp_global_get_cb,
+					 &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/* 功能：配置某 reason 的策略（mask 指定/全量）。
+ * 方向：SDK -> VPP（autoreply request/reply）。
+ * 字段：mask/reason/color/priority/over_limit/alert_enable/color_enable/
+ *       pps/burst/alert_pps/drop_pps。
+ * 用法：alloc -> 填字段 -> vapi_punt_policy_reason_set -> wait。
+ * 注意：调用方已持锁。 */
+int
+vpp_sdk_punt_policy_api_reason_set(uint16_t reason, uint32_t mask,
+				   const struct vpp_sdk_punt_policy_reason *cfg)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_punt_policy_reason_set *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_punt_policy_reason_set(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.mask = mask;
+	msg->payload.reason = reason;
+	msg->payload.color = cfg->color;
+	msg->payload.priority = cfg->priority;
+	msg->payload.over_limit = cfg->over_limit;
+	msg->payload.alert_enable = cfg->alert_enable;
+	msg->payload.color_enable = cfg->color_enable;
+	msg->payload.pps = cfg->pps;
+	msg->payload.burst = cfg->burst;
+	msg->payload.alert_pps = cfg->alert_pps;
+	msg->payload.drop_pps = cfg->drop_pps;
+	rv = vapi_punt_policy_reason_set(vpp_sdk.ctx, msg, pp_reason_set_cb,
+					 &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/* 功能：读取某 reason 策略。
+ * 方向：SDK -> VPP（define + define_reply，service 声明）。
+ * 字段：reason 入参；回填全字段。
+ * 用法：alloc -> vapi_punt_policy_reason_get -> wait。
+ * 注意：调用方已持锁。 */
+int
+vpp_sdk_punt_policy_api_reason_get(uint16_t reason,
+				   struct vpp_sdk_punt_policy_reason *out)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_punt_policy_reason_get *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_punt_policy_reason_get(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.reason = reason;
+	call.arg = out;
+	rv = vapi_punt_policy_reason_get(vpp_sdk.ctx, msg, pp_reason_get_cb,
+					 &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/* 功能：订阅/取消订阅 punt_policy_alert 事件。
+ * 方向：SDK -> VPP（autoreply）。
+ * 字段：enable（1 订阅 / 0 取消）。
+ * 用法：alloc -> vapi_punt_policy_want_alert -> wait。
+ * 注意：订阅前已由 caps_probe 注册事件回调（vapi_set_event_cb）；
+ *       重连后需重新 caps_probe + 订阅。 */
+int
+vpp_sdk_punt_policy_api_want_alert(bool enable)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_punt_policy_want_alert *msg;
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_punt_policy_want_alert(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.enable = enable ? 1 : 0;
+	rv = vapi_punt_policy_want_alert(vpp_sdk.ctx, msg, pp_want_alert_cb,
+					 &call);
+	if (rv != VAPI_OK)
+		return VPP_SDK_ERR;
+	return vpp_sdk_wait(&call);
+}
+
+/* 功能：在调用者轮询告警时驱动一次 vapi dispatch（等待 timeout 秒）。
+ * 方向：本地 dispatch。
+ * 字段：timeout_sec（秒）。
+ * 用法：alert_poll(timeout_ms>0) 内部调用；注意单位是秒。
+ * 注意：非阻塞轮询；EAGAIN 视为无消息返回 0。 */
+int
+vpp_sdk_punt_policy_api_dispatch(uint32_t timeout_sec)
+{
+	vapi_error_e rv;
+
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	rv = vapi_dispatch_one_timedwait(vpp_sdk.ctx, timeout_sec);
+	if (rv == VAPI_OK || rv == VAPI_EAGAIN)
+		return 0;
+	vpp_sdk_set_error("punt_policy dispatch failed: %d", (int) rv);
+	return VPP_SDK_ERR;
+}
+/* 功能：统计 dump（VAPI DUMP：punt_policy_stat_dump -> stat_details）。
+ * 方向：VPP -> SDK（DUMP 流，结束时 control_ping_reply 回调 reply==NULL）。
+ * 字段：reason/sw_if_index 入参（reason 0xffff=全部；接口 0=全部）；
+ *       回填 passed/limited/dropped/alerted/tokens_x1000 等。
+ * 用法：alloc -> vapi_punt_policy_stat_dump(ctx,msg,cb,&cc) -> 轮询
+ *       dispatch 直到回调 reply==NULL && is_last。
+ * 注意：vapi 对 *_dump 消息自动追加 control_ping（vapi_send_with_control_ping），
+ *       所以只需一个回调；reason 过滤在 SDK 侧做（VPP 固定返回全部 reason）。 */
+int
+vpp_sdk_punt_policy_api_stat_dump(uint16_t reason, uint32_t sw_if_index,
+				  struct vpp_sdk_punt_policy_stat *out,
+				  size_t max, size_t *n_out)
+{
+	struct pp_stat_call_ctx cc = { 0 };
+	vapi_msg_punt_policy_stat_dump *msg;
+	vapi_error_e rv;
+	uint64_t deadline;
+
+	if (n_out)
+		*n_out = 0;
+	if (!vpp_sdk_is_ready())
+		return VPP_SDK_ERR;
+	msg = vapi_alloc_punt_policy_stat_dump(vpp_sdk.ctx);
+	if (!msg)
+		return VPP_SDK_ERR;
+	msg->payload.sw_if_index = sw_if_index;
+	cc.out = out;
+	cc.max = max;
+	cc.want_reason = reason;
+	rv = vapi_punt_policy_stat_dump(vpp_sdk.ctx, msg, pp_stat_dump_cb, &cc);
+	if (rv != VAPI_OK) {
+		vpp_sdk_set_error("punt_policy stat_dump: send failed: %d",
+				  (int)rv);
+		return VPP_SDK_ERR;
+	}
+	deadline = vpp_sdk_now_ms() + VPP_SDK_WAIT_TIMEOUT_MS;
+	while (!cc.done) {
+		vapi_error_e drv = vapi_dispatch_one_timedwait(vpp_sdk.ctx, 0);
+		if (drv == VAPI_EAGAIN) {
+			struct timespec ts = { 0, VPP_SDK_POLL_INTERVAL_NS };
+			if (vpp_sdk_now_ms() >= deadline) {
+				vpp_sdk_set_error("punt_policy stat_dump timeout");
+				return -ETIMEDOUT;
+			}
+			nanosleep(&ts, NULL);
+			continue;
+		}
+		if (drv != VAPI_OK) {
+			vpp_sdk_set_error("punt_policy stat_dump dispatch: %d",
+					  (int)drv);
+			return VPP_SDK_ERR;
+		}
+	}
+	if (n_out)
+		*n_out = cc.n;
+	return cc.retval ? cc.retval : 0;
+}
+
+

@@ -625,3 +625,77 @@ __attribute__((weak)) int vpp_sdk_ddosguard_reconcile(void)
 {
 	return 0;
 }
+
+
+/* ================================================================== */
+/* punt_policy 薄封装桩（只记录调用次数，不发送 VAPI）                 */
+/* ================================================================== */
+int mock_pp_calls = 0;
+int mock_pp_last_reason_set = -1;
+uint32_t mock_pp_last_mask = 0;
+struct vpp_sdk_punt_policy_reason mock_pp_last_cfg;
+
+int vpp_sdk_punt_policy_api_global_set(
+	const struct vpp_sdk_punt_policy_global *g)
+{
+	mock_pp_calls++;
+	(void) g;
+	return 0;
+}
+
+int vpp_sdk_punt_policy_api_global_get(struct vpp_sdk_punt_policy_global *g)
+{
+	mock_pp_calls++;
+	if (g) {
+		g->enabled = 1;
+		g->alert_enable = 1;
+		g->global_pps = 0;
+		g->global_burst = 0;
+	}
+	return 0;
+}
+
+int vpp_sdk_punt_policy_api_reason_set(uint16_t reason, uint32_t mask,
+	const struct vpp_sdk_punt_policy_reason *cfg)
+{
+	mock_pp_calls++;
+	mock_pp_last_reason_set = reason;
+	mock_pp_last_mask = mask;
+	if (cfg)
+		mock_pp_last_cfg = *cfg;
+	return 0;
+}
+
+int vpp_sdk_punt_policy_api_reason_get(uint16_t reason,
+	struct vpp_sdk_punt_policy_reason *out)
+{
+	mock_pp_calls++;
+	if (out) {
+		vpp_sdk_punt_policy_reason_default(reason, out);
+		out->reason = reason;
+	}
+	return 0;
+}
+
+int vpp_sdk_punt_policy_api_stat_dump(uint16_t reason, uint32_t sw_if_index,
+	struct vpp_sdk_punt_policy_stat *out, size_t max, size_t *n_out)
+{
+	(void) reason; (void) sw_if_index; (void) out; (void) max;
+	mock_pp_calls++;
+	if (n_out)
+		*n_out = 0;
+	return 0;
+}
+
+int vpp_sdk_punt_policy_api_want_alert(bool enable)
+{
+	mock_pp_calls++;
+	(void) enable;
+	return 0;
+}
+
+int vpp_sdk_punt_policy_api_dispatch(uint32_t timeout_sec)
+{
+	(void) timeout_sec;
+	return 0;
+}

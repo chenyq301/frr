@@ -72,6 +72,7 @@ SRCS = src/vpp_sdk.c src/vpp_sdk_vlan.c src/vpp_sdk_laguard.c src/vpp_sdk_ddosgu
        src/vpp_sdk_route.c src/vpp_sdk_route_prefix.c src/vpp_sdk_route_shadow.c \
        src/vpp_sdk_packet.c src/vpp_sdk_packet_util.c \
        src/vpp_sdk_bond.c src/vpp_sdk_bond_util.c \
+       src/vpp_sdk_punt_policy.c \
        src/vpp_sdk_stats.c src/vpp_sdk_stats_read.c src/vpp_sdk_stats_acl.c \
        $(SCANGUARD_SRCS) \
        src/vpp_sdk_srcpolicy.c $(SRCPOLICY_BE) \
@@ -86,6 +87,7 @@ TEST_UTIL = tests/test_util
 TEST_VLAN = tests/test_vlan_mock
 TEST_LAGUARD = tests/test_laguard_mock
 TEST_DDOSGUARD = tests/test_ddosguard_mock
+TEST_PUNT_POLICY = tests/test_punt_policy_mock
 TEST_PORTMAP = tests/test_portmap
 TEST_IF_LIVE = tests/test_if_live
 TEST_ROUTE_LIVE = tests/test_route_live
@@ -253,3 +255,20 @@ clean:
 		$(TEST_PORTMAP) $(TEST_IF_LIVE) $(TEST_DDOSGUARD) $(TEST_SCANGUARD)
 
 .PHONY: all clean test
+
+
+# punt_policy 单元测试：业务层 + mock（不依赖 VPP 运行时）。
+$(TEST_PUNT_POLICY): tests/test_punt_policy_mock.c tests/mock_vpp_sdk.c \
+		     src/vpp_sdk_punt_policy.c src/vpp_sdk_util.c \
+		     src/vpp_sdk_internal.h src/vpp_sdk_util.h include/vpp_sdk.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(VPP_SDK_EXTRA_INCLUDES) -Isrc \
+		-DVAPI_EMIT_TYPES_ONLY -o $@ \
+		tests/test_punt_policy_mock.c tests/mock_vpp_sdk.c \
+		src/vpp_sdk_punt_policy.c src/vpp_sdk_util.c
+
+
+# punt_policy live 测试：需要 VPP 运行时 + punt-policy/l2-punt 插件。
+TEST_PUNT_POLICY_LIVE = tests/test_punt_policy_live
+$(TEST_PUNT_POLICY_LIVE): tests/test_punt_policy_live.c $(LIB) include/vpp_sdk.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_punt_policy_live.c \
+		-L. -lvppsdk -Wl,-rpath,'$$ORIGIN/..' -Wl,-rpath,$(VPP_LIB_DIR)
