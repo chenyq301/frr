@@ -16,6 +16,7 @@
 #include "zclient.h"
 
 #include "hsl/hsl_packet.h"
+#include "hsl/hsl_packet_lacpd.h"
 #include "hsl/hsl_packet_linux.h"
 #include "lib/packet_broker.h"
 #include "zebra/debug.h"
@@ -46,6 +47,7 @@ struct zebra_packet_sub {
 static struct zebra_packet_sub *packet_subs;
 static struct event *packet_read_event;
 static struct event *packet_kernel_event;
+static struct event *packet_lacp_event;
 
 static const char *packet_class_str(uint8_t cls)
 {
@@ -308,6 +310,25 @@ static int zebra_packet_client_close(struct zserv *client)
 	return 0;
 }
 
+/*
+ * LACP 直连 lacpd 发送路径（用户确认：不在 lacpd -> hsl -> hsai -> vpp-sdk
+ * -> vpp 之间经过 zebra ZAPI）：
+ *   lacpd 把 LACPDU 发到 hsl-lacp.sock -> 本回调读后 hsl_packet_send() ->
+ *   hsai_pkt_tx(BYPASS) -> vpp_sdk_packet_tx -> PUNT_L2 直出。
+ * 本回调只做 socket 读取与转发，不解析、不参与协议。
+ */
+static void zebra_packet_lacp_read(struct event *event)
+{
+	int fd;
+
+	packet_lacp_event = NULL;
+	(void)hsl_packet_lacpd_tx_recv();
+	fd = hsl_packet_lacpd_tx_fd();
+	if (fd >= 0)
+		event_add_read(zrouter.master, zebra_packet_lacp_read, NULL,
+			       fd, &packet_lacp_event);
+}
+
 #if !ZEBRA_ARP_VPP_ONLY
 static void zebra_packet_linux_read(struct event *event)
 {
@@ -561,6 +582,24 @@ DEFUN(show_packet_broker_stats, show_packet_broker_stats_cmd,
 		(unsigned long long)st->drop_invalid,
 		(unsigned long long)st->drop_send);
 
+	{
+		const struct hsl_packet_lacp_stats *ls =
+			hsl_packet_lacp_stats_get();
+
+		vty_out(vty,
+			"\nLACP direct channel (HSL <-> lacpd, no ZAPI):\n");
+		vty_out(vty,
+			"  rx_from_vpp=%llu deliver_ok=%llu deliver_fail=%llu\n",
+			(unsigned long long)ls->rx_from_vpp,
+			(unsigned long long)ls->rx_deliver_ok,
+			(unsigned long long)ls->rx_deliver_fail);
+		vty_out(vty,
+			"  tx_from_lacpd=%llu send_ok=%llu send_fail=%llu\n",
+			(unsigned long long)ls->tx_from_lacpd,
+			(unsigned long long)ls->tx_send_ok,
+			(unsigned long long)ls->tx_send_fail);
+	}
+
 	return CMD_SUCCESS;
 }
 
@@ -594,14 +633,12 @@ void zebra_packet_init(void)
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_BPDU,
 					   zebra_packet_hsl_rx, NULL);
 	/*
-	 * LACP is bridged to the kernel by hsl_packet (linux mode) or to the
-	 * kernel TAP (asic mode).  The ZAPI packet-broker path is temporarily
-	 * disabled, so do not register a LACP consumer.
+	 * LACP 直连 lacpd：hsl_packet.c 在策略判定后把 LACP 帧直接经
+	 * AF_UNIX 送给 lacpd（hsl_packet_lacp_deliver），不经过本 consumer
+	 * 注册表、也不走 ZAPI packet broker，所以这里不注册 LACP consumer。
+	 * 但 HSL 侧接收 socket（hsl-lacp.sock）需要挂到 zebra 事件循环，
+	 * 用于接收 lacpd 发来的 LACPDU 并经 hsl_packet_send 下发。
 	 */
-#if 0
-	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_LACP,
-					   zebra_packet_hsl_rx, NULL);
-#endif
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_EAPOL,
 					   zebra_packet_hsl_rx, NULL);
 	(void)hsl_packet_consumer_register(HSL_PKT_CLASS_LLDP,
@@ -635,6 +672,11 @@ void zebra_packet_init(void)
 	kfd = -1;
 #endif
 
+	fd = hsl_packet_lacpd_tx_fd();
+	if (fd >= 0)
+		event_add_read(zrouter.master, zebra_packet_lacp_read, NULL,
+			       fd, &packet_lacp_event);
+
 	hook_register(zserv_client_close, zebra_packet_client_close);
 
 	install_element(VIEW_NODE, &show_packet_broker_cmd);
@@ -655,6 +697,8 @@ void zebra_packet_fini(void)
 		event_cancel(&packet_read_event);
 	if (packet_kernel_event)
 		event_cancel(&packet_kernel_event);
+	if (packet_lacp_event)
+		event_cancel(&packet_lacp_event);
 
 #if !ZEBRA_ARP_VPP_ONLY
 	hsl_packet_linux_fini();
@@ -662,10 +706,6 @@ void zebra_packet_fini(void)
 
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_BPDU,
 					     zebra_packet_hsl_rx, NULL);
-#if 0
-	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_LACP,
-					     zebra_packet_hsl_rx, NULL);
-#endif
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_EAPOL,
 					     zebra_packet_hsl_rx, NULL);
 	(void)hsl_packet_consumer_unregister(HSL_PKT_CLASS_LLDP,

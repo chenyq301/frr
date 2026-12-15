@@ -4,6 +4,7 @@
  */
 
 #include "hsl_packet.h"
+#include "hsl_packet_lacpd.h"
 
 #include <arpa/inet.h>
 #include <string.h>
@@ -267,6 +268,11 @@ void hsl_packet_init(void)
 	pkt_inited = true;
 	(void)hsl_sdk_ctc_pkt_init();
 	(void)hsl_sdk_ctc_pkt_rx_register(hsl_packet_sdk_rx, NULL);
+	/*
+	 * LACP 直连 lacpd 通道（hsl-lacp.sock）：创建本侧接收 socket，
+	 * 供 lacpd 发来的 LACPDU 经 hsl_packet_send 走 HSAI/VPP 发出。
+	 */
+	(void)hsl_packet_lacpd_init();
 
 	for (uint8_t cls = HSL_PKT_CLASS_BPDU; cls < HSL_PKT_CLASS_MAX;
 	     cls++) {
@@ -299,6 +305,7 @@ void hsl_packet_init(void)
 void hsl_packet_fini(void)
 {
 	HSL_ENTER(HSL_DBG_PKT, "");
+	hsl_packet_lacpd_fini();
 	memset(pkt_ports, 0, sizeof(pkt_ports));
 	memset(pkt_consumers, 0, sizeof(pkt_consumers));
 	memset(&pkt_stats, 0, sizeof(pkt_stats));
@@ -744,24 +751,6 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 		return;
 	}
 
-	/*
-	 * LACP is not delivered to the ZAPI packet broker anymore.
-	 *
-	 * linux mode: the kernel bond owns LACP and the original per-port
-	 *             AF_PACKET path in lacpd/kernel is used; this global
-	 *             socket copy is simply dropped.
-	 * asic mode : the chip trapped the frame; inject it into the kernel
-	 *             TAP so the Linux bond LACP state machine sees it.
-	 */
-	if (cls == HSL_PKT_CLASS_LACP) {
-		if (packet_switch_mode == HSL_PACKET_MODE_ASIC)
-			(void)hsl_packet_kernel_send(data, len);
-		else
-			HSL_LOG(HSL_DBG_TRACE | HSL_DBG_PKT,
-				"packet RX LACP dropped in linux mode (kernel owns LACP)");
-		return;
-	}
-
 	port = hsl_packet_port_lookup(port_index);
 	if (!port) {
 		memset(&fallback, 0, sizeof(fallback));
@@ -796,6 +785,25 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 			hsl_packet_class_str(cls), pkt_classes[cls].enabled,
 			port->enabled, hsl_packet_action_str(action));
 		pkt_stats.drop_disabled++;
+		return;
+	}
+
+	/*
+	 * LACP 直连 lacpd（用户确认）：
+	 *   VPP -> vpp-sdk -> hsai -> hsl -> lacpd
+	 * 不经过 zebra（不走 ZAPI packet broker），也淘汰了旧的
+	 * linux mode 丢弃 / asic mode kernel TAP 分支。
+	 * 策略判定（端口动作/协议类使能）通过后，把完整帧经 AF_UNIX
+	 * 数据报直送 lacpd 的 lacpd-lacp.sock；不经过 consumer 注册表
+	 * 与 ZAPI。发送失败只计数+告警（lacpd 未启动时不影响数据面）。
+	 */
+	if (cls == HSL_PKT_CLASS_LACP) {
+		pkt_stats.rx_packets[cls]++;
+		pkt_stats.rx_bytes[cls] += len;
+		HSL_LOG(HSL_DBG_TRACE | HSL_DBG_PKT,
+			"packet RX port=%u cls=lacp len=%zu -> lacpd (direct)",
+			port_index, len);
+		(void)hsl_packet_lacp_deliver(port_index, data, len);
 		return;
 	}
 

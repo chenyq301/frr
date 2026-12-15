@@ -58,9 +58,8 @@ struct lacpd_port {
 	uint8_t hw_addr[6];
 	bool carrier_up;
 
-	int fd;
-	struct event *read_event;
-
+	/* LACP 协议报文经 HSL 直连通道（lacpd <-> HSL Unix socket）收发，
+	 * 成员口不再保留 per-port AF_PACKET socket。 */
 	struct lacp_group *group;
 };
 

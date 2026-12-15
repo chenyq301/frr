@@ -185,6 +185,7 @@ zebra_zebra_SOURCES = \
 	hsl/hsl_scanguard.c \
 	hsl/hsl_route.c \
 	hsl/hsl_packet.c \
+	hsl/hsl_packet_lacpd.c \
 	hsl/hsl_packet_linux.c \
 	zebra/zebra_hal_lib.c \
 	zebra/zebra_hal_if.c \
@@ -305,6 +306,7 @@ nobase_pkginclude_HEADERS += \
 	hsl/hsl_scanguard.h \
 	hsl/hsl_route.h \
 	hsl/hsl_packet.h \
+	hsl/hsl_packet_lacpd.h \
 	hsl/hsl_packet_linux.h \
 	zebra/zebra_hal_lib.h \
 	zebra/zebra_hal_if.h \

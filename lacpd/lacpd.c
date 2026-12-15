@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "command.h"
@@ -29,7 +30,6 @@
 #include "log.h"
 #include "memory.h"
 #include "monotime.h"
-#include "packet_broker.h"
 #include "privs.h"
 #include "sigevent.h"
 #include "stream.h"
@@ -38,6 +38,78 @@
 #include "zclient.h"
 
 #include "lacpd.h"
+
+/*
+ * LACP 报文的 HSL 直连通道（用户确认：不经过 zebra，不走 ZAPI packet broker）。
+ *
+ *   收（VPP -> lacpd）：
+ *     lacpd 绑定 UNIX socket {sockdir}/lacpd-lacp.sock；
+ *     hsl_packet_rx（zebra 进程）在策略判定后经 hsl_packet_lacp_deliver
+ *     用 AF_UNIX SOCK_DGRAM 发来一帧（hsl_packet_lacp_wire_hdr + 以太帧），
+ *     本进程 event 回调读后走 lacpd_port_rx_frame -> 状态机。
+ *   发（lacpd -> VPP）：
+ *     lacpd_send_pdu 组装以太帧后经 AF_UNIX SOCK_DGRAM 发往
+ *     {sockdir}/hsl-lacp.sock（zebra 进程 hsl_packet_lacpd_tx_recv 读后
+ *     hsl_packet_send -> hsai_pkt_tx -> vpp_sdk_packet_tx -> VPP）。
+ *
+ * 成员口不再开 AF_PACKET socket（不再由内核收发 LACPDU）。
+ * socket 目录默认 /run/frr，可用环境变量 FRR_LACP_SOCK_DIR 覆盖。
+ * 线格式与 hsl/hsl_packet_lacpd.h 保持一致（此处不 include HSL 头，
+ * lacpd 是独立守护进程，只共享常量定义）。
+ */
+#define LACPD_LACP_SOCK_DIR_DEFAULT "/run/frr"
+#define LACPD_LACP_SOCK_DIR_ENV "FRR_LACP_SOCK_DIR"
+#define LACPD_LACP_HSL_SOCK_NAME "hsl-lacp.sock"
+#define LACPD_LACP_LACPD_SOCK_NAME "lacpd-lacp.sock"
+#define LACPD_LACP_WIRE_MAX (2048 + 16)
+
+struct lacpd_lacp_wire_hdr {
+	uint32_t port_index;
+	uint32_t len;
+};
+
+/* HSL 直连通道（lacpd 侧）：接收 socket（HSL -> lacpd）与发送 socket。 */
+static int lacpd_lacp_rx_fd = -1;
+static struct event *lacpd_lacp_rx_event;
+static char lacpd_lacp_rx_path[108];
+static int lacpd_lacp_tx_fd = -1;
+static uint64_t lacpd_lacp_rx_pdus;
+static uint64_t lacpd_lacp_tx_pdus;
+static uint64_t lacpd_lacp_rx_drop;
+static uint64_t lacpd_lacp_tx_drop;
+
+static const char *lacpd_lacp_sock_dir(void)
+{
+	const char *dir = getenv(LACPD_LACP_SOCK_DIR_ENV);
+
+	if (dir && dir[0])
+		return dir;
+	return LACPD_LACP_SOCK_DIR_DEFAULT;
+}
+
+static int lacpd_lacp_sock_path(const char *name, char *buf, size_t buflen)
+{
+	int n = snprintf(buf, buflen, "%s/%s", lacpd_lacp_sock_dir(), name);
+
+	if (n < 0 || (size_t)n >= buflen)
+		return -1;
+	return 0;
+}
+
+static int lacpd_lacp_fill_addr(struct sockaddr_un *addr, const char *path)
+{
+	size_t len;
+
+	if (!addr || !path)
+		return -1;
+	len = strlen(path);
+	if (len == 0 || len >= sizeof(addr->sun_path))
+		return -1;
+	memset(addr, 0, sizeof(*addr));
+	addr->sun_family = AF_UNIX;
+	memcpy(addr->sun_path, path, len + 1);
+	return 0;
+}
 
 DEFINE_MGROUP(LACPD, "lacpd");
 DEFINE_MTYPE_STATIC(LACPD, LACPD_PORT, "lacpd port");
@@ -50,7 +122,6 @@ struct lacpd_global lacpd_global = {
 	.system_id_set = false,
 };
 bool lacpd_debug = false;
-static bool lacpd_broker_active;
 
 static struct lacpd_port *lacpd_ports;
 struct lacp_group *lacpd_groups;
@@ -77,8 +148,8 @@ void lacpd_caps_lower(void)
 
 static void lacpd_port_refresh(struct lacpd_port *port);
 static bool lacpd_enslave_guard_hit(const char *name);
-static void lacpd_port_close_socket(struct lacpd_port *port);
-static void lacpd_port_open_socket(struct lacpd_port *port);
+static void lacpd_lacp_channel_init(void);
+static void lacpd_lacp_channel_fini(void);
 static void lacpd_send_pdu(void *aux, const void *pdu, size_t len);
 static void lacpd_tap_read(struct event *event);
 static struct lacpd_agg *lacpd_group_agg(struct lacp_group *group);
@@ -154,12 +225,11 @@ static void lacpd_tap_read(struct event *event)
 	if (!agg || agg->tap_fd < 0)
 		return;
 
+	/*
+	 * 旧 userspace TAP 数据面已废弃（agg 归 zebra/HSL/VPP，LACP 报文走
+	 * HSL 直连通道，成员口不再有 AF_PACKET socket）：读到的帧直接丢弃。
+	 */
 	for (;;) {
-		struct lacp_member *member, *start;
-		uint32_t count = 0, pick, i;
-		struct sockaddr_ll sll;
-		struct lacpd_port *port;
-
 		n = read(agg->tap_fd, buf, sizeof(buf));
 		if (n <= 0) {
 			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -168,43 +238,6 @@ static void lacpd_tap_read(struct event *event)
 				continue;
 			break;
 		}
-
-		for (member = group->members; member; member = member->next)
-			count++;
-		if (!count)
-			continue;
-
-		start = group->members;
-		pick = agg->rr++ % count;
-		for (i = 0; i < pick && start; i++)
-			start = start->next;
-		if (!start)
-			start = group->members;
-
-		member = start;
-		do {
-			if (lacp_member_may_enable(member) && member->carrier_up) {
-				port = member->aux;
-				if (port && port->fd >= 0) {
-					memset(&sll, 0, sizeof(sll));
-					sll.sll_family = AF_PACKET;
-					sll.sll_protocol = htons(ETH_P_ALL);
-					sll.sll_ifindex = port->ifindex;
-					sll.sll_halen = 6;
-					if (n >= 6)
-						memcpy(sll.sll_addr, buf, 6);
-					lacpd_caps_raise();
-					(void)sendto(port->fd, buf, n, 0,
-						     (struct sockaddr *)&sll,
-						     sizeof(sll));
-					lacpd_caps_lower();
-					break;
-				}
-			}
-			member = member->next;
-			if (!member)
-				member = group->members;
-		} while (member != start);
 	}
 
 	event_add_read(master, lacpd_tap_read, group, agg->tap_fd,
@@ -316,7 +349,6 @@ struct lacpd_port *lacpd_port_get(const char *name)
 	port->fast = false; /* Cisco default: normal (30s) */
 	port->mode = LACPD_LAG_ACTIVE;
 	port->port_priority = 32768;
-	port->fd = -1;
 	port->next = lacpd_ports;
 	lacpd_ports = port;
 
@@ -331,7 +363,6 @@ void lacpd_port_delete(struct lacpd_port *port)
 	if (!port)
 		return;
 
-	lacpd_port_close_socket(port);
 	if (port->group) {
 		/* 数据面归 zebra：if (port->group->static_mode)
 		 *	(void)lacpd_bond_release(port->name); */
@@ -502,14 +533,11 @@ void lacpd_port_apply(struct lacpd_port *port)
 	if (member)
 		member->group->changed = true;
 
-	/* 数据面归 zebra：静态组成员不在这里 enslav。
-	 * if (is_static) {
-	 *	if (port->carrier_up)
-	 *		(void)lacpd_bond_enslave(group->name, port->name);
-	 * } else */
-	if (!is_static && port->ifindex && port->fd < 0) {
-		lacpd_port_open_socket(port);
-	}
+	/*
+	 * 数据面归 zebra：静态组成员不在这里 enslave。
+	 * LACP 报文经 HSL 直连通道收发（lacpd_lacp_channel_init 启动时
+	 * 建立的 lacpd-lacp.sock），成员口不再开 per-port AF_PACKET socket。
+	 */
 }
 
 void lacpd_port_show_config(struct vty *vty, const struct lacpd_port *port)
@@ -530,18 +558,17 @@ void lacpd_port_show_config(struct vty *vty, const struct lacpd_port *port)
 }
 
 /* -------------------------------------------------------------------------
- * Socket handling
+ * HSL LACP direct channel (lacpd <-> HSL, no zebra / no ZAPI broker)
+ *
+ * 收：HSL（zebra 进程 hsl_packet_rx）经 AF_UNIX 发来一帧：
+ *     struct lacpd_lacp_wire_hdr { port_index(ifindex), len } + 以太帧
+ *     -> lacpd_lacp_rx_read -> lacpd_port_rx_frame(ifindex, frame, len)
+ * 发：lacpd_send_pdu 组装 128 字节 LACPDU 帧，经 AF_UNIX 发往
+ *     hsl-lacp.sock（zebra 进程读后 hsl_packet_send -> hsai -> vpp-sdk -> VPP）。
+ * 成员口 AF_PACKET socket 已不再使用（内核对 LACP 不再有参与路径）。
  * ------------------------------------------------------------------------- */
 
-static void lacpd_port_close_socket(struct lacpd_port *port)
-{
-	if (!port || port->fd < 0)
-		return;
-
-	event_cancel(&port->read_event);
-	close(port->fd);
-	port->fd = -1;
-}
+static void lacpd_lacp_rx_read(struct event *event);
 
 static struct lacp_member *lacpd_port_member(struct lacpd_port *port)
 {
@@ -550,150 +577,115 @@ static struct lacp_member *lacpd_port_member(struct lacpd_port *port)
 	return lacp_member_lookup(port->group, port);
 }
 
-static void lacpd_port_read(struct event *event);
-
-static void lacpd_port_open_socket(struct lacpd_port *port)
+/* 接收（HSL -> lacpd）：绑定 lacpd-lacp.sock 并挂事件循环。 */
+static void lacpd_lacp_channel_init(void)
 {
-	struct sockaddr_ll sll;
-	struct packet_mreq mreq;
+	struct sockaddr_un addr;
+	char path[108];
 	int fd;
-	bool zero = true;
 
-	if (!port || port->fd >= 0 || !port->ifindex)
+	if (lacpd_lacp_rx_fd >= 0)
 		return;
-
-	for (int i = 0; i < 6; i++)
-		if (port->hw_addr[i])
-			zero = false;
-	if (zero)
-		return;
-
-	lacpd_caps_raise();
-	fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
-		    htons(ETH_P_ALL));
-	if (fd < 0) {
-		lacpd_caps_lower();
-		zlog_err("lacpd: socket(AF_PACKET) for %s failed: %s",
-			 port->name, strerror(errno));
+	if (lacpd_lacp_sock_path(LACPD_LACP_LACPD_SOCK_NAME, path,
+				 sizeof(path)) < 0) {
+		zlog_err("lacpd: LACP socket path too long (dir=%s)",
+			 lacpd_lacp_sock_dir());
 		return;
 	}
-
-	memset(&sll, 0, sizeof(sll));
-	sll.sll_family = AF_PACKET;
-	sll.sll_protocol = htons(ETH_P_ALL);
-	sll.sll_ifindex = port->ifindex;
-	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-		zlog_err("lacpd: bind(%s) failed: %s", port->name,
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		zlog_err("lacpd: LACP socket(AF_UNIX) failed: %s",
 			 strerror(errno));
+		return;
+	}
+	lacpd_caps_raise();
+	unlink(path);
+	if (lacpd_lacp_fill_addr(&addr, path) < 0 ||
+	    bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		lacpd_caps_lower();
+		zlog_err("lacpd: LACP bind %s failed: %s", path,
+			 strerror(errno));
 		close(fd);
 		return;
 	}
-
-	memset(&mreq, 0, sizeof(mreq));
-	mreq.mr_ifindex = port->ifindex;
-	mreq.mr_type = PACKET_MR_MULTICAST;
-	mreq.mr_alen = 6;
-	memcpy(mreq.mr_address, lacp_multicast_addr, 6);
-	(void)setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mreq,
-			 sizeof(mreq));
-
-#ifdef PACKET_IGNORE_OUTGOING
-	{
-		int one = 1;
-
-		(void)setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one,
-				 sizeof(one));
-	}
-#endif
-
 	lacpd_caps_lower();
 
-	port->fd = fd;
-	event_add_read(master, lacpd_port_read, port, fd, &port->read_event);
+	{
+		int flags = fcntl(fd, F_GETFL, 0);
 
-	zlog_info("lacpd: member %s (ifindex %u) LACP socket ready",
-		  port->name, port->ifindex);
+		if (flags >= 0)
+			(void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	}
+
+	lacpd_lacp_rx_fd = fd;
+	snprintf(lacpd_lacp_rx_path, sizeof(lacpd_lacp_rx_path), "%s", path);
+	event_add_read(master, lacpd_lacp_rx_read, NULL, fd,
+		       &lacpd_lacp_rx_event);
+	zlog_info("lacpd: HSL LACP direct channel ready path=%s (no AF_PACKET, no ZAPI broker)",
+		  lacpd_lacp_rx_path);
 }
 
-static void lacpd_port_read(struct event *event)
+static void lacpd_lacp_channel_fini(void)
 {
-	struct lacpd_port *port = EVENT_ARG(event);
-	struct lacp_member *member;
-	uint8_t buf[2048];
-	struct sockaddr_ll from;
-	socklen_t fromlen;
-	ssize_t n;
+	event_cancel(&lacpd_lacp_rx_event);
+	if (lacpd_lacp_rx_fd >= 0) {
+		close(lacpd_lacp_rx_fd);
+		lacpd_lacp_rx_fd = -1;
+	}
+	if (lacpd_lacp_rx_path[0]) {
+		unlink(lacpd_lacp_rx_path);
+		lacpd_lacp_rx_path[0] = '\0';
+	}
+	if (lacpd_lacp_tx_fd >= 0) {
+		close(lacpd_lacp_tx_fd);
+		lacpd_lacp_tx_fd = -1;
+	}
+}
 
-	port->read_event = NULL;
-	if (port->fd < 0)
+static void lacpd_lacp_rx_read(struct event *event)
+{
+	uint8_t buf[LACPD_LACP_WIRE_MAX];
+	struct lacpd_lacp_wire_hdr hdr;
+	const uint8_t *frame;
+	size_t flen;
+
+	lacpd_lacp_rx_event = NULL;
+	if (lacpd_lacp_rx_fd < 0)
 		return;
 
-	member = lacpd_port_member(port);
-	lacpd_caps_raise();
 	for (;;) {
-		fromlen = sizeof(from);
-		n = recvfrom(port->fd, buf, sizeof(buf), 0,
-			     (struct sockaddr *)&from, &fromlen);
+		ssize_t n;
+
+		n = recv(lacpd_lacp_rx_fd, buf, sizeof(buf), 0);
 		if (n < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK)
 				break;
 			if (errno == EINTR)
 				continue;
-			/* 成员口被内核 bond 临时 down（enslave 流程）时会返回
-			 * ENETDOWN，不是错误，下一轮轮询继续读即可。 */
-			if (errno == ENETDOWN)
-				break;
-			zlog_warn("lacpd: recvfrom(%s) failed: %s", port->name,
+			zlog_warn("lacpd: LACP recv failed: %s",
 				  strerror(errno));
 			break;
 		}
-
-		if (from.sll_pkttype == PACKET_OUTGOING)
-			continue;
-		if (n < 14)
-			continue;
-		if (from.sll_ifindex != (int)port->ifindex)
-			continue;
-		if (ntohs(*(uint16_t *)(buf + 12)) != LACP_ETH_TYPE) {
-			struct lacpd_agg *agg = lacpd_group_agg(port->group);
-
-			/* Data frame: move it into the userspace bond tap. */
-			if (member && agg && agg->tap_fd >= 0 &&
-			    lacp_member_may_enable(member) && n >= 14)
-				(void)write(agg->tap_fd, buf, n);
+		if ((size_t)n < sizeof(hdr)) {
+			lacpd_lacp_rx_drop++;
 			continue;
 		}
-		if (lacpd_broker_active)
+		memcpy(&hdr, buf, sizeof(hdr));
+		frame = buf + sizeof(hdr);
+		flen = (size_t)n - sizeof(hdr);
+		if (hdr.port_index == 0 || hdr.len != flen) {
+			lacpd_lacp_rx_drop++;
+			zlog_debug("lacpd: malformed HSL LACP frame port=%u len=%u actual=%zu",
+				   hdr.port_index, hdr.len, flen);
 			continue;
-		if (n < LACP_FRAME_LEN)
-			continue;
-		if (!member)
-			continue;
-
-		/* The Ethernet header is followed by the slow-protocol PDU. */
-		if (lacpd_debug) {
-			struct lacp_pdu *pdu = (struct lacp_pdu *)(buf + 14);
-
-			zlog_debug("lacpd: %s RX LACPDU actor=%02x:%02x:%02x:%02x:%02x:%02x key=%u port=%u state=0x%02x",
-				   port->name, pdu->actor.sys_id[0],
-				   pdu->actor.sys_id[1], pdu->actor.sys_id[2],
-				   pdu->actor.sys_id[3], pdu->actor.sys_id[4],
-				   pdu->actor.sys_id[5],
-				   ntohs(pdu->actor.key),
-				   ntohs(pdu->actor.port_id),
-				   pdu->actor.state);
 		}
-
-		if (lacp_member_rx(member, (struct lacp_pdu *)(buf + 14),
-				   lacpd_now_ms()))
-			port->group->changed = true;
+		lacpd_lacp_rx_pdus++;
+		lacpd_port_rx_frame(hdr.port_index, frame, flen);
 	}
-	lacpd_caps_lower();
 
-	if (port->fd >= 0)
-		event_add_read(master, lacpd_port_read, port, port->fd,
-			       &port->read_event);
+	if (lacpd_lacp_rx_fd >= 0)
+		event_add_read(master, lacpd_lacp_rx_read, NULL,
+			       lacpd_lacp_rx_fd, &lacpd_lacp_rx_event);
 }
 
 static struct lacpd_port *lacpd_port_by_ifindex(uint32_t ifindex)
@@ -706,6 +698,10 @@ static struct lacpd_port *lacpd_port_by_ifindex(uint32_t ifindex)
 	return NULL;
 }
 
+/*
+ * 接收一帧 LACPDU（port_index = 成员口 Linux ifindex，frame = 完整以太帧）。
+ * 由 HSL 直连通道回调调用（lacpd_lacp_rx_read）。
+ */
 void lacpd_port_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len)
 {
 	struct lacpd_port *port;
@@ -716,57 +712,93 @@ void lacpd_port_rx_frame(uint32_t ifindex, const uint8_t *frame, size_t len)
 	if (ntohs(*(const uint16_t *)(frame + 12)) != LACP_ETH_TYPE)
 		return;
 
-	if (lacpd_debug)
-		zlog_debug("lacpd: broker RX LACPDU ifindex=%u len=%zu",
-			   ifindex, len);
-
 	port = lacpd_port_by_ifindex(ifindex);
-	if (!port)
+	if (!port) {
+		if (lacpd_debug)
+			zlog_debug("lacpd: RX LACPDU unknown ifindex=%u len=%zu",
+				   ifindex, len);
 		return;
+	}
 	member = lacpd_port_member(port);
 	if (!member)
 		return;
 
-	if (lacpd_debug)
-		zlog_debug("lacpd: broker RX LACPDU %s ifindex=%u len=%zu",
-			   port->name, ifindex, len);
+	if (lacpd_debug) {
+		struct lacp_pdu *pdu = (struct lacp_pdu *)(frame + 14);
+
+		zlog_debug("lacpd: RX LACPDU %s ifindex=%u len=%zu actor=%02x:%02x:%02x:%02x:%02x:%02x key=%u port=%u state=0x%02x",
+			   port->name, ifindex, len, pdu->actor.sys_id[0],
+			   pdu->actor.sys_id[1], pdu->actor.sys_id[2],
+			   pdu->actor.sys_id[3], pdu->actor.sys_id[4],
+			   pdu->actor.sys_id[5], ntohs(pdu->actor.key),
+			   ntohs(pdu->actor.port_id), pdu->actor.state);
+	}
+
 	if (lacp_member_rx(member, (struct lacp_pdu *)(frame + 14),
 			   lacpd_now_ms()))
 		port->group->changed = true;
 }
 
+/* 发送（lacpd -> HSL）：经 AF_UNIX SOCK_DGRAM 发给 zebra 进程的 hsl-lacp.sock。 */
 static void lacpd_send_pdu(void *aux, const void *pdu, size_t len)
 {
 	struct lacpd_port *port = aux;
-	struct sockaddr_ll sll;
-	uint8_t frame[LACP_FRAME_LEN];
+	struct sockaddr_un addr;
+	struct lacpd_lacp_wire_hdr hdr;
+	uint8_t buf[sizeof(hdr) + LACP_FRAME_LEN];
+	uint8_t *frame = buf + sizeof(hdr);
+	char path[108];
+	ssize_t n;
+	int ret;
 
-	if (!port || port->fd < 0 || len != LACP_PDU_LEN)
+	if (!port || !port->ifindex || len != LACP_PDU_LEN)
 		return;
 
-	memset(frame, 0, sizeof(frame));
-	memcpy(frame, lacp_multicast_addr, 6);
+	if (lacpd_lacp_sock_path(LACPD_LACP_HSL_SOCK_NAME, path,
+				 sizeof(path)) < 0 ||
+	    lacpd_lacp_fill_addr(&addr, path) < 0) {
+		lacpd_lacp_tx_drop++;
+		return;
+	}
+	if (lacpd_lacp_tx_fd < 0) {
+		lacpd_lacp_tx_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (lacpd_lacp_tx_fd < 0) {
+			lacpd_lacp_tx_drop++;
+			zlog_warn("lacpd: LACP socket(AF_UNIX tx) failed: %s",
+				  strerror(errno));
+			return;
+		}
+	}
+
+	frame[0] = 0x01;
+	frame[1] = 0x80;
+	frame[2] = 0xc2;
+	frame[3] = 0x00;
+	frame[4] = 0x00;
+	frame[5] = 0x02;
 	memcpy(frame + 6, port->hw_addr, 6);
 	frame[12] = (LACP_ETH_TYPE >> 8) & 0xff;
 	frame[13] = LACP_ETH_TYPE & 0xff;
 	memcpy(frame + 14, pdu, len);
 
-	memset(&sll, 0, sizeof(sll));
-	sll.sll_family = AF_PACKET;
-	sll.sll_protocol = htons(ETH_P_ALL);
-	sll.sll_ifindex = port->ifindex;
-	sll.sll_halen = 6;
-	memcpy(sll.sll_addr, lacp_multicast_addr, 6);
+	hdr.port_index = port->ifindex;
+	hdr.len = LACP_FRAME_LEN;
+	memcpy(buf, &hdr, sizeof(hdr));
 
-	lacpd_caps_raise();
-	if (sendto(port->fd, frame, sizeof(frame), 0,
-		   (struct sockaddr *)&sll, sizeof(sll)) < 0)
-		zlog_warn("lacpd: sendto(%s) failed: %s", port->name,
-			  strerror(errno));
-	else if (lacpd_debug)
-		zlog_debug("lacpd: TX LACPDU %s ifindex=%u len=%zu",
-			   port->name, port->ifindex, sizeof(frame));
-	lacpd_caps_lower();
+	ret = (int)sendto(lacpd_lacp_tx_fd, buf, sizeof(hdr) + LACP_FRAME_LEN,
+			  MSG_DONTWAIT, (struct sockaddr *)&addr,
+			  sizeof(addr));
+	if (ret != (int)(sizeof(hdr) + LACP_FRAME_LEN)) {
+		lacpd_lacp_tx_drop++;
+		zlog_warn("lacpd: TX LACPDU %s sendto(%s) failed: %s",
+			  port->name, path,
+			  ret < 0 ? strerror(errno) : "short write");
+	} else {
+		lacpd_lacp_tx_pdus++;
+		if (lacpd_debug)
+			zlog_debug("lacpd: TX LACPDU %s ifindex=%u len=%zu via HSL direct channel",
+				   port->name, port->ifindex, LACP_FRAME_LEN);
+	}
 }
 
 /* -------------------------------------------------------------------------
@@ -827,7 +859,6 @@ static void lacpd_port_refresh(struct lacpd_port *port)
 		port->ifindex = if_nametoindex(port->name);
 		if (!port->ifindex) {
 			port->carrier_up = false;
-			lacpd_port_close_socket(port);
 			member = lacpd_port_member(port);
 			if (member)
 				lacp_member_carrier_changed(member, false);
@@ -859,12 +890,6 @@ static void lacpd_port_refresh(struct lacpd_port *port)
 		 */
 	}
 	port->carrier_up = carrier;
-
-	if (carrier && port->aggregator[0] &&
-	    port->mode != LACPD_LAG_STATIC)
-		lacpd_port_open_socket(port);
-	else
-		lacpd_port_close_socket(port);
 }
 
 static int lacpd_ifp_real(struct interface *ifp)
@@ -990,7 +1015,6 @@ static int lacpd_ifp_down(struct interface *ifp)
 	}
 	if (member)
 		lacp_member_carrier_changed(member, false);
-	lacpd_port_close_socket(port);
 	return 0;
 }
 
@@ -1032,7 +1056,6 @@ static int lacpd_ifp_unreal(struct interface *ifp)
 
 	port->ifindex = 0;
 	port->carrier_up = false;
-	lacpd_port_close_socket(port);
 	return 0;
 }
 
@@ -1230,24 +1253,16 @@ void lacpd_sync_all(void)
 
 void lacpd_zebra_connected(struct zclient *zc)
 {
+	(void)zc;
 	zlog_info("lacpd: connected to zebra");
 
 	/*
-	 * ZAPI packet-broker LACP subscription is temporarily disabled.
-	 *
-	 * Linux mode: lacpd keeps using its original per-member AF_PACKET
-	 *             sockets and userspace TAP data plane.
-	 * ASIC mode : HSL packet bridges LACP between the chip and the
-	 *             kernel bond; lacpd is not in the LACP packet path.
+	 * LACPDU 不经 zebra 转发：不走 ZAPI packet broker（不订阅
+	 * ZEBRA_PACKET_RX），改用 HSL 直连通道 lacpd-lacp.sock（见
+	 * lacpd_lacp_channel_init；VPP -> vpp-sdk -> hsai -> hsl -> lacpd，
+	 * 发包对应 lacpd -> hsl -> hsai -> vpp-sdk -> VPP）。
+	 * zebra 这里只用于 channel-group 配置/成员状态同步（ZAPI）。
 	 */
-#if 0
-	struct zapi_packet_sub sub = {
-		.version = ZAPI_PACKET_VERSION,
-		.cls = ZAPI_PKT_CLASS_LACP,
-	};
-
-	(void)zapi_packet_subscribe_send(zc, &sub);
-#endif
 	lacpd_sync_all();
 }
 
@@ -1262,7 +1277,7 @@ static void lacpd_tick(struct event *event)
 	uint64_t now = lacpd_now_ms();
 
 	/* The LACP daemon can start before zebra learns the interfaces.  Keep
-	 * trying to bind member sockets until they are available. */
+	 * refreshing member ifindex/hw_addr/carrier until they are available. */
 	for (port = lacpd_ports; port; port = port->next)
 		if (port->aggregator[0])
 			lacpd_port_refresh(port);
@@ -1307,6 +1322,7 @@ static void lacpd_sigint(void)
 	zlog_notice("lacpd terminating");
 
 	event_cancel(&lacpd_tick_event);
+	lacpd_lacp_channel_fini();
 	lacpd_zebra_stop();
 
 	frr_fini();
@@ -1365,6 +1381,8 @@ int main(int argc, char **argv)
 	if_cmd_init(lacpd_config_write);
 	lacpd_vty_init();
 	lacpd_zebra_init();
+	/* HSL 直连 LACP 通道（收 HSL 送来的 LACPDU / 发 LACPDU 给 HSL）。 */
+	lacpd_lacp_channel_init();
 
 	event_add_timer_msec(master, lacpd_tick, NULL, 100, &tick);
 	lacpd_tick_event = tick;
@@ -1416,24 +1434,6 @@ static int zread_lag_reject(ZAPI_CALLBACK_ARGS)
 stream_failure:
 	zlog_warn("lacpd: malformed LAG reject message");
 	return -1;
-}
-
-static int lacpd_packet_rx(ZAPI_CALLBACK_ARGS)
-{
-	uint8_t frame[2048];
-	struct zapi_packet_rx rx;
-
-	if (zapi_packet_rx_decode(zclient->ibuf, &rx, frame, sizeof(frame)) <
-	    0) {
-		zlog_warn("lacpd: malformed packet RX message");
-		return -1;
-	}
-	if (rx.cls != ZAPI_PKT_CLASS_LACP)
-		return 0;
-
-	lacpd_broker_active = true;
-	lacpd_port_rx_frame(rx.ifindex, frame, rx.len);
-	return 0;
 }
 
 /*
@@ -1512,7 +1512,6 @@ static zclient_handler *const lacpd_handlers[] = {
 	[ZEBRA_LACP_CFG] = zread_lacp_cfg,
 	[ZEBRA_LAG_MEMBER_ENSLAVE] = zread_lag_member_enslave,
 	[ZEBRA_LAG_REJECT] = zread_lag_reject,
-	[ZEBRA_PACKET_RX] = lacpd_packet_rx,
 };
 
 void lacpd_zebra_init(void)

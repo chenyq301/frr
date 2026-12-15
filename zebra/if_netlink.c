@@ -1024,8 +1024,15 @@ int kernel_interface_set_master(struct interface *master,
 	ret = netlink_talk(netlink_talk_filter, &req.n, &zns->netlink_cmd,
 			   zns, false, NULL, NULL);
 
-	/* 恢复 enslave 前的 UP 状态（无论 enslave 成功与否都尝试恢复）。 */
-	if (master && saved_up) {
+	/*
+	 * 恢复操作前的 UP 状态（无论 enslave 成功与否都尝试恢复）。
+	 *
+	 * 注意：detach（master 为空）也必须恢复——Linux bond 驱动在
+	 * bond_release() 里会 dev_close(slave)，把成员口 IFF_UP 清掉；
+	 * 若不恢复，LACP 超时 deselect 后成员口变 DOWN，lacpd 无法再收
+	 * LACPDU，对端恢复后也无法重新协商（LACP 回归 R6 发现）。
+	 */
+	if (saved_up) {
 		memset(&req, 0, sizeof(req));
 		req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
 		req.n.nlmsg_flags = NLM_F_REQUEST;
