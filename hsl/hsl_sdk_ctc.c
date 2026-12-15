@@ -2956,7 +2956,34 @@ int hsl_sdk_ctc_pkt_port_del(uint32_t port_index)
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
 		"packet port del port_index=%u", port_index);
 #ifdef HSL_USE_VPP_SDK
-	/* VPP 后端：无需清除，接口规则随接口删除失效。 */
+	/*
+	 * VPP 后端：必须先清除该端口在 l2-punt 的 per-port × reason 规则
+	 * 与 per-port class 规则，否则 VPP 有配置残留（接口删除后
+	 * l2_punt_itf_reason_set 会因 sw_if_index 无效失败，规则留在
+	 * itf_reason_action[sw] / itf_action[sw] 中，sw_if_index 复用时会
+	 * 误命中旧规则）。
+	 *
+	 * 注意：本函数由 hsl_packet_port_del() -> hsl_if_map_del() 在
+	 * hsl_if 条目仍存在时调用，pkt_port_to_gport() 能取到 gport
+	 * （VPP = sw_if_index）；聚合口删除时发生在 vpp_sdk_bond_delete 之前。
+	 */
+	{
+		uint32_t gport = pkt_port_to_gport(port_index);
+		uint8_t cls;
+		uint16_t r;
+
+		if (!gport)
+			gport = port_index;
+		/* reason 0..5 与 hsl_sdk_pkt_class BPDU..ARP 数值一致（0 基）。 */
+		for (r = HSL_SDK_PKT_BPDU; r <= HSL_SDK_PKT_ARP; r++)
+			(void)hsai_pkt_port_reason_del(gport, r);
+		for (cls = HSL_SDK_PKT_BPDU; cls < HSL_SDK_PKT_CLASS_MAX; cls++)
+			(void)hsai_pkt_port_action_set(
+				gport, cls, HSL_SDK_PKT_ACTION_FWD);
+		HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+			     "packet port del: cleared l2-punt rules gport=%u",
+			     gport);
+	}
 	return HSL_OK;
 #else
 	return hsai_done("xnt_tl_cpu_traffic_port_del", 0);

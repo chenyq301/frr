@@ -8,6 +8,7 @@
  */
 
 #include "hsl_lag.h"
+#include "hsl_if.h"
 #ifdef HSL_USE_VPP_SDK
 #include "hsai/hsai_agg.h"
 #endif
@@ -66,6 +67,61 @@ struct hsl_lag_group *hsl_lag_group_lookup(uint32_t lag_id)
 	return g && g->used ? g : NULL;
 }
 
+/*
+ * 聚合口（aggN）在 hsl_if 表的登记 / 注销。
+ *
+ * 为什么需要：
+ *   - hsl_if 表是 ifindex(控制面) <-> gport(转发面) 的唯一映射；
+ *     聚合口原来不在表里，导致两处断链：
+ *       1) hsl_sdk_ctc_if_addr_add_del / hsl_route 只能靠
+ *          hsl_lag_group_find/by_ifindex 兜底；
+ *       2) hsl_sdk_pkt_vpp_rx 收到 ARP 上送（meta.gport = BondEthernet
+ *          sw_if_index）后 hsl_if_ifindex_by_gport(gport) 查不到 agg，
+ *          回退 port_index = gport；zebra 的 zebra_packet_arp_rx_worker
+ *          if_lookup_by_index(port_index) 也找不到 agg 接口
+ *          （zebra 里 agg1 的 ifindex 是内核 bond 的 ifindex），ARP 被丢弃，
+ *          show ip arp 为空。
+ *   - hsl_if_map_add(HSL_IF_TYPE_AGG, ...) 会像三层物理口一样注册
+ *     packet 端口并下发 ARP(reason 5)=EXCEPTION 规则（VPP BondEthernet
+ *     的 arp 弧打开 l2-punt-input），ARP 才能上送 zebra_arp_rx_frame 学习。
+ *
+ * 幂等：ifindex/gport 没变时 hsl_if_map_add 返回 HSL_OK；ifindex 变化
+ * （合成 ifindex -> 内核 bond ifindex）时先注销旧的再登记新的。
+ * 失败只记日志，不影响 LAG 状态机（与物理口 hsl_if_map_add 处理一致）。
+ */
+static void hsl_lag_agg_if_sync(struct hsl_lag_group *g)
+{
+	struct hsl_if_entry *e;
+	int ret;
+
+	if (!g || !g->used || !g->created || !g->ifindex || !g->gport)
+		return;
+	/* 聚合口 gport 0 不可能是合法句柄（VPP sw_if_index 从 1 开始）。 */
+	e = hsl_if_lookup_ifindex(g->ifindex);
+	if (e && e->type == HSL_IF_TYPE_AGG && e->gport == g->gport)
+		return;
+	if (e && e->type == HSL_IF_TYPE_AGG)
+		(void)hsl_if_map_del(g->ifindex);
+	ret = hsl_if_map_add(HSL_IF_TYPE_AGG, g->ifindex, g->gport, 0, 0,
+			     g->name);
+	if (ret != HSL_OK)
+		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
+			"LAG %s agg-if map add ifindex=%u gport=%u failed: %s",
+			g->name, g->ifindex, g->gport, hsl_status_str(ret));
+}
+
+static void hsl_lag_agg_if_unregister(struct hsl_lag_group *g)
+{
+	struct hsl_if_entry *e;
+
+	if (!g || !g->ifindex)
+		return;
+	e = hsl_if_lookup_ifindex(g->ifindex);
+	if (!e || e->type != HSL_IF_TYPE_AGG)
+		return;
+	(void)hsl_if_map_del(g->ifindex);
+}
+
 /* 登记聚合口的 zebra 合成 ifindex（zebra 创建 aggN 接口后调用）。 */
 int hsl_lag_group_set_ifindex(const char *name, uint32_t ifindex)
 {
@@ -73,7 +129,11 @@ int hsl_lag_group_set_ifindex(const char *name, uint32_t ifindex)
 
 	if (!g)
 		return HSL_ERR_NOENT;
+	/* ifindex 变化（合成 ifindex 变成内核 bond ifindex）：先注销旧映射。 */
+	if (g->ifindex && g->ifindex != ifindex)
+		hsl_lag_agg_if_unregister(g);
 	g->ifindex = ifindex;
+	hsl_lag_agg_if_sync(g);
 	return HSL_OK;
 }
 
@@ -444,6 +504,8 @@ int hsl_lag_group_delete(uint32_t lag_id)
 	if (!g)
 		return HSL_ERR_NOENT;
 	(void)hsl_lag_group_down(lag_id);
+	/* 注销聚合口在 hsl_if / hsl_packet 的登记（物理口不受影响）。 */
+	hsl_lag_agg_if_unregister(g);
 	if (g->created && hsl_sdk_ctc_lag_group_destroy(g->tid) != 0)
 		return HSL_ERR_SDK;
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
@@ -708,6 +770,12 @@ int hsl_lag_group_up(uint32_t lag_id)
 	/* 聚合口拉起（VPP BondEthernetN 默认 admin down；L3 聚合口配 IP 后
 	 * 接口 up 才会生成 connected 路由）。 */
 	(void)hsl_sdk_ctc_lag_group_set_admin(g->tid, true);
+	/*
+	 * 聚合口拉起后确保 hsl_if(AGG) <-> packet 端口登记存在：
+	 * 若 zebra 的 agg ifindex 已登记（hsl_lag_group_set_ifindex），这里
+	 * 幂等补一次，保证 BondEthernet 的 ARP 上送规则/收包映射就绪。
+	 */
+	hsl_lag_agg_if_sync(g);
 	g->up = true;
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
 		"LAG group up: %s lag_id=%u members=%u", g->name, lag_id,

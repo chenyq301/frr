@@ -33,15 +33,28 @@ switchport_of(struct interface *ifp)
 	return &zif->switchport;
 }
 
-static bool switchport_locked(struct interface *ifp)
+static bool switchport_locked(const struct interface *ifp)
 {
-	if (!zebra_if_is_lag_member(ifp))
-		return false;
+	const struct zebra_if *zif;
 
-	zlog_warn("zebra: %s is a member of %s; L2 configuration is locked",
-		  ifp->name,
-		  ((struct zebra_if *)ifp->info)->lag_group);
-	return true;
+	if (!ifp || !ifp->info)
+		return false;
+	zif = ifp->info;
+	/* 防御：NB VALIDATE 阶段可能拿到 ifp->info 为空/结构异常的对象，
+	 * 不能直接解引用（曾导致 mgmtd 回放 switchport 配置时 zebra 段错误）。 */
+	if (zif->ifp != ifp) {
+		zlog_warn("zebra: %s: zebra_if layout mismatch in switchport_locked; ignore",
+			  ifp->name);
+		return false;
+	}
+	if (zif->lag_member || (zif->lag_group && zif->lag_group[0])) {
+		zlog_warn("zebra: %s is a member of %s; L2 configuration is locked",
+			  ifp->name, zif->lag_group ? zif->lag_group : "-");
+		return true;
+	}
+	if (zebra_if_is_lag_member(ifp))
+		return true;
+	return false;
 }
 
 #define SWITCHPORT_NB_LAG_CHECK(args)                                          \
@@ -49,13 +62,24 @@ static bool switchport_locked(struct interface *ifp)
 		if ((args)->event == NB_EV_VALIDATE) {                         \
 			struct interface *ifp = nb_running_get_entry(          \
 				(args)->dnode, NULL, false);                   \
-			if (ifp && zebra_if_is_lag_member(ifp)) {              \
-				snprintfrr(                                     \
-					(args)->errmsg, (args)->errmsg_len,     \
-					"%s is a member of %s; L2 configuration is not allowed", \
-					ifp->name,                             \
-					zebra_if_lag_group(ifp));              \
-				return NB_ERR_VALIDATION;                      \
+			/*                                                    \
+			 * 防御：VALIDATE 阶段 ifp 可能已释放/ifp->info 为悬空， \
+			 * 校验 ifp->info 反指 zif->ifp == ifp 后再读 LAG 标记，\
+			 * 否则会段错误（si_addr 0xe00000000）。               \
+			 */                                                   \
+			if (ifp && ifp->info) {                                \
+				const struct zebra_if *zif = ifp->info;        \
+				if (zif->ifp == ifp &&                         \
+				    (zif->lag_member ||                        \
+				     (zif->lag_group && zif->lag_group[0]))) { \
+					snprintfrr(                            \
+						(args)->errmsg,                \
+						(args)->errmsg_len,            \
+						"%s is a member of %s; L2 configuration is not allowed", \
+						ifp->name,                     \
+						zif->lag_group ? zif->lag_group : "-"); \
+					return NB_ERR_VALIDATION;              \
+				}                                              \
 			}                                                      \
 		}                                                              \
 	} while (0)
@@ -531,6 +555,41 @@ int zebra_switchport_clear_trunk(struct interface *ifp)
 	}
 }
 
+/*
+ * SVI 创建/删除后刷新该 VLAN 成员口（含 agg 聚合口）的 packet 端口角色。
+ *
+ * 为什么需要：成员口的 packets 角色（L2 / SVI_MEMBER）是在配置
+ * switchport 时由 hsl_vlan_port_apply() 按"该 VLAN 是否已有 SVI"一次
+ * 性判定的。若成员口先于 SVI 配置（典型场景：frr.conf replay 顺序
+ * `interface agg1 switchport access vlan 10` 在 `interface vlan10`
+ * 之前），成员口会停留在 L2 角色（ARP=FWD），SVI 创建后 ARP 报文不会被
+ * l2-punt 上送（"agg 上配置 SVI 收不到 ARP" 的根因）。
+ * SVI 创建后重新下发成员口 switchport 配置（hsl_vlan_port_apply 幂等，
+ * 此时 hsl_if_svi_lookup 能找到 SVI -> 角色改为 SVI_MEMBER，ARP=EXCEPTION）；
+ * SVI 删除后同理回退为 L2 角色。
+ */
+static void zebra_switchport_members_role_refresh(uint16_t vlan_id)
+{
+	struct vrf *vrf;
+	struct interface *ifp;
+
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		FOR_ALL_INTERFACES (vrf, ifp) {
+			struct zebra_if *zif = ifp->info;
+			struct zebra_switchport *cfg;
+
+			if (!zif)
+				continue;
+			cfg = &zif->switchport;
+			if (!zebra_switchport_vlan_contains(cfg, vlan_id))
+				continue;
+			/* 只刷新 HSL 数据面端口角色，不改 zebra 侧配置。 */
+			(void)zebra_switch_hal_port_apply(
+				ifp, cfg, ZEBRA_SWITCH_HAL_PORT_ENABLE, vlan_id);
+		}
+	}
+}
+
 void zebra_switch_if_init(struct interface *ifp, struct zebra_if *zif)
 {
 	uint16_t vlan_id;
@@ -544,6 +603,8 @@ void zebra_switch_if_init(struct interface *ifp, struct zebra_if *zif)
 		(void)zebra_hal_if_svi_create(ifp, vlan_id);
 		zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_CREATE, ifp,
 					   vlan_id, members);
+		/* SVI 就绪 -> 刷新成员口角色（L2 -> SVI_MEMBER，ARP=EXCEPTION）。 */
+		zebra_switchport_members_role_refresh(vlan_id);
 	}
 }
 
@@ -555,6 +616,8 @@ void zebra_switch_if_fini(struct interface *ifp, struct zebra_if *zif)
 		(void)zebra_hal_if_svi_delete(ifp, vlan_id);
 		zebra_switch_hal_svi_apply(ZEBRA_SWITCH_HAL_SVI_DELETE, ifp,
 					   vlan_id, NULL);
+		/* SVI 删除 -> 成员口回退 L2 角色（ARP=FWD）。 */
+		zebra_switchport_members_role_refresh(vlan_id);
 	}
 
 	zebra_switchport_fini(&zif->switchport);
@@ -593,6 +656,12 @@ int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 	int ret;
 
 	/*
+	 * 防御：mgmtd 回放/事务 APPLY 时 nb_running_get_entry(..., true) 返回空
+	 * （接口条目的顺序/未建立）时不能继续，否则会拿 NULL ifp 进
+	 * switchport_has_user_ip()/zebra_switchport_enable() 导致 zebra 段错误。
+	 */
+
+	/*
 	 * VALIDATE 阶段就拦住“已有 IP 的 L3 口转 L2”：
 	 * 若等到 APPLY 才返回错误，配置树可能已经写入，出现
 	 * “运行配置里有 switchport、数据面却没生效”的不一致。
@@ -619,8 +688,11 @@ int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 		return NB_OK;
 
 	ifp = nb_running_get_entry(args->dnode, NULL, true);
-	if (!ifp)
+	if (!ifp) {
+		/* 接口条目缺失：只记日志跳过，避免 NULL 解引用崩溃。 */
+		zlog_err("zebra: switchport apply: interface entry not found");
 		return NB_OK;
+	}
 
 	ret = zebra_switchport_enable(ifp, true);
 	if (ret == -EADDRINUSE)
@@ -880,6 +952,14 @@ void zebra_switchport_replay(struct interface *ifp)
 	zlog_info("zebra: replay switchport on agg %s (enabled=%d mode=%s access=%u)",
 		  ifp->name, cfg->enabled, zebra_switchport_mode_str(cfg->mode),
 		  cfg->access_vlan);
-	(void)switchport_commit(ifp, cfg, ZEBRA_SWITCH_HAL_PORT_ENABLE,
-				cfg->access_vlan);
+	/*
+	 * 注意：不能直接 switchport_commit(ifp, cfg, ...)——commit 内部会对
+	 * 同一个结构先 switchport_fini() 再 *cfg = *newcfg，newcfg == cfg 时
+	 * 会把 trunk_allow 位图清空。这里直接重放 HSL 数据面（不改 zebra
+	 * 侧配置）；hsl_vlan_port_apply 按当前 SVI 是否存在决定
+	 * SVI_MEMBER/L2 角色并幂等下发给 packet 端口（agg 走 gport）。
+	 */
+	(void)zebra_switch_hal_port_apply(ifp, cfg,
+					  ZEBRA_SWITCH_HAL_PORT_ENABLE,
+					  cfg->access_vlan);
 }

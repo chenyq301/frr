@@ -192,6 +192,14 @@ static struct hsl_packet_port *pkt_port_alloc(void)
 	return NULL;
 }
 
+/*
+ * 下发端口的默认 punt_policy（per-port class 动作）与 per-port reason 规则。
+ *
+ * 默认 punt_policy：全局 class 默认（pkt_classes[]）中每个 class 的动作都
+ * 下发到端口（包括 enabled=false 的 class；disabled 的 class 动作按 FWD
+ * 下发，等价于"不单独放行/上送"），保证端口创建即有完整的 per-port class
+ * 规则（BPDU/LACP/EAPOL/LLDP/PTP=EXCEPTION、ARP=FWD、OTHER=FWD）。
+ */
 static void pkt_port_apply_all(struct hsl_packet_port *port)
 {
 	if (!port)
@@ -199,13 +207,15 @@ static void pkt_port_apply_all(struct hsl_packet_port *port)
 	for (uint8_t cls = HSL_PKT_CLASS_BPDU; cls < HSL_PKT_CLASS_MAX;
 	     cls++) {
 		uint8_t sdk_cls = hsl_cls_to_sdk(cls);
+		uint8_t action;
 
-		if (!pkt_classes[cls].enabled)
-			continue;
 		if (sdk_cls >= HSL_SDK_PKT_CLASS_MAX)
 			continue;
-		(void)hsl_sdk_ctc_pkt_port_action_set(
-			port->port_index, sdk_cls, port->action[cls]);
+		action = pkt_classes[cls].enabled ?
+				       port->action[cls] :
+				       HSL_PKT_ACTION_FWD;
+		(void)hsl_sdk_ctc_pkt_port_action_set(port->port_index,
+						      sdk_cls, action);
 	}
 	/* per-port reason 规则（显式配置的）一并下发。 */
 	for (uint16_t r = 0; r < HSL_PACKET_REASON_MAX; r++) {

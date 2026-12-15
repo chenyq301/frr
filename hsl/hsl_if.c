@@ -91,7 +91,8 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 	 */
 	if (!ifindex)
 		return HSL_ERR_INVAL;
-	if (type != HSL_IF_TYPE_PORT && type != HSL_IF_TYPE_SVI)
+	if (type != HSL_IF_TYPE_PORT && type != HSL_IF_TYPE_SVI &&
+	    type != HSL_IF_TYPE_AGG)
 		return HSL_ERR_INVAL;
 
 	e = if_find_ifindex(ifindex);
@@ -128,12 +129,18 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 	 * 端口类型由后续 hsl_vlan_port_apply / hsl_if_svi_* 触发角色更新下发；
 	 * 这里先注册端口（默认未配置 per-port reason，继承全局）。
 	 */
-	if (type == HSL_IF_TYPE_PORT) {
+	if (type == HSL_IF_TYPE_PORT || type == HSL_IF_TYPE_AGG) {
 		/*
-		 * 物理口默认角色为三层物理口（zebra 默认非 switchport）：
+		 * 物理口 / 聚合口默认角色为三层口（zebra 默认非 switchport）：
 		 * 注册端口并按 L3 角色下发 ARP=EXCEPTION、L2 协议=FWD；
 		 * 若随后被配置为 switchport，hsl_vlan_port_apply 会改为
 		 * L2 / SVI_MEMBER 角色并覆盖规则。
+		 *
+		 * 聚合口（aggN）：port_index 用 zebra 侧的 ifindex，gport 用
+		 * BondEthernet sw_if_index；hsl_sdk_ctc_pkt_port_reason_set()
+		 * 经 hsl_if_gport_by_ifindex(port_index) 取到 gport 后下发到
+		 * VPP l2_punt_itf_reason_set(sw_if_index=gport, reason=5,
+		 * EXCEPTION)，打开 BondEthernet 的 arp 弧 l2-punt-input。
 		 */
 		(void)hsl_packet_port_add(ifindex, gport, e->name);
 		(void)hsl_packet_port_role_update(
@@ -370,7 +377,14 @@ void hsl_if_walk(void (*cb)(const struct hsl_if_entry *entry, void *arg),
 
 const char *hsl_if_type_str(uint8_t type)
 {
-	return type == HSL_IF_TYPE_SVI ? "SVI" : "PORT";
+	switch (type) {
+	case HSL_IF_TYPE_SVI:
+		return "SVI";
+	case HSL_IF_TYPE_AGG:
+		return "AGG";
+	default:
+		return "PORT";
+	}
 }
 
 void hsl_if_dump(void)

@@ -25,6 +25,18 @@
 enum hsl_if_type {
 	HSL_IF_TYPE_PORT = 0,
 	HSL_IF_TYPE_SVI = 1,
+	/*
+	 * 聚合口（aggN / VPP BondEthernetN）：
+	 *   ifindex = zebra 里的 agg 接口索引（内核 bond ifindex / 合成 ifindex），
+	 *   gport   = 转发面句柄（VPP = BondEthernet 的 sw_if_index）。
+	 * 用途：
+	 *   - 让 hsl_if_ifindex_by_gport(gport) 能反查回 agg 的 ifindex，
+	 *     收包上送的 ARP（meta.gport=sw_if_index）才能定位到 zebra 的 agg1 接口；
+	 *   - hsl_if_map_add() 像三层物理口一样注册 packet 端口并下发
+	 *     ARP(reason 5)=EXCEPTION 规则（VPP l2-punt 的 arp 弧才会启用
+	 *     l2-punt-input，ARP 才能上送 zebra 的 zebra_arp_rx_frame 学习）。
+	 */
+	HSL_IF_TYPE_AGG = 2,
 };
 
 struct hsl_if_entry {

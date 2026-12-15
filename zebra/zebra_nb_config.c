@@ -39,13 +39,23 @@ static void hal_if_addr_sync(struct interface *ifp, const struct prefix *p,
 		if ((args)->event == NB_EV_VALIDATE) {                         \
 			struct interface *ifp = nb_running_get_entry(          \
 				(args)->dnode, NULL, false);                   \
-			if (ifp && zebra_if_is_lag_member(ifp)) {              \
-				snprintfrr(                                     \
-					(args)->errmsg, (args)->errmsg_len,     \
-					"%s is a member of %s; L3 configuration is not allowed", \
-					ifp->name,                             \
-					zebra_if_lag_group(ifp));              \
-				return NB_ERR_VALIDATION;                      \
+			/*                                                    \
+			 * 防御：VALIDATE 阶段 ifp->info 可能为悬空/未初始化，\
+			 * 校验 zif->ifp == ifp 后再读 LAG 标记。              \
+			 */                                                   \
+			if (ifp && ifp->info) {                                \
+				const struct zebra_if *zif = ifp->info;        \
+				if (zif->ifp == ifp &&                         \
+				    (zif->lag_member ||                        \
+				     (zif->lag_group && zif->lag_group[0]))) { \
+					snprintfrr(                            \
+						(args)->errmsg,                \
+						(args)->errmsg_len,            \
+						"%s is a member of %s; L3 configuration is not allowed", \
+						ifp->name,                     \
+						zif->lag_group ? zif->lag_group : "-"); \
+					return NB_ERR_VALIDATION;              \
+				}                                              \
 			}                                                      \
 		}                                                              \
 	} while (0)

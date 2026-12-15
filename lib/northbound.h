@@ -1700,6 +1700,12 @@ extern int nb_notification_tree_send(const char *xpath,
 extern void nb_running_set_entry(const struct lyd_node *dnode, void *entry);
 
 /*
+ * 清除某运行配置节点及其子节点已经登记的用户指针（不改变运行配置本身）。
+ * 用于对象重建/删除前清除悬空指针（见 northbound.c 注释）。
+ */
+extern void nb_running_clear_entry(const struct lyd_node *dnode);
+
+/*
  * Move an entire tree of user pointer nodes.
  *
  * Suppose we have xpath A/B/C/D, with user pointers associated to C and D. We

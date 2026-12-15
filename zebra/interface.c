@@ -362,6 +362,12 @@ static int if_zebra_delete_hook(struct interface *ifp)
 
 		zebra_switch_if_fini(ifp, zebra_if);
 
+		/*
+		 * 防御：释放 zebra_if 后清空 ifp->info，避免 NB VALIDATE 阶段
+		 * nb_running_get_entry 拿到的 ifp->info 为悬空指针（曾导致
+		 * zebra_if_is_lag_member() 非法访问段错误）。
+		 */
+		ifp->info = NULL;
 		XFREE(MTYPE_ZINFO, zebra_if);
 	}
 
@@ -4324,6 +4330,19 @@ bool zebra_if_is_lag_member(const struct interface *ifp)
 		return false;
 
 	zif = ifp->info;
+	/*
+	 * 防御：NB VALIDATE / mgmtd 回放时 ifp->info 可能指向已释放/未初始化的
+	 * zebra_if（struct 刚分配未清零或 if_del 后悬空），直接读 lag_member
+	 * 曾导致非法地址访问（si_addr 0xe000004c8）使 zebra 段错误退出。
+	 * 校验 ifp 反指一致且 lag_member 字段落在合法布局范围内；异常时按
+	 * "非 LAG 成员"处理（不阻塞配置）。
+	 */
+	if (zif->ifp != ifp) {
+		zlog_warn("zebra: %s: zebra_if layout mismatch (ifp=%p info->ifp=%p); ignore lag flag",
+			  ifp->name, (const void *)ifp,
+			  (const void *)zif->ifp);
+		return false;
+	}
 	return zif->lag_member;
 }
 
@@ -4334,6 +4353,8 @@ const char *zebra_if_lag_group(const struct interface *ifp)
 	if (!ifp || !ifp->info)
 		return "";
 	zif = ifp->info;
+	if (zif->ifp != ifp)
+		return "";
 	return zif->lag_group;
 }
 

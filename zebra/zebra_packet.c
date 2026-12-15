@@ -25,6 +25,7 @@
 #include "zebra/zapi_msg.h"
 #include "zebra/zebra_arp.h"
 #include "zebra/zebra_packet.h"
+#include "zebra/zebra_hal_if.h"
 #include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zserv.h"
@@ -319,14 +320,24 @@ static void zebra_packet_arp_rx_worker(const struct hsl_pkt_meta *meta,
 	 *       → zebra_arp_host_route_add（/32 host route → RIB → dplane → 内核）
 	 */
 	ifp = if_lookup_by_index(meta->port_index, VRF_DEFAULT);
+	if (!ifp && meta->gport) {
+		/*
+		 * 兜底：若 HSL 侧没有把 gport 反查到 zebra ifindex（例如
+		 * 罕见的早于 AGG 登记到达的帧），直接用 gport 经 HAL 映射表
+		 * （hsl_if_gport_by_ifindex 的反向）找 zebra 接口。
+		 */
+		ifindex_t ifidx = 0;
+
+		if (zebra_hal_if_ifindex_by_gport(meta->gport, &ifidx) == 0 &&
+		    ifidx != IFINDEX_INTERNAL)
+			ifp = if_lookup_by_index(ifidx, VRF_DEFAULT);
+	}
 	if (ifp) {
 		zebra_arp_rx_frame(ifp, data, len);
 		if (IS_ZEBRA_DEBUG_PACKET)
 			zlog_debug("packet: ARP zebra-arp ifindex=%u len=%zu",
 				   meta->port_index, len);
 	}
-
-	(void)meta;
 }
 
 /* 收包线程回调：只拷贝入队，主线程执行 worker。 */

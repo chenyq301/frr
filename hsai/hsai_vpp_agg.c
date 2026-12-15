@@ -202,6 +202,46 @@ int hsai_vpp_agg_group_create_ex(uint8_t tid, uint8_t mode, uint8_t lb,
 	return 0;
 }
 
+/*
+ * 清除聚合口（BondEthernet sw_if_index）在 VPP l2-punt 上的 per-port 策略：
+ *   - per-port × reason 规则（0..5：bpdu/lacp/eapol/lldp/ptp/arp）；
+ *   - per-port class 规则（0..6）。
+ *
+ * 为什么必须在 vpp_sdk_bond_delete() 之前做：
+ *   - VPP l2-punt 没有接口删除钩子，itf_reason_action[sw] / itf_action[sw]
+ *     按 sw_if_index 常驻；接口删除后再调 l2_punt_itf_reason_set 会因
+ *     sw_if_index 无效被 API 拒绝（INVALID_SW_IF_INDEX），规则无法清掉，
+ *     形成 VPP 配置残留；sw_if_index 被复用时会误命中旧规则。
+ *   - 失败只记日志，不影响 bond 删除（尽力清理）。
+ */
+static void hsai_vpp_agg_punt_rules_clear(uint32_t sw_if_index)
+{
+	uint8_t cls;
+	uint16_t r;
+
+	if (!sw_if_index)
+		return;
+	/* reason 0..5 与 VPP_SDK_PKT_BPDU..VPP_SDK_PKT_ARP 数值一致（0 基）。 */
+	for (r = VPP_SDK_PKT_BPDU; r <= VPP_SDK_PKT_ARP; r++) {
+		int rv = vpp_sdk_packet_port_reason_del(sw_if_index, r);
+
+		if (rv != 0)
+			HSAI_LOG(HSL_HSAI_DBG_LAG,
+				 "vpp_agg: clear reason sw=%u reason=%u rv=%d",
+				 sw_if_index, r, rv);
+	}
+	for (cls = VPP_SDK_PKT_BPDU; cls < VPP_SDK_PKT_CLASS_MAX; cls++) {
+		int rv = vpp_sdk_packet_port_action_set(
+			sw_if_index, (enum vpp_sdk_pkt_class)cls,
+			VPP_SDK_PKT_FWD);
+
+		if (rv != 0)
+			HSAI_LOG(HSL_HSAI_DBG_LAG,
+				 "vpp_agg: clear class sw=%u cls=%u rv=%d",
+				 sw_if_index, cls, rv);
+	}
+}
+
 int hsai_vpp_agg_group_destroy(uint8_t tid)
 {
 	HSAI_VPP_AGG_ENTER();
@@ -210,6 +250,12 @@ int hsai_vpp_agg_group_destroy(uint8_t tid)
 
 	if (!e)
 		return 0; /* 幂等 */
+	/*
+	 * 先删除该聚合口的 punt_policy（l2-punt per-port reason/class 规则），
+	 * 再删除 bond：否则 VPP l2-punt 留下 sw_if_index 维度的残留配置
+	 * （见 hsai_vpp_agg_punt_rules_clear 注释）。
+	 */
+	hsai_vpp_agg_punt_rules_clear(e->sw_if_index);
 	rv = vpp_sdk_bond_delete(e->sw_if_index);
 	if (rv != 0)
 		return rv;

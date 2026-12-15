@@ -558,12 +558,23 @@ int hsl_host_update(const struct hsl_host_key *key, const uint8_t *mac,
 	}
 
 	host->key = *key;
-	if (host->state == HSL_HOST_WAIT_SVI) {
-		if (host_resolve_gport(host) != HSL_OK) {
+	/*
+	 * 关键：host 的 vlan/ifindex 可能已变（例如同一 IP 的 ARP 从物理口
+	 * 迁移到 SVI vlan10、或接口重建后 ifindex 变化），此时必须按新 key
+	 * 重新解析 gport；否则会继续用旧 gport（如物理口 host-to-h1）下发
+	 * 邻居/host route，VPP 中 192.168.10.x 的 /32 走物理口而非 bvi0，
+	 * SVI 互通失败。
+	 */
+	if (host_resolve_gport(host) != HSL_OK) {
+		if (host->state != HSL_HOST_WAIT_SVI) {
 			memcpy(host->mac, mac, 6);
-			host_log(host, "still-wait-svi");
+			host->state = HSL_HOST_WAIT_SVI;
+			host_log(host, "wait-svi");
 			return HSL_OK;
 		}
+		memcpy(host->mac, mac, 6);
+		host_log(host, "still-wait-svi");
+		return HSL_OK;
 	}
 
 	if (!host->installed) {

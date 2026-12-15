@@ -101,7 +101,9 @@ int hsai_agg_module_init(void) { return HSAI_STATUS_OK; }
 bool hsai_agg_lacp_supported(void) { return false; }
 int hsai_agg_group_create_ex(uint8_t tid, uint8_t mode, uint8_t lb,
 			     uint8_t *pi, uint32_t *gp)
-{ (void)tid; (void)mode; (void)lb; if (pi) *pi = 0; if (gp) *gp = 0;
+{ (void)mode; (void)lb; if (pi) *pi = 0;
+  /* VPP 后端：gport = bond sw_if_index（测试用确定性值 0x1f00 + tid）。 */
+  if (gp) *gp = 0x1f00u + tid;
   return HSAI_STATUS_OK; }
 int hsai_agg_group_destroy(uint8_t tid) { (void)tid; return HSAI_STATUS_OK; }
 int hsai_agg_group_get(uint8_t tid, struct hsai_agg_group_info *out)

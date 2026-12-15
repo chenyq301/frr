@@ -1672,6 +1672,13 @@ static int lib_interface_destroy(struct nb_cb_destroy_args *args)
 		ifp->configured = false;
 		if_delete(&ifp);
 
+		/*
+		 * 清除该接口节点下所有登记的用户指针（如 switchport/access-vlan
+		 * 等子节点里登记的 ifp 指针），避免同名接口重建后子节点
+		 * nb_running_get_entry() 拿到已释放的旧 ifp 指针。
+		 */
+		nb_running_clear_entry(args->dnode);
+
 		if (!vrf_is_enabled(vrf))
 			vrf_delete(vrf);
 		break;

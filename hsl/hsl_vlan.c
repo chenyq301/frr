@@ -100,6 +100,8 @@ int hsl_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 			uint16_t access_vlan, uint16_t native_vlan,
 			const uint8_t *allow_map)
 {
+	/* 聚合口命中时记录 hsl_lag_group.ifindex（packet 端口用它做 port_index）。 */
+	uint32_t agg_ifindex = 0;
 	int ret;
 
 	if (hsl_vlan_init() != HSL_OK)
@@ -137,6 +139,11 @@ int hsl_vlan_port_apply(uint32_t ifindex, bool enabled, bool trunk,
 			ret = hsl_sdk_ctc_vlan_port_apply_gport(
 				lag->gport, enabled, trunk, access_vlan,
 				native_vlan, allow_map);
+			/* 聚合口的 packet 端口以 agg 的 ifindex 为 port_index
+			 * （hsl_if_map_add(HSL_IF_TYPE_AGG) 注册）；角色更新
+			 * 必须用同一个 ifindex，否则 hsl_packet_port_lookup()
+			 * 查不到端口，ARP reason 规则下不到 BondEthernet。 */
+			agg_ifindex = lag->ifindex;
 			goto done;
 		}
 	}
@@ -154,11 +161,12 @@ done:
 	 * 端口类型变化 -> 由 HSL 下发 per-port reason 规则（用户确认）：
 	 *   - switchport（enabled=true）：若该 VLAN 已有 SVI 则为 SVI 成员口，
 	 *     否则为纯二层口；
-	 *   - no switchport（enabled=false）：三层物理口。
+	 *   - no switchport（enabled=false）：三层物理口 / 三层聚合口。
 	 * 规则内容见 hsl_packet_port_role_update()；下发失败不影响 VLAN 下发。
 	 */
 	if (ret == HSL_OK || ret == HSL_ERR_NOTSUP) {
 		uint8_t role;
+		uint32_t port_ifindex = agg_ifindex ? agg_ifindex : ifindex;
 
 		if (!enabled)
 			role = HSL_PACKET_PORT_ROLE_L3;
@@ -166,7 +174,7 @@ done:
 			role = HSL_PACKET_PORT_ROLE_SVI_MEMBER;
 		else
 			role = HSL_PACKET_PORT_ROLE_L2;
-		(void)hsl_packet_port_role_update(ifindex, role,
+		(void)hsl_packet_port_role_update(port_ifindex, role,
 						  enabled ? access_vlan : 0);
 	}
 

@@ -2568,6 +2568,30 @@ static void running_config_entry_free(void *arg)
 	XFREE(MTYPE_NB_CONFIG_ENTRY, arg);
 }
 
+/*
+ * 运行配置条目失效通知（由模块在删除/重建接口对象时调用）。
+ *
+ * 为什么需要：NB running_config_entries 里的条目指针（如 [interface] 指向
+ * struct interface、zebra_if 等）在对象被重建（if_delete + if_get_by_name、
+ * 接口删除后同名重建、zebra_if 重建）后仍是旧指针；后续事务 VALIDATE/APPLY
+ * 阶段 nb_running_get_entry() 取到悬空指针会引发非法内存访问（曾导致 zebra
+ * 在 mgmtd 回放/接口重建时段错误退出）。对象重建后调用本函数清除旧条目，
+ * VALIDATE 阶段拿不到条目按"不存在"处理，APPLY 阶段重新注册新指针。
+ */
+void nb_running_clear_entry(const struct lyd_node *dnode)
+{
+	struct nb_config_entry *config, key;
+
+	if (!dnode)
+		return;
+	yang_dnode_get_path(dnode, key.xpath, sizeof(key.xpath));
+	config = hash_release(running_config_entries, &key);
+	if (config) {
+		config->entry = NULL;
+		running_config_entry_free(config);
+	}
+}
+
 void nb_running_set_entry(const struct lyd_node *dnode, void *entry)
 {
 	struct nb_config_entry *config, s;

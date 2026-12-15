@@ -296,11 +296,33 @@ static bool lag_group_profile_empty(struct interface *group)
 	gzif = group->info;
 	gsw = &gzif->switchport;
 
-	/* A freshly created Port-channel has no switchport and no L3
-	 * address.  Its first member defines the profile. */
-	return !gsw->enabled && !lag_if_has_global_addr(group);
+	/*
+	 * A freshly created Port-channel has no switchport configuration
+	 * (and no L3 address): its first member defines the L2 profile.
+	 *
+	 * Note: zebra_switchport_init() doesn't zero the whole struct (or it is
+	 * zeroed by XCALLOC, leaving mode=ACCESS(0) and access_vlan=1 default).
+	 * So "empty" must also require that the group's access_vlan is still
+	 * the unset/default value (1) — otherwise an agg that was already
+	 * switched to vlan 10 would look "non-empty" and never adopt a
+	 * member's switchport profile (causing LACP "switchport mode mismatch"
+	 * when the member is configured switchport later).
+	 */
+	return !gsw->enabled &&
+	       gsw->access_vlan == ZEBRA_SWITCH_VLAN_MIN &&
+	       !lag_if_has_global_addr(group);
 }
 
+/*
+ * 聚合成员口配置了 switchport（access vlan X）而 agg 口还没有 switchport
+ * 配置时：让 agg 口继承成员的 L2 profile（access/trunk）。
+ *
+ * 注意：成员的 switchport 配置同样要下发到 agg 口（zebra_switchport_* 系列
+ * 按 group 的 switchport 配置走 hsl_vlan_port_apply），这样 agg 作为成员口
+ * 才能加入对应 BD / 拿到 SVI_MEMBER / L2 角色（ARP reason 配置正确），
+ * 否则成员口的 switchport 在 agg 上不生效，LACP 还会因 profile 不匹配
+ * 拒绝成员（"switchport mode mismatch"）。
+ */
 static void lag_group_adopt_profile(struct interface *group,
 				    struct interface *member)
 {
