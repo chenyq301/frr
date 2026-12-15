@@ -158,16 +158,20 @@ static void test_parse_short_frame(void)
 	      "U5.3 802.3 但缺 LLC 应拒绝");
 }
 
-/* U6：动作映射。 */
+/* U6：动作映射（与 VPP l2_punt.api 的 l2_punt_action 数值一致）。 */
 static void test_action_map(void)
 {
 	CHECK(vpp_pkt_action_from_vpp(2) == VPP_SDK_PKT_COPY, "U6.1 2=COPY");
 	CHECK(vpp_pkt_action_from_vpp(3) == VPP_SDK_PKT_REDIRECT,
 	      "U6.2 3=REDIRECT");
+	CHECK(vpp_pkt_action_from_vpp(4) == VPP_SDK_PKT_EXCEPTION,
+	      "U6.3 4=EXCEPTION");
+	CHECK(vpp_pkt_action_from_vpp(5) == VPP_SDK_PKT_FORWARD_TO_CPU,
+	      "U6.4 5=FORWARD_TO_CPU");
 	CHECK(vpp_pkt_action_from_vpp(0) == VPP_SDK_PKT_COPY,
-	      "U6.3 0 兜底为 COPY");
+	      "U6.5 0 兜底为 COPY");
 	CHECK(vpp_pkt_action_from_vpp(99) == VPP_SDK_PKT_COPY,
-	      "U6.4 未知值兜底为 COPY");
+	      "U6.6 未知值兜底为 COPY");
 }
 
 /* U7：帧很短但 desc 完整（防御）。 */

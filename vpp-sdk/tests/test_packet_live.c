@@ -147,6 +147,51 @@ int main(int argc, char **argv)
 	/* L6：参数校验（连接状态下行为一致）。 */
 	test_neg();
 
+	/*
+	 * L7：per-port × reason 动作（vpp_sdk_packet_port_reason_set/del）。
+	 *
+	 * 用一个有效 sw_if_index（L1 时已确认插件可用；这里用 1 不行时退回
+	 * 依赖 L4 收到的 sw_if_index，或直接跳过——插件 API 本身会校验）。
+	 * 该组用例依赖新版 l2-punt 插件（l2_punt_itf_reason_set 消息）。
+	 */
+	if (vpp_sdk_packet_supported()) {
+		uint32_t sw = g_rx_sw_if ? g_rx_sw_if : 1;
+
+		CHECK(vpp_sdk_packet_port_reason_set(0, VPP_SDK_PKT_ARP,
+						     VPP_SDK_PKT_EXCEPTION) ==
+			      -EINVAL,
+		      "L7.1 sw_if_index=0 被拒绝");
+		CHECK(vpp_sdk_packet_port_reason_set(sw,
+						     VPP_SDK_PKT_REASON_CUSTOM_MAX,
+						     VPP_SDK_PKT_EXCEPTION) ==
+			      -EINVAL,
+		      "L7.2 reason 超范围被拒绝");
+		CHECK(vpp_sdk_packet_port_reason_set(sw, VPP_SDK_PKT_ARP,
+						     VPP_SDK_PKT_ACTION_MAX) ==
+			      -EINVAL,
+		      "L7.3 action 超范围被拒绝");
+		rv = vpp_sdk_packet_port_reason_set(sw, VPP_SDK_PKT_ARP,
+						    VPP_SDK_PKT_EXCEPTION);
+		CHECK(rv == 0, "L7.4 per-port reason ARP=EXCEPTION rc=%d", rv);
+		rv = vpp_sdk_packet_port_reason_set(
+			sw, VPP_SDK_PKT_OTHER, VPP_SDK_PKT_FORWARD_TO_CPU);
+		CHECK(rv == 0, "L7.5 per-port reason OTHER=FORWARD_TO_CPU rc=%d",
+		      rv);
+		rv = vpp_sdk_packet_port_reason_set(
+			sw, VPP_SDK_PKT_REASON_CUSTOM_BASE,
+			VPP_SDK_PKT_COPY);
+		CHECK(rv == 0, "L7.6 per-port reason custom(65)=COPY rc=%d",
+		      rv);
+		rv = vpp_sdk_packet_port_reason_del(sw, VPP_SDK_PKT_ARP);
+		CHECK(rv == 0, "L7.7 per-port reason ARP del rc=%d", rv);
+		rv = vpp_sdk_packet_port_reason_set(
+			sw, VPP_SDK_PKT_ARP, VPP_SDK_PKT_FWD);
+		CHECK(rv == 0, "L7.8 per-port reason ARP=FWD(清除) rc=%d", rv);
+		rv = vpp_sdk_packet_port_reason_del(
+			sw, VPP_SDK_PKT_REASON_CUSTOM_BASE);
+		CHECK(rv == 0, "L7.9 custom(65) del rc=%d", rv);
+	}
+
 	vpp_sdk_fini();
 	printf("\n=== 结果：%d PASS / %d FAIL ===\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

@@ -1489,13 +1489,37 @@ enum vpp_sdk_pkt_class {
 #define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_BASE 65
 #define VPP_SDK_PUNT_POLICY_REASON_CUSTOM_COUNT 256
 
-/* 处理动作（与 HSL hsl_pkt_action / 插件一致）。 */
+/*
+ * 处理动作（与 HSL hsl_pkt_action / VPP l2_punt_action 一致）。
+ *
+ * 语义（per-port × reason 配置）：
+ *   FWD            直通，不上送（正常转发）；
+ *   DROP           丢弃，不上送；
+ *   COPY           = COPY_TO_CPU：数据面继续转发，同时复制一份送 CPU；
+ *   REDIRECT       只送 CPU，原帧不再转发（旧语义，兼容保留）；
+ *   EXCEPTION      协议/异常报文上 CPU（最高优先级，受 punt-policy 限速）；
+ *                  用于 BPDU/LACP/EAPOL/LLDP/PTP/ARP 等协议报文，
+ *                  其 reason_id 与原有协议 reason 相同（0..5）；
+ *   FORWARD_TO_CPU 普通优先级上送 CPU（如路由到本机的报文），
+ *                  数据面语义同 redirect（原帧不再转发），受 punt-policy 限速。
+ *
+ * 数值与 VPP l2_punt.api 的 l2_punt_action 一致（SDK 历史值特例：
+ * 旧版 SDK 的 REDIRECT=1/COPY=2/DROP=3 与插件 API 的 COPY=2/REDIRECT=3
+ * 不一致，本版本起统一为插件 API 数值；下方兼容别名见 vpp_sdk_pkt_*.h）。
+ */
 enum vpp_sdk_pkt_action {
-	VPP_SDK_PKT_FWD = 0,	/* 直通，不上送 */
-	VPP_SDK_PKT_REDIRECT = 1,	/* 只送 CPU，原帧不转发 */
-	VPP_SDK_PKT_COPY = 2,	/* 复制送 CPU，原帧继续转发 */
-	VPP_SDK_PKT_DROP = 3,	/* 丢弃 */
+	VPP_SDK_PKT_FWD = 0,		/* 直通，不上送 */
+	VPP_SDK_PKT_DROP = 1,		/* 丢弃 */
+	VPP_SDK_PKT_COPY = 2,		/* = COPY_TO_CPU：复制送 CPU，原帧继续转发 */
+	VPP_SDK_PKT_REDIRECT = 3,	/* 只送 CPU，原帧不转发（旧语义） */
+	VPP_SDK_PKT_EXCEPTION = 4,	/* 协议/异常报文上 CPU（最高优先级，受限速） */
+	VPP_SDK_PKT_FORWARD_TO_CPU = 5,	/* 普通上送 CPU（受限速） */
+	VPP_SDK_PKT_ACTION_MAX = 6,
 };
+
+/* 语义别名（与用户术语对齐）：COPY_TO_CPU / EXCEPTION / FORWARD_TO_CPU。 */
+#define VPP_SDK_PKT_COPY_TO_CPU VPP_SDK_PKT_COPY
+#define VPP_SDK_PKT_COMPAT_REDIRECT_OLD_VALUE 1
 
 /*
  * 发送标志。
@@ -1560,6 +1584,31 @@ int vpp_sdk_packet_global_class_set(enum vpp_sdk_pkt_class cls, bool enable,
 int vpp_sdk_packet_port_action_set(uint32_t sw_if_index,
 				   enum vpp_sdk_pkt_class cls,
 				   enum vpp_sdk_pkt_action action);
+
+/**
+ * 设置某接口上某 reason 的报文动作（per-port × reason）。
+ *
+ * @param sw_if_index 接口索引（VPP sw_if_index）；
+ * @param reason      reason 编号（0..320）：0..5 协议（bpdu/lacp/eapol/
+ *                    lldp/ptp/arp）、6 other、65..320 自定义；
+ * @param action      动作；VPP_SDK_PKT_FWD 表示清除该 (port, reason) 规则
+ *                    （回退接口 class 规则/全局默认）。
+ *
+ * 说明：查找优先级（VPP l2-punt 插件）：接口 reason 规则 > 接口 class 规则
+ *       （vpp_sdk_packet_port_action_set）> 全局 class 默认
+ *       （vpp_sdk_packet_global_class_set）。
+ *
+ * @return 0 成功；-EINVAL 参数非法；-ENODEV VPP 未连接；-ENOSYS 插件不支持
+ *         l2_punt_itf_reason_set；其它为 VPP retval。
+ */
+int vpp_sdk_packet_port_reason_set(uint32_t sw_if_index, uint16_t reason,
+				   enum vpp_sdk_pkt_action action);
+
+/**
+ * 删除某接口上某 reason 的规则（等价 port_reason_set(..., VPP_SDK_PKT_FWD)）。
+ * 清除后该 (port, reason) 回退到接口 class 规则/全局默认。
+ */
+int vpp_sdk_packet_port_reason_del(uint32_t sw_if_index, uint16_t reason);
 
 /**
  * 添加/删除自定义分类的匹配规则（dst MAC + ethertype）。

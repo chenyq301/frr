@@ -106,16 +106,20 @@ static void *vpp_pkt_rx_loop(void *arg)
 
 /* ---------------------------------------------------------------- 内部工具 */
 
-/* 把 SDK 动作转成插件 API 的动作值。 */
+/* 把 SDK 动作转成插件 API 的动作值（枚举数值已统一，显式映射便于维护）。 */
 static vapi_enum_l2_punt_action map_action(enum vpp_sdk_pkt_action a)
 {
 	switch (a) {
-	case VPP_SDK_PKT_REDIRECT:
-		return L2_PUNT_API_ACTION_REDIRECT;
-	case VPP_SDK_PKT_COPY:
-		return L2_PUNT_API_ACTION_COPY;
 	case VPP_SDK_PKT_DROP:
 		return L2_PUNT_API_ACTION_DROP;
+	case VPP_SDK_PKT_COPY:
+		return L2_PUNT_API_ACTION_COPY;
+	case VPP_SDK_PKT_REDIRECT:
+		return L2_PUNT_API_ACTION_REDIRECT;
+	case VPP_SDK_PKT_EXCEPTION:
+		return L2_PUNT_API_ACTION_EXCEPTION;
+	case VPP_SDK_PKT_FORWARD_TO_CPU:
+		return L2_PUNT_API_ACTION_FORWARD_TO_CPU;
 	case VPP_SDK_PKT_FWD:
 	default:
 		return L2_PUNT_API_ACTION_FWD;
@@ -180,6 +184,49 @@ static int do_itf_class_set(uint32_t sw_if_index, uint8_t cls,
 					&call);
 	if (rv != VAPI_OK) {
 		vpp_sdk_set_error("l2_punt_itf_class_set: send failed: %d",
+				  (int)rv);
+		return VPP_SDK_ERR;
+	}
+	return vpp_sdk_wait(&call);
+}
+
+/* l2_punt_itf_reason_set 的应答回调（与 itf_class_set 同构）。 */
+static vapi_error_e itf_reason_set_cb(struct vapi_ctx_s *ctx, void *arg,
+				      vapi_error_e rv, bool is_last,
+				      vapi_payload_l2_punt_itf_reason_set_reply
+				      *reply)
+{
+	struct vpp_call_ctx *call = arg;
+
+	(void)ctx;
+	(void)is_last;
+	call->retval = (rv == VAPI_OK && reply) ? reply->retval : VPP_SDK_ERR;
+	call->done = true;
+	return VAPI_OK;
+}
+
+/* 内部：下发某接口上某 reason 的动作（per-port × reason）。调用方已持锁。 */
+static int do_itf_reason_set(uint32_t sw_if_index, uint16_t reason,
+			     enum vpp_sdk_pkt_action action, bool enable)
+{
+	struct vpp_call_ctx call = { 0 };
+	vapi_msg_l2_punt_itf_reason_set *msg;
+	vapi_error_e rv;
+
+	msg = vapi_alloc_l2_punt_itf_reason_set(vpp_sdk.ctx);
+	if (!msg) {
+		vpp_sdk_set_error("l2_punt_itf_reason_set: alloc failed");
+		return VPP_SDK_ERR;
+	}
+	msg->payload.sw_if_index = sw_if_index;
+	msg->payload.reason_id = reason;
+	msg->payload.action = map_action(action);
+	msg->payload.enable = enable;
+
+	rv = vapi_l2_punt_itf_reason_set(vpp_sdk.ctx, msg, itf_reason_set_cb,
+					 &call);
+	if (rv != VAPI_OK) {
+		vpp_sdk_set_error("l2_punt_itf_reason_set: send failed: %d",
 				  (int)rv);
 		return VPP_SDK_ERR;
 	}
@@ -370,6 +417,59 @@ int vpp_sdk_packet_port_action_set(uint32_t sw_if_index,
 		return rv;
 	vpp_sdk_clear_error();
 	return 0;
+}
+
+/*
+ * 设置某接口上某 reason 的报文动作（per-port × reason）。
+ *
+ * 语义：
+ *   - reason 0..5 为协议 reason（bpdu/lacp/eapol/lldp/ptp/arp），6 为 other，
+ *     65..320 为自定义 reason；7..64 保留（插件接受 0..320 全部范围）；
+ *   - action 取值见 enum vpp_sdk_pkt_action（FWD/DROP/COPY/REDIRECT/
+ *     EXCEPTION/FORWARD_TO_CPU）；
+ *   - VPP_SDK_PKT_FWD 表示清除该 (port, reason) 规则（enable=false，回退
+ *     到接口 class 规则/全局默认）。
+ *   - 查找优先级（插件侧）：接口 reason 规则 > 接口 class 规则 > 全局默认。
+ *
+ * @return 0 成功；-EINVAL 参数非法；-ENODEV VPP 未连接；-ENOSYS 插件不支持
+ *         l2_punt_itf_reason_set；其它为 VPP retval。
+ */
+int vpp_sdk_packet_port_reason_set(uint32_t sw_if_index, uint16_t reason,
+				   enum vpp_sdk_pkt_action action)
+{
+	int rv;
+
+	if (!sw_if_index || reason >= VPP_SDK_PKT_REASON_CUSTOM_MAX ||
+	    action >= VPP_SDK_PKT_ACTION_MAX)
+		return -EINVAL;
+
+	vpp_sdk_lock();
+	if (!vpp_sdk_is_ready()) {
+		vpp_sdk_unlock();
+		return -ENODEV;
+	}
+	if (!vapi_is_msg_available(vpp_sdk.ctx,
+				   vapi_msg_id_l2_punt_itf_reason_set)) {
+		vpp_sdk_unlock();
+		return -ENOSYS;
+	}
+	rv = do_itf_reason_set(sw_if_index, reason, action,
+			       action != VPP_SDK_PKT_FWD);
+	vpp_sdk_unlock();
+	if (rv)
+		return rv;
+	vpp_sdk_clear_error();
+	return 0;
+}
+
+/*
+ * 删除某接口上某 reason 的规则（等价 port_reason_set(..., VPP_SDK_PKT_FWD)）。
+ * 清除后该 (port, reason) 回退到接口 class 规则/全局默认。
+ */
+int vpp_sdk_packet_port_reason_del(uint32_t sw_if_index, uint16_t reason)
+{
+	return vpp_sdk_packet_port_reason_set(sw_if_index, reason,
+					      VPP_SDK_PKT_FWD);
 }
 
 /* 内部：增删自定义匹配规则（带 reason 绑定；reason_out 可 NULL）。 */
