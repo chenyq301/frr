@@ -2074,6 +2074,21 @@ static int vpp_sdk_init_locked(const char *api_socket)
 	}
 
 	vpp_sdk.ready = true;
+
+	/*
+	 * 插件可用时，init 即下发 SDK 默认策略（global 500pps/1000突发 +
+	 * per-reason 初始值），协议风暴场景保护协议软件本身；失败不阻断
+	 * init（仅记录，稍后上层可再 global_set/reason_set/reconcile）。
+	 * 注意：必须在 ready=true 之后调用（否则 vpp_sdk_is_ready() 为假，
+	 * 薄封装直接返回 VPP_SDK_ERR；此次 live 测试曾因此失败）。
+	 */
+	if (vpp_sdk_punt_policy_caps.all_ok) {
+		int prc = vpp_sdk_punt_policy_init_apply();
+
+		if (prc != 0)
+			vpp_sdk_log("punt_policy init apply failed: %d", prc);
+	}
+
 	vpp_sdk_log("connected to VPP at %s, %d top-level interface(s)",
 		    path, vpp_sdk.nports);
 	vpp_sdk_dump();

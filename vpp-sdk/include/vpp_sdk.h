@@ -984,10 +984,45 @@ int vpp_sdk_ddosguard_action_classify(uint8_t actions);
 #define VPP_SDK_PUNT_POLICY_F_COLOR_EN     (1u << 8)
 #define VPP_SDK_PUNT_POLICY_F_ALL          0x1ffu
 
-/* 默认值（与插件默认表一致；SDK 单一来源供上层预填表单） */
-#define VPP_SDK_PUNT_POLICY_DEF_PPS         1000u
-#define VPP_SDK_PUNT_POLICY_DEF_BURST       128u
-#define VPP_SDK_PUNT_POLICY_DEF_ALERT_PPS   10u
+/*
+ * 默认值（SDK 单一来源；vpp_sdk_init() 后自动下发 global 默认，
+ * 用于协议风暴场景保护协议软件本身）：
+ *   global_pps=500  : 所有 reason 上送 CPU 的总速率上限（包/秒）。
+ *                     控制协议常态合计通常 < 300pps（BPDU ~2pps/口、
+ *                     LLDP/LACP ~1pps/口），500pps 留有余量且对 CPU 安全。
+ *   global_burst=1000: 全局令牌桶容量（包）= 500pps 下约 2 秒的稳态量，
+ *                     用于吸收重启后/多协议同时抖动的小突发；不宜过大，
+ *                     否则风暴时会先放行 burst 个包再把客户端 socket 打满。
+ *   per-reason 初始值（bps 见各常量）：
+ *     bpdu 150/32, lacp 150/32, lldp 100/16, eapol 100/16,
+ *     ptp 50/8, arp 200/32, other 100/16, reserved 0/0；
+ *     8..320（预留/自定义）全 0（不限速、不告警）。
+ *     合计 850 > global 500：单协议风暴最多占自己那份，不会把总配额
+ *     全部吃光（防止 BPDU/LACP 被 ARP 风暴饿死）。
+ *   alert_pps 默认 10（每秒最多 10 条告警）。
+ * 注意：上层可用 vpp_sdk_punt_policy_global_set()/reason_set() 覆盖；
+ *       vpp_sdk_punt_policy_defaults_apply() 恢复为上述默认值。
+ */
+#define VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS   500u
+#define VPP_SDK_PUNT_POLICY_DEF_GLOBAL_BURST 1000u
+#define VPP_SDK_PUNT_POLICY_DEF_PPS          1000u	/* 历史常量，保留兼容 */
+#define VPP_SDK_PUNT_POLICY_DEF_BURST        128u
+#define VPP_SDK_PUNT_POLICY_DEF_ALERT_PPS    10u
+/* per-reason 初始值（SDK 默认表） */
+#define VPP_SDK_PUNT_POLICY_DEF_BPDU_PPS   150u
+#define VPP_SDK_PUNT_POLICY_DEF_BPDU_BURST 32u
+#define VPP_SDK_PUNT_POLICY_DEF_LACP_PPS   150u
+#define VPP_SDK_PUNT_POLICY_DEF_LACP_BURST 32u
+#define VPP_SDK_PUNT_POLICY_DEF_EAPOL_PPS  100u
+#define VPP_SDK_PUNT_POLICY_DEF_EAPOL_BURST 16u
+#define VPP_SDK_PUNT_POLICY_DEF_LLDP_PPS   100u
+#define VPP_SDK_PUNT_POLICY_DEF_LLDP_BURST 16u
+#define VPP_SDK_PUNT_POLICY_DEF_PTP_PPS    50u
+#define VPP_SDK_PUNT_POLICY_DEF_PTP_BURST  8u
+#define VPP_SDK_PUNT_POLICY_DEF_ARP_PPS    200u
+#define VPP_SDK_PUNT_POLICY_DEF_ARP_BURST  32u
+#define VPP_SDK_PUNT_POLICY_DEF_OTHER_PPS  100u
+#define VPP_SDK_PUNT_POLICY_DEF_OTHER_BURST 16u
 
 /* 全局配置（get/set 共用） */
 struct vpp_sdk_punt_policy_global {

@@ -621,6 +621,8 @@ int vpp_sdk_punt_policy_api_want_alert(bool enable);
 int vpp_sdk_punt_policy_api_dispatch(uint32_t timeout_sec);
 
 void vpp_sdk_punt_policy_caps_probe(vapi_ctx_t ctx);
+/* SDK 初始化后下发默认策略（global 500/1000 + per-reason 初始值）。 */
+int vpp_sdk_punt_policy_init_apply(void);
 void vpp_sdk_punt_policy_fini(void);
 vapi_error_e vpp_sdk_punt_policy_alert_event_cb(vapi_ctx_t ctx, void *arg,
 						void *msg);

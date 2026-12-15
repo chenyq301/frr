@@ -94,12 +94,30 @@ test_defaults(void)
 	struct vpp_sdk_punt_policy_reason r;
 
 	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_LLDP, &r);
-	CHECK(r.pps == 500 && r.burst == 64 && r.color == 1 &&
+	CHECK(r.pps == 100 && r.burst == 16 && r.color == 1 &&
 	      r.priority == 1 && r.alert_enable == 1 && r.alert_pps == 10,
-	      "default: lldp 500/64 green prio1");
+	      "default: lldp 100/16 green prio1");
 	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_BPDU, &r);
-	CHECK(r.pps == 1000 && r.burst == 128 && r.color == 1 &&
-	      r.priority == 0, "default: bpdu 1000/128 green prio0");
+	CHECK(r.pps == 150 && r.burst == 32 && r.color == 1 &&
+	      r.priority == 0, "default: bpdu 150/32 green prio0");
+	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_LACP, &r);
+	CHECK(r.pps == 150 && r.burst == 32, "default: lacp 150/32");
+	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_EAPOL, &r);
+	CHECK(r.pps == 100 && r.burst == 16, "default: eapol 100/16");
+	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_PTP, &r);
+	CHECK(r.pps == 50 && r.burst == 8, "default: ptp 50/8");
+	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_ARP, &r);
+	CHECK(r.pps == 200 && r.burst == 32, "default: arp 200/32");
+	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_OTHER, &r);
+	CHECK(r.pps == 100 && r.burst == 16, "default: other 100/16");
+	/* 各 reason 默认 pps 合计 850 > global 500（单协议风暴不能吃光总配额） */
+	{
+		int sum = 150 + 150 + 100 + 100 + 50 + 200 + 100;
+
+		CHECK(sum == 850 &&
+		      (unsigned) sum > VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS,
+		      "default: per-reason sum 850 > global 500");
+	}
 	vpp_sdk_punt_policy_reason_default(VPP_SDK_PUNT_POLICY_REASON_RESERVED,
 					   &r);
 	CHECK(r.pps == 0 && r.burst == 0 && r.color == 0 && r.priority == 7 &&
@@ -125,6 +143,9 @@ test_shadow_validation_idempotency(void)
 	/* 强制能力可用（mock 薄封装全部返回 0） */
 	vpp_sdk_punt_policy_caps.all_ok = true;
 	(void) vpp_sdk_punt_policy_available();
+	CHECK(vpp_sdk_punt_policy_shadow.global.global_pps == 500 &&
+	      vpp_sdk_punt_policy_shadow.global.global_burst == 1000,
+	      "default: global 500/1000");
 
 	memset(&r, 0, sizeof(r));
 	r.pps = 50;

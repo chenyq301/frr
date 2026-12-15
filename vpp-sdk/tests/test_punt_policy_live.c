@@ -61,6 +61,24 @@ test_available_global(void)
 	struct vpp_sdk_punt_policy_global g, g2;
 
 	CHECK(vpp_sdk_punt_policy_available(), "L1 available");
+	/* L0: SDK init 自动下发 global 默认 500/1000 与 per-reason 初始值 */
+	CHECK(vpp_sdk_punt_policy_global_get(&g2) == 0 &&
+	      g2.enabled == 1 && g2.alert_enable == 1 &&
+	      g2.global_pps == VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS &&
+	      g2.global_burst == VPP_SDK_PUNT_POLICY_DEF_GLOBAL_BURST,
+	      "L0 init default global 500/1000");
+	{
+		struct vpp_sdk_punt_policy_reason r;
+
+		CHECK(vpp_sdk_punt_policy_reason_get(
+			      VPP_SDK_PUNT_POLICY_REASON_LLDP, &r) == 0 &&
+		      r.pps == 100 && r.burst == 16 &&
+		      r.priority == 1 && r.color == 1 && r.alert_enable == 1,
+		      "L0 init default lldp 100/16");
+		CHECK(vpp_sdk_punt_policy_reason_get(
+			      VPP_SDK_PUNT_POLICY_REASON_BPDU, &r) == 0 &&
+		      r.pps == 150 && r.burst == 32, "L0 init default bpdu 150/32");
+	}
 	memset(&g, 0, sizeof(g));
 	g.enabled = 1;
 	g.alert_enable = 1;
@@ -139,8 +157,8 @@ test_reason_cfg(void)
 	      == 0, "L11 reason_reset lldp");
 	CHECK(vpp_sdk_punt_policy_reason_get(VPP_SDK_PUNT_POLICY_REASON_LLDP,
 					     &out) == 0 &&
-	      out.pps == 500 && out.burst == 64 && out.priority == 1,
-	      "L11 lldp back to default");
+	      out.pps == 100 && out.burst == 16 && out.priority == 1,
+	      "L11 lldp back to default 100/16");
 }
 
 static void
@@ -247,8 +265,17 @@ test_reconcile_and_defaults(void)
 	      "L11 defaults_apply");
 	CHECK(vpp_sdk_punt_policy_reason_get(VPP_SDK_PUNT_POLICY_REASON_LLDP,
 					     &out) == 0 &&
-	      out.pps == 500 && out.priority == 1,
-	      "L11 defaults restored");
+	      out.pps == 100 && out.priority == 1,
+	      "L11 defaults restored (100/1)");
+	{
+		struct vpp_sdk_punt_policy_global g3;
+
+		CHECK(vpp_sdk_punt_policy_global_get(&g3) == 0 &&
+		      g3.global_pps == VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS &&
+		      g3.global_burst ==
+		      VPP_SDK_PUNT_POLICY_DEF_GLOBAL_BURST,
+		      "L11 defaults_apply global 500/1000");
+	}
 	CHECK(vpp_sdk_punt_policy_reconcile() == 0, "L12 reconcile");
 }
 

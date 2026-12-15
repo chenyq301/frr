@@ -121,22 +121,24 @@ pp_reason_default_fill(uint16_t reason,
 		uint8_t prio;
 		uint8_t alert;
 	} tbl[8] = {
-		[VPP_SDK_PUNT_POLICY_REASON_BPDU] =
-			{ 1000, 128, VPP_SDK_PUNT_POLICY_COLOR_GREEN, 0, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_LACP] =
-			{ 1000, 128, VPP_SDK_PUNT_POLICY_COLOR_GREEN, 0, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_EAPOL] =
-			{ 500, 64, VPP_SDK_PUNT_POLICY_COLOR_GREEN, 1, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_LLDP] =
-			{ 500, 64, VPP_SDK_PUNT_POLICY_COLOR_GREEN, 1, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_PTP] =
-			{ 1000, 128, VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 2, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_ARP] =
-			{ 1000, 128, VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 3, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_OTHER] =
-			{ 500, 64, VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 4, 1 },
-		[VPP_SDK_PUNT_POLICY_REASON_RESERVED] =
-			{ 0, 0, VPP_SDK_PUNT_POLICY_COLOR_NONE, 7, 0 },
+		/* per-reason 初始值（合计 850 > global 500，单协议风暴不能
+		 * 吃光总配额；burst 约为 pps 的 ~2 秒量级，吸收小突发）。 */
+		[VPP_SDK_PUNT_POLICY_REASON_BPDU] = { 150, 32,
+			VPP_SDK_PUNT_POLICY_COLOR_GREEN, 0, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_LACP] = { 150, 32,
+			VPP_SDK_PUNT_POLICY_COLOR_GREEN, 0, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_EAPOL] = { 100, 16,
+			VPP_SDK_PUNT_POLICY_COLOR_GREEN, 1, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_LLDP] = { 100, 16,
+			VPP_SDK_PUNT_POLICY_COLOR_GREEN, 1, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_PTP] = { 50, 8,
+			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 2, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_ARP] = { 200, 32,
+			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 3, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_OTHER] = { 100, 16,
+			VPP_SDK_PUNT_POLICY_COLOR_YELLOW, 4, 1 },
+		[VPP_SDK_PUNT_POLICY_REASON_RESERVED] = { 0, 0,
+			VPP_SDK_PUNT_POLICY_COLOR_NONE, 7, 0 },
 	};
 
 	memset(r, 0, sizeof(*r));
@@ -190,8 +192,8 @@ pp_shadow_init(void)
 	memset(sh, 0, sizeof(*sh));
 	sh->global.enabled = 1;
 	sh->global.alert_enable = 1;
-	sh->global.global_pps = 0;
-	sh->global.global_burst = 0;
+	sh->global.global_pps = VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS;
+	sh->global.global_burst = VPP_SDK_PUNT_POLICY_DEF_GLOBAL_BURST;
 	for (i = 0; i < VPP_SDK_PUNT_POLICY_REASON_MAX; i++)
 		pp_reason_default_fill((uint16_t) i, &sh->reason[i]);
 	sh->alert_head = sh->alert_tail = 0;
@@ -208,6 +210,7 @@ pp_ok(void)
 bool
 vpp_sdk_punt_policy_available(void)
 {
+	pp_shadow_init();
 	return vpp_sdk_punt_policy_caps.all_ok;
 }
 
@@ -411,6 +414,8 @@ vpp_sdk_punt_policy_defaults_apply(void)
 	memset(&g, 0, sizeof(g));
 	g.enabled = 1;
 	g.alert_enable = 1;
+	g.global_pps = VPP_SDK_PUNT_POLICY_DEF_GLOBAL_PPS;
+	g.global_burst = VPP_SDK_PUNT_POLICY_DEF_GLOBAL_BURST;
 	rv = vpp_sdk_punt_policy_api_global_set(&g);
 	if (rv)
 		return rv;
@@ -592,6 +597,71 @@ vpp_sdk_punt_policy_reconcile(void)
 		rv = vpp_sdk_punt_policy_api_reason_set((uint16_t) i,
 							VPP_SDK_PUNT_POLICY_F_ALL,
 							want);
+		if (rv)
+			return rv;
+	}
+	vpp_sdk_clear_error();
+	return 0;
+}
+
+/* ---------------- SDK 初始化默认策略下发 ---------------- */
+
+/*
+ * vpp_sdk_init() 连接成功、caps 探测通过后调用：vpp_sdk_init() 连接成功、caps 探测通过后调用：
+ * 下发 SDK 默认策略（global 500/1000 + per-reason 初始值），用于协议风暴
+ * 场景保护协议软件本身；随后下发的用户配置可覆盖（global_set/reason_set）。
+ *
+ * 幂等：若 VPP 当前值与影子默认一致则不发（避免重复消息）；
+ * 若上层在 init 前已改过影子（global_set/reason_set），则按影子重放，
+ * 不覆盖用户配置。
+ * 返回 0 成功；<0 失败（不阻断 init，仅记录错误）。
+ */
+int
+vpp_sdk_punt_policy_init_apply(void)
+{
+	struct vpp_sdk_punt_policy_shadow *sh = &vpp_sdk_punt_policy_shadow;
+	struct vpp_sdk_punt_policy_global gcur, *want;
+	int i, rv;
+
+	if (!vpp_sdk_punt_policy_caps.all_ok)
+		return -ENOSYS;
+	pp_shadow_init();
+	want = &sh->global;
+
+	/* 1) global：与 VPP 当前值比较，不同则按影子下发。 */
+	rv = vpp_sdk_punt_policy_api_global_get(&gcur);
+	if (rv == 0) {
+		if (gcur.enabled != want->enabled ||
+		    gcur.alert_enable != want->alert_enable ||
+		    gcur.global_pps != want->global_pps ||
+		    gcur.global_burst != want->global_burst) {
+			rv = vpp_sdk_punt_policy_api_global_set(want);
+			if (rv)
+				return rv;
+		}
+	} else {
+		return rv;
+	}
+
+	/* 2) per-reason 0..7：VPP 默认表（旧值/0）与 SDK 默认不同则下发。 */
+	for (i = 0; i < 8; i++) {
+		struct vpp_sdk_punt_policy_reason cur, *w = &sh->reason[i];
+
+		rv = vpp_sdk_punt_policy_api_reason_get((uint16_t) i, &cur);
+		if (rv)
+			return rv;
+		if (cur.pps == w->pps && cur.burst == w->burst &&
+		    cur.color == w->color &&
+		    cur.priority == w->priority &&
+		    cur.over_limit == w->over_limit &&
+		    cur.alert_enable == w->alert_enable &&
+		    cur.alert_pps == w->alert_pps &&
+		    cur.drop_pps == w->drop_pps &&
+		    cur.color_enable == w->color_enable)
+			continue;
+		rv = vpp_sdk_punt_policy_api_reason_set((uint16_t) i,
+							VPP_SDK_PUNT_POLICY_F_ALL,
+							w);
 		if (rv)
 			return rv;
 	}
