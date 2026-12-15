@@ -2,7 +2,9 @@
 /*
  * Zebra ARP HAL - static neighbor backend.
  *
- * The existing "ip neigh" system() backend is kept here by design.
+ * 内核 "ip neigh" 静态邻居下发后端。VPP 模式（ZEBRA_ARP_VPP_ONLY，见
+ * zebra/zebra_arp.h）下屏蔽（不调用 system("ip neigh ...")），静态 ARP
+ * 直接进 zebra 邻居表 / HSL HOST / VPP ip_neighbor。
  */
 
 #include <zebra.h>
@@ -12,7 +14,27 @@
 
 #include "log.h"
 
+#include "zebra/zebra_arp.h"
 #include "zebra/zebra_arp_hal.h"
+
+#if ZEBRA_ARP_VPP_ONLY
+
+int zebra_arp_hal_neigh_add(const char *ifname, const char *ip, const char *mac)
+{
+	(void)ifname;
+	(void)ip;
+	(void)mac;
+	return 0;
+}
+
+int zebra_arp_hal_neigh_del(const char *ifname, const char *ip)
+{
+	(void)ifname;
+	(void)ip;
+	return 0;
+}
+
+#else /* !ZEBRA_ARP_VPP_ONLY */
 
 int zebra_arp_hal_neigh_add(const char *ifname, const char *ip, const char *mac)
 {
@@ -35,3 +57,5 @@ int zebra_arp_hal_neigh_del(const char *ifname, const char *ip)
 
 	return system(cmd);
 }
+
+#endif /* ZEBRA_ARP_VPP_ONLY */

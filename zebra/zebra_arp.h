@@ -12,6 +12,22 @@
 
 #include "lib/ipaddr.h"
 
+/*
+ * VPP 模式 ARP 内核屏蔽宏（用户确认：代码使用宏将内核 ARP 屏蔽掉）。
+ *
+ * 定义 ZEBRA_ARP_VPP_ONLY（默认开启）时：
+ *   - 屏蔽内核 AF_PACKET raw socket 收/发包（gratuitous / proxy / ACD）；
+ *   - 屏蔽静态 ARP 的 "ip neigh" 内核下发；
+ *   - 屏蔽内核 netlink 邻居通知进入 zebra_arp（zebra_neigh.c）；
+ *   - ARP 发包统一走 hsl_packet_send() -> hsai_pkt_tx() -> vpp_sdk_packet_tx()；
+ *   - ACD 收包合并进 zebra_arp_rx_frame()（由 l2-punt/arp 弧上送）；
+ *   - ARP Request 的本机应答与 proxy ARP 应答在 zebra_arp_rx_frame() 内完成。
+ * 关闭方式：编译时 -DZEBRA_ARP_VPP_ONLY=0（或改此处）恢复内核路径。
+ */
+#ifndef ZEBRA_ARP_VPP_ONLY
+#define ZEBRA_ARP_VPP_ONLY 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

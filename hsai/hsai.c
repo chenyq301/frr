@@ -497,6 +497,28 @@ int hsai_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action)
 	}
 }
 
+int hsai_pkt_port_reason_set(uint32_t gport, uint16_t reason, uint8_t action)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(hsai_vpp_pkt_port_reason_set(gport, reason,
+								action));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
+int hsai_pkt_port_reason_del(uint32_t gport, uint16_t reason)
+{
+	switch (hsai_backend()) {
+	case HSAI_BACKEND_VPP:
+		return hsai_map_rc(
+			hsai_vpp_pkt_port_reason_del(gport, reason));
+	default:
+		return HSAI_STATUS_NOTSUP;
+	}
+}
+
 int hsai_pkt_class_dst_add(uint8_t cls, const uint8_t dst_mac[6],
 			   uint16_t ethertype)
 {

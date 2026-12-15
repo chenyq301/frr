@@ -35,6 +35,9 @@
 #include "zebra/interface.h"
 #include "zebra/rib.h"
 #include "zebra/zebra_arp.h"
+
+/* VPP 模式 ARP 发包走 HSL/HSAI/SDK：hsl_packet_send -> hsai_pkt_tx -> vpp_sdk_packet_tx */
+#include "hsl/hsl_packet.h"
 #include "zebra/zebra_arp_hal.h"
 #include "zebra/zebra_hal_route.h"
 #include "zebra/zebra_neigh.h"
@@ -294,12 +297,110 @@ void zebra_arp_neigh_del_all(struct interface *ifp)
 	}
 }
 
+/* 前向声明：ARP 收包回复/proxy/ACD 检查用到的发包与地址判断辅助函数。 */
+static void zebra_arp_acd_conflict(struct zebra_arp_acd *a,
+				   const uint8_t *mac, const char *why);
+static int zebra_arp_mac(struct interface *ifp, uint8_t mac[6]);
+#if !ZEBRA_ARP_VPP_ONLY
+static int zebra_arp_raw_socket(struct interface *ifp);
+#endif
+static int zebra_arp_send_frame(struct interface *ifp, const uint8_t *dst,
+				const uint8_t *src, uint16_t op,
+				struct in_addr spa, struct in_addr tpa,
+				const uint8_t *tha);
+static bool zebra_arp_addr_on_link(struct vrf *vrf, struct in_addr ip);
+
+/*
+ * ACD 冲突检查（VPP 模式：收包统一来自 zebra_arp_rx_frame，不再为每个 ACD
+ * 实例开内核 AF_PACKET socket）。
+ *
+ * 规则与原 zebra_arp_acd_read 一致：
+ *   - spa == 被检测 IP 且 sha != 本口 MAC → duplicate address；
+ *   - tpa == 被检测 IP 且 spa == 0 且 sha != 本口 MAC → probe conflict。
+ * 注意：probe 报文 spa=0，必须在 spa 合法性过滤之前调用。
+ */
+static void zebra_arp_acd_rx_check(struct interface *ifp, const uint8_t *sha,
+				   struct in_addr spa, struct in_addr tpa)
+{
+	struct zebra_arp_acd *a;
+
+	for (a = zebra_arp_acds; a; a = a->next) {
+		if (a->ifindex != (ifindex_t)ifp->ifindex)
+			continue;
+		if (spa.s_addr == a->ip.s_addr &&
+		    memcmp(sha, a->mac, 6) != 0)
+			zebra_arp_acd_conflict(a, sha, "duplicate address");
+		else if (tpa.s_addr == a->ip.s_addr &&
+			 spa.s_addr == INADDR_ANY &&
+			 memcmp(sha, a->mac, 6) != 0)
+			zebra_arp_acd_conflict(a, sha, "probe conflict");
+	}
+}
+
+/*
+ * ARP Request 处理（VPP 模式：REDIRECT 上送后由 zebra_arp 应答，VPP 自带
+ * arp-reply 不再处理该帧）。
+ *
+ *   1) tpa 是本机地址（if_lookup_address_local）→ 回本机 ARP Reply；
+ *   2) 接口开启 proxy ARP 且 tpa 非本机、非 on-link → 用本口 MAC 代答
+ *      （原 zebra_arp_proxy_read 逻辑迁入）；
+ *   3) 否则不回。
+ */
+static void zebra_arp_handle_request(struct interface *ifp,
+				     const uint8_t *sha, struct in_addr spa,
+				     struct in_addr tpa, const uint8_t *tha)
+{
+	struct zebra_arp_if *ai;
+	uint8_t mac[6];
+	bool local_tpa;
+
+	if (!ifp || !sha || !spa.s_addr || !tpa.s_addr)
+		return;
+
+	local_tpa = if_lookup_address_local(&tpa, AF_INET, ifp->vrf->vrf_id) !=
+		    NULL;
+	if (local_tpa) {
+		if (zebra_arp_mac(ifp, mac) < 0)
+			return;
+		(void)tha;
+		(void)zebra_arp_send_frame(ifp, sha, mac, ARPOP_REPLY, tpa,
+					   spa, sha);
+		zlog_debug(
+			"ARP: reply on %s: %pI4 is-at %02x:%02x:%02x:%02x:%02x:%02x",
+			ifp->name, &tpa, mac[0], mac[1], mac[2], mac[3],
+			mac[4], mac[5]);
+		return;
+	}
+
+	ai = zebra_arp_if_find(ifp);
+	if (!ai || !ai->proxy)
+		return;
+
+	/*
+	 * Proxy ARP：只代理 off-link 目标；请求者/目标为本机地址或 on-link
+	 * 的不代答（与原 zebra_arp_proxy_read 一致）。
+	 */
+	if (if_lookup_address_local(&spa, AF_INET, ifp->vrf->vrf_id))
+		return;
+	if (zebra_arp_addr_on_link(ifp->vrf, tpa))
+		return;
+	if (zebra_arp_mac(ifp, mac) < 0)
+		return;
+	(void)zebra_arp_send_frame(ifp, sha, mac, ARPOP_REPLY, tpa, spa, sha);
+	zlog_debug(
+		"ARP: proxy reply on %s: %pI4 is-at %02x:%02x:%02x:%02x:%02x:%02x",
+		ifp->name, &tpa, mac[0], mac[1], mac[2], mac[3], mac[4],
+		mac[5]);
+}
+
 /*
  * ARP frame from the HSL packet broker.
  *
  * The switch traps ARP to CPU; zebra's ARP module learns the sender as a
  * dynamic neighbor.  zebra_neigh_add() updates the neighbor table and
- * zebra_arp_neigh_add() publishes the /32 HOST route.
+ * zebra_arp_neigh_add() publishes the /32 HOST route.  In VPP mode the same
+ * entry also handles ARP Request reply, proxy ARP reply and ACD conflict
+ * detection (see zebra_arp.h ZEBRA_ARP_VPP_ONLY).
  */
 void zebra_arp_rx_frame(struct interface *ifp, const uint8_t *frame,
 			size_t len)
@@ -307,7 +408,7 @@ void zebra_arp_rx_frame(struct interface *ifp, const uint8_t *frame,
 	const uint8_t *arp;
 	struct ethaddr mac;
 	struct ipaddr ip;
-	struct in_addr spa;
+	struct in_addr spa, tpa;
 	uint16_t op;
 
 	if (!ifp || !frame || len < 14 + 28)
@@ -329,6 +430,16 @@ void zebra_arp_rx_frame(struct interface *ifp, const uint8_t *frame,
 
 	memcpy(mac.octet, arp + 8, ETH_ALEN);
 	memcpy(&spa, arp + 14, sizeof(spa));
+	memcpy(&tpa, arp + 24, sizeof(tpa));
+
+	/*
+	 * ACD 冲突检测在前：probe 报文 spa=0，会被下面的 spa 过滤拦掉；
+	 * VPP 模式 ACD 不再有独立内核 socket，收包统一从这里进入。
+	 */
+#if ZEBRA_ARP_VPP_ONLY
+	zebra_arp_acd_rx_check(ifp, mac.octet, spa, tpa);
+#endif
+
 	if (spa.s_addr == INADDR_ANY || IN_MULTICAST(ntohl(spa.s_addr)) ||
 	    spa.s_addr == INADDR_BROADCAST)
 		return;
@@ -343,6 +454,12 @@ void zebra_arp_rx_frame(struct interface *ifp, const uint8_t *frame,
 			   &mac, ifp->ifindex);
 
 	zebra_neigh_add(ifp->vrf->vrf_id, ifp, &ip, &mac, NUD_REACHABLE);
+
+	/* 收到 Request：本机地址应答 / proxy ARP 代答（VPP 模式由 zebra 回）。 */
+#if ZEBRA_ARP_VPP_ONLY
+	if (op == ARPOP_REQUEST)
+		zebra_arp_handle_request(ifp, mac.octet, spa, tpa, NULL);
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -372,6 +489,83 @@ static int zebra_arp_mac(struct interface *ifp, uint8_t mac[6])
 	return 0;
 }
 
+/*
+ * VPP 模式：ARP 发包统一走 HSL/HSAI/SDK（不再使用内核 AF_PACKET raw socket）。
+ *   hsl_packet_send(ifindex, vlan, frame, 60)
+ *     -> hsai_pkt_tx(gport, vlan, BYPASS) -> vpp_sdk_packet_tx -> PUNT_L2 直出。
+ * VLAN：三层口/SVI 为 untagged（vlan=0）；帧固定补 pad 到 60 字节以太帧最小长。
+ */
+static int zebra_arp_send_frame(struct interface *ifp, const uint8_t *dst,
+				const uint8_t *src, uint16_t op,
+				struct in_addr spa, struct in_addr tpa,
+				const uint8_t *tha)
+{
+	uint8_t frame[60] = {};
+	struct arphdr *ar;
+	uint8_t *p;
+	int ret;
+
+	if (!ifp || !dst || !src)
+		return -1;
+
+	memcpy(frame, dst, 6);
+	memcpy(frame + 6, src, 6);
+	frame[12] = ETH_P_ARP >> 8;
+	frame[13] = ETH_P_ARP & 0xff;
+	ar = (struct arphdr *)(frame + ETH_HLEN);
+	ar->ar_hrd = htons(ARPHRD_ETHER);
+	ar->ar_pro = htons(ETH_P_IP);
+	ar->ar_hln = 6;
+	ar->ar_pln = 4;
+	ar->ar_op = htons(op);
+	p = (uint8_t *)(ar + 1);
+	memcpy(p, src, 6);
+	memcpy(p + 6, &spa, 4);
+	if (tha)
+		memcpy(p + 10, tha, 6);
+	else
+		memset(p + 10, 0, 6);
+	memcpy(p + 16, &tpa, 4);
+
+#if ZEBRA_ARP_VPP_ONLY
+	ret = hsl_packet_send(ifp->ifindex, 0, frame, sizeof(frame));
+	if (ret != HSL_OK)
+		zlog_warn("ARP: hsl_packet_send %s on %s failed: %d",
+			  op == ARPOP_REPLY ? "reply" : "request", ifp->name,
+			  ret);
+	else
+		zlog_debug("ARP: sent %s on %s via HSL (%zu bytes)",
+			   op == ARPOP_REPLY ? "reply" : "request", ifp->name,
+			   sizeof(frame));
+	return ret == HSL_OK ? (int)sizeof(frame) : -1;
+#else
+	{
+		int fd = zebra_arp_raw_socket(ifp);
+
+		if (fd < 0)
+			return -1;
+		{
+			extern struct zebra_privs_t zserv_privs;
+
+			frr_with_privs(&zserv_privs) {
+				ret = send(fd, frame, sizeof(frame), 0);
+			}
+		}
+		close(fd);
+		if (ret < 0)
+			zlog_warn("ARP: send %s on %s failed: %s",
+				  op == ARPOP_REPLY ? "reply" : "request",
+				  ifp->name, strerror(errno));
+		else
+			zlog_debug("ARP: sent %s on %s (%d bytes)",
+				   op == ARPOP_REPLY ? "reply" : "request",
+				   ifp->name, ret);
+		return ret;
+	}
+#endif
+}
+
+#if !ZEBRA_ARP_VPP_ONLY
 static int zebra_arp_raw_socket(struct interface *ifp)
 {
 	extern struct zebra_privs_t zserv_privs;
@@ -395,69 +589,16 @@ static int zebra_arp_raw_socket(struct interface *ifp)
 	}
 	return fd;
 }
-
-static int zebra_arp_send_frame(struct interface *ifp, int fd,
-				const uint8_t *dst, const uint8_t *src,
-				uint16_t op, struct in_addr spa,
-				struct in_addr tpa, const uint8_t *tha)
-{
-	uint8_t frame[ETH_HLEN + sizeof(struct arphdr) + 20] = {};
-	struct arphdr *ar;
-	uint8_t *p;
-	int ret;
-
-	memcpy(frame, dst, 6);
-	memcpy(frame + 6, src, 6);
-	frame[12] = ETH_P_ARP >> 8;
-	frame[13] = ETH_P_ARP & 0xff;
-	ar = (struct arphdr *)(frame + ETH_HLEN);
-	ar->ar_hrd = htons(ARPHRD_ETHER);
-	ar->ar_pro = htons(ETH_P_IP);
-	ar->ar_hln = 6;
-	ar->ar_pln = 4;
-	ar->ar_op = htons(op);
-	p = (uint8_t *)(ar + 1);
-	memcpy(p, src, 6);
-	memcpy(p + 6, &spa, 4);
-	if (tha)
-		memcpy(p + 10, tha, 6);
-	else
-		memset(p + 10, 0, 6);
-	memcpy(p + 16, &tpa, 4);
-
-	{
-		extern struct zebra_privs_t zserv_privs;
-
-		frr_with_privs(&zserv_privs) {
-			ret = send(fd, frame, sizeof(frame), 0);
-		}
-	}
-	if (ret < 0)
-		zlog_warn("ARP: send %s on %s failed: %s",
-			  op == ARPOP_REPLY ? "reply" : "request", ifp->name,
-			  strerror(errno));
-	else
-		zlog_debug("ARP: sent %s on %s (%d bytes)",
-			   op == ARPOP_REPLY ? "reply" : "request", ifp->name,
-			   ret);
-	return ret;
-}
+#endif
 
 static void zebra_arp_build_gratuitous(struct interface *ifp,
 				       struct in_addr ip, uint8_t mac[6])
 {
 	uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-	int fd = zebra_arp_raw_socket(ifp);
 
-	if (fd < 0) {
-		zlog_warn("ARP: cannot open raw socket on %s: %s", ifp->name,
-			  strerror(errno));
-		return;
-	}
-	/* Gratuitous ARP request and reply. */
-	(void)zebra_arp_send_frame(ifp, fd, bcast, mac, ARPOP_REQUEST, ip, ip, NULL);
-	(void)zebra_arp_send_frame(ifp, fd, bcast, mac, ARPOP_REPLY, ip, ip, NULL);
-	close(fd);
+	/* Gratuitous ARP request and reply（统一经 zebra_arp_send_frame 发出）。 */
+	(void)zebra_arp_send_frame(ifp, bcast, mac, ARPOP_REQUEST, ip, ip, NULL);
+	(void)zebra_arp_send_frame(ifp, bcast, mac, ARPOP_REPLY, ip, ip, NULL);
 
 	zlog_info("ARP: gratuitous ARP sent on %s for %s", ifp->name,
 		  inet_ntoa(ip));
@@ -508,6 +649,7 @@ static void zebra_arp_gratuitous_ifp(struct interface *ifp)
  * proxy ARP itself and works even when /proc/sys is read-only.
  * ------------------------------------------------------------------------- */
 
+#if !ZEBRA_ARP_VPP_ONLY
 static int zebra_arp_proxy_fd = -1;
 static struct event *zebra_arp_proxy_read_ev;
 
@@ -539,6 +681,7 @@ static int zebra_arp_global_socket(void)
 	}
 	return fd;
 }
+#endif
 
 static bool zebra_arp_addr_on_link(struct vrf *vrf, struct in_addr ip)
 {
@@ -560,6 +703,7 @@ static bool zebra_arp_addr_on_link(struct vrf *vrf, struct in_addr ip)
 	return false;
 }
 
+#if !ZEBRA_ARP_VPP_ONLY
 static void zebra_arp_proxy_read(struct event *event)
 {
 	uint8_t buf[256];
@@ -629,16 +773,8 @@ static void zebra_arp_proxy_read(struct event *event)
 		if (zebra_arp_mac(ifp, mac) < 0)
 			continue;
 
-		{
-			int sfd = zebra_arp_raw_socket(ifp);
-
-			if (sfd >= 0) {
-				(void)zebra_arp_send_frame(ifp, sfd, sha, mac,
-							   ARPOP_REPLY, tpa,
-							   spa, sha);
-				close(sfd);
-			}
-		}
+		(void)zebra_arp_send_frame(ifp, sha, mac, ARPOP_REPLY, tpa, spa,
+					   sha);
 		zlog_debug("ARP: proxy reply on %s: %pI4 is-at %02x:%02x:%02x:%02x:%02x:%02x",
 			   ifp->name, &tpa, mac[0], mac[1], mac[2], mac[3],
 			   mac[4], mac[5]);
@@ -647,39 +783,55 @@ static void zebra_arp_proxy_read(struct event *event)
 		event_add_read(zrouter.master, zebra_arp_proxy_read, NULL,
 			       zebra_arp_proxy_fd, &zebra_arp_proxy_read_ev);
 }
+#endif /* !ZEBRA_ARP_VPP_ONLY */
 
 int zebra_arp_proxy_set(struct interface *ifp, bool enable)
 {
 	struct zebra_arp_if *ai;
-	struct zebra_arp_if *a;
-	bool any = false;
 
 	if (!ifp)
 		return -1;
 	ai = zebra_arp_if_get(ifp);
 	ai->proxy = enable;
 
-	if (enable) {
-		if (zebra_arp_proxy_fd < 0) {
-			zebra_arp_proxy_fd = zebra_arp_global_socket();
+#if !ZEBRA_ARP_VPP_ONLY
+	{
+		struct zebra_arp_if *a;
+		bool any = false;
+
+		if (enable) {
 			if (zebra_arp_proxy_fd < 0) {
-				ai->proxy = false;
-				return -1;
+				zebra_arp_proxy_fd =
+					zebra_arp_global_socket();
+				if (zebra_arp_proxy_fd < 0) {
+					ai->proxy = false;
+					return -1;
+				}
+				event_add_read(zrouter.master,
+					       zebra_arp_proxy_read, NULL,
+					       zebra_arp_proxy_fd,
+					       &zebra_arp_proxy_read_ev);
 			}
-			event_add_read(zrouter.master, zebra_arp_proxy_read,
-				       NULL, zebra_arp_proxy_fd,
-				       &zebra_arp_proxy_read_ev);
-		}
-	} else {
-		for (a = zebra_arp_ifs; a; a = a->next)
-			if (a->proxy)
-				any = true;
-		if (!any && zebra_arp_proxy_fd >= 0) {
-			event_cancel(&zebra_arp_proxy_read_ev);
-			close(zebra_arp_proxy_fd);
-			zebra_arp_proxy_fd = -1;
+		} else {
+			for (a = zebra_arp_ifs; a; a = a->next)
+				if (a->proxy)
+					any = true;
+			if (!any && zebra_arp_proxy_fd >= 0) {
+				event_cancel(&zebra_arp_proxy_read_ev);
+				close(zebra_arp_proxy_fd);
+				zebra_arp_proxy_fd = -1;
+			}
 		}
 	}
+#endif
+
+#if ZEBRA_ARP_VPP_ONLY
+	/*
+	 * VPP 模式：proxy 应答在 zebra_arp_rx_frame -> zebra_arp_handle_request
+	 * 内完成（ARP 上送至 zebra_arp，不依赖内核 socket）。
+	 */
+	(void)enable;
+#endif
 
 	zlog_info("ARP: proxy ARP %s on %s", enable ? "enabled" : "disabled",
 		  ifp->name);
@@ -695,7 +847,6 @@ int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
 {
 	char ipbuf[INET_ADDRSTRLEN], macbuf[18];
 	struct zebra_arp_static *st, **prev;
-	int ret;
 
 	if (!ifp || !mac)
 		return -1;
@@ -703,12 +854,22 @@ int zebra_arp_static_add(struct interface *ifp, struct in_addr ip,
 	snprintf(macbuf, sizeof(macbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 mac->octet[0], mac->octet[1], mac->octet[2], mac->octet[3],
 		 mac->octet[4], mac->octet[5]);
-	ret = add ? zebra_arp_hal_neigh_add(ifp->name, ipbuf, macbuf)
-		  : zebra_arp_hal_neigh_del(ifp->name, ipbuf);
-	if (ret != 0)
-		zlog_warn("ARP: kernel static ARP HAL failed for %s on %s "
-			  "(continuing with switch HOST)",
-			  ipbuf, ifp->name);
+#if ZEBRA_ARP_VPP_ONLY
+	/* VPP 模式：屏蔽内核 "ip neigh" 下发，静态 ARP 直接进 zebra 邻居/HOST。 */
+	(void)ipbuf;
+	(void)macbuf;
+#else
+	{
+		int ret = add ? zebra_arp_hal_neigh_add(ifp->name, ipbuf,
+							macbuf)
+			      : zebra_arp_hal_neigh_del(ifp->name, ipbuf);
+
+		if (ret != 0)
+			zlog_warn("ARP: kernel static ARP HAL failed for %s "
+				  "on %s (continuing with switch HOST)",
+				  ipbuf, ifp->name);
+	}
+#endif
 
 	/*
 	 * On switch SVIs there may be no kernel netdev to program.  Feed the
@@ -808,8 +969,10 @@ static void zebra_arp_acd_free(struct zebra_arp_acd *a)
 		event_cancel(&a->read_event);
 	if (a->timer)
 		event_cancel(&a->timer);
+#if !ZEBRA_ARP_VPP_ONLY
 	if (a->fd >= 0)
 		close(a->fd);
+#endif
 	prev = &zebra_arp_acds;
 	while (*prev) {
 		if (*prev == a) {
@@ -825,12 +988,14 @@ static void zebra_arp_acd_announce(struct zebra_arp_acd *a)
 {
 	uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
-	(void)zebra_arp_send_frame(
-		if_lookup_by_index(a->ifindex, VRF_DEFAULT), a->fd, bcast,
-		a->mac, ARPOP_REQUEST, a->ip, a->ip, NULL);
-	(void)zebra_arp_send_frame(
-		if_lookup_by_index(a->ifindex, VRF_DEFAULT), a->fd, bcast,
-		a->mac, ARPOP_REPLY, a->ip, a->ip, NULL);
+	struct interface *ifp = if_lookup_by_index(a->ifindex, VRF_DEFAULT);
+
+	if (!ifp)
+		return;
+	(void)zebra_arp_send_frame(ifp, bcast, a->mac, ARPOP_REQUEST, a->ip,
+				   a->ip, NULL);
+	(void)zebra_arp_send_frame(ifp, bcast, a->mac, ARPOP_REPLY, a->ip,
+				   a->ip, NULL);
 }
 
 static void zebra_arp_acd_conflict(struct zebra_arp_acd *a,
@@ -847,6 +1012,7 @@ static void zebra_arp_acd_conflict(struct zebra_arp_acd *a,
 	zebra_arp_acd_announce(a);
 }
 
+#if !ZEBRA_ARP_VPP_ONLY
 static void zebra_arp_acd_read(struct event *event)
 {
 	struct zebra_arp_acd *a = EVENT_ARG(event);
@@ -900,6 +1066,8 @@ static void zebra_arp_acd_read(struct event *event)
 			       &a->read_event);
 }
 
+#endif /* !ZEBRA_ARP_VPP_ONLY */
+
 static void zebra_arp_acd_timer(struct event *event)
 {
 	struct zebra_arp_acd *a = EVENT_ARG(event);
@@ -913,8 +1081,9 @@ static void zebra_arp_acd_timer(struct event *event)
 		if (a->probes < 3) {
 			struct in_addr spa = {0};
 
-			(void)zebra_arp_send_frame(ifp, a->fd, bcast, a->mac,
-						   ARPOP_REQUEST, spa, a->ip, NULL);
+			(void)zebra_arp_send_frame(ifp, bcast, a->mac,
+						   ARPOP_REQUEST, spa, a->ip,
+						   NULL);
 			a->probes++;
 			event_add_timer_msec(zrouter.master,
 					     zebra_arp_acd_timer, a, 1000,
@@ -946,16 +1115,26 @@ int zebra_arp_acd_start(struct interface *ifp, struct in_addr ip)
 	snprintf(a->name, sizeof(a->name), "%s", ifp->name);
 	a->ip = ip;
 	memcpy(a->mac, mac, 6);
+#if ZEBRA_ARP_VPP_ONLY
+	/*
+	 * VPP 模式：不开内核 AF_PACKET socket；冲突检测在 zebra_arp_rx_frame
+	 * -> zebra_arp_acd_rx_check() 中完成（ARP 经 HSL/HSAI/VPP 上送）。
+	 */
+	a->fd = -1;
+#else
 	a->fd = zebra_arp_raw_socket(ifp);
 	if (a->fd < 0) {
 		XFREE(MTYPE_ZEBRA_ARP_ACD, a);
 		return -1;
 	}
+#endif
 	a->state = ZEBRA_ARP_ACD_PROBING;
 	a->next = zebra_arp_acds;
 	zebra_arp_acds = a;
+#if !ZEBRA_ARP_VPP_ONLY
 	event_add_read(zrouter.master, zebra_arp_acd_read, a, a->fd,
 		       &a->read_event);
+#endif
 	event_add_timer_msec(zrouter.master, zebra_arp_acd_timer, a, 1000,
 			     &a->timer);
 	zlog_info("ARP ACD: probing %s on %s", inet_ntoa(ip), ifp->name);
@@ -1228,11 +1407,13 @@ void zebra_arp_terminate(void)
 	struct zebra_arp_static *st, *stnext;
 
 	zebra_arp_acd_stop(NULL);
+#if !ZEBRA_ARP_VPP_ONLY
 	if (zebra_arp_proxy_fd >= 0) {
 		event_cancel(&zebra_arp_proxy_read_ev);
 		close(zebra_arp_proxy_fd);
 		zebra_arp_proxy_fd = -1;
 	}
+#endif
 	RB_FOREACH_SAFE(e, zebra_arp_rb, &zebra_arp_head, next) {
 		RB_REMOVE(zebra_arp_rb, &zebra_arp_head, e);
 		XFREE(MTYPE_ZEBRA_ARP_ENT, e);

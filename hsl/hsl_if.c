@@ -4,6 +4,7 @@
  */
 
 #include "hsl_if.h"
+#include "hsl_packet.h"
 
 #include <errno.h>
 
@@ -118,6 +119,22 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 		"IF map add type=%s ifindex=%u gport=%u vlan=%u l3if=%u name=%s",
 		hsl_if_type_str(type), ifindex, gport, vlan, l3if_id,
 		e->name[0] ? e->name : "-");
+
+	/*
+	 * HSL 端口注册到 packet 对象层（per-port reason 规则、per-port class
+	 * 规则都挂在 hsl_packet_port 上；此前只在测试里手动调用，zebra 不调，
+	 * 导致端口未注册、per-port 规则无法生效）。
+	 * 端口类型由后续 hsl_vlan_port_apply / hsl_if_svi_* 触发角色更新下发；
+	 * 这里先注册端口（默认未配置 per-port reason，继承全局）。
+	 */
+	if (type == HSL_IF_TYPE_PORT) {
+		(void)hsl_packet_port_add(ifindex, gport, e->name);
+	} else {
+		/* SVI（BVI）：注册端口并按 SVI 角色下发 ARP=EXCEPTION。 */
+		(void)hsl_packet_port_add(ifindex, gport, e->name);
+		(void)hsl_packet_port_role_update(
+			ifindex, HSL_PACKET_PORT_ROLE_SVI, vlan);
+	}
 	return HSL_OK;
 }
 
@@ -131,6 +148,8 @@ int hsl_if_map_del(uint32_t ifindex)
 	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
 		"IF map del ifindex=%u gport=%u vlan=%u", ifindex, e->gport,
 		e->vlan);
+	/* 同步删除 packet 端口（per-port 规则随端口删除）。 */
+	(void)hsl_packet_port_del(ifindex);
 	if_free(e);
 	return HSL_OK;
 }
@@ -261,6 +280,7 @@ int hsl_if_svi_delete(uint16_t vlan)
 	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
 		"SVI delete vlan=%u ifindex=%u gport=%u", vlan, e->ifindex,
 		e->gport);
+	(void)hsl_packet_port_del(e->ifindex);
 	if_free(e);
 	return HSL_OK;
 }

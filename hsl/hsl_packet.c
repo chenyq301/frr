@@ -9,6 +9,13 @@
 #include <string.h>
 #include <time.h>
 
+/*
+ * HSAI packet 边界（发包直连 hsai_pkt_tx，不再走 hsl_sdk_ctc_pkt_tx）。
+ * hsai_pkt.h 内含 hsai.h；hsl_packet.c 在 VPP 构建下定义 HSL_USE_VPP_SDK。
+ */
+#include "hsai/hsai.h"
+#include "hsai/hsai_pkt.h"
+
 static struct hsl_packet_port pkt_ports[HSL_PACKET_MAX_PORTS];
 static struct hsl_packet_class_cfg pkt_classes[HSL_PKT_CLASS_MAX];
 static struct {
@@ -86,6 +93,14 @@ static uint8_t hsl_cls_to_sdk(uint8_t cls)
 	}
 }
 
+/* HSL class（1 基）-> reason（0 基；OTHER 也按类映射到 6）。 */
+static uint16_t hsl_cls_to_reason(uint8_t cls)
+{
+	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
+		return HSL_PKT_REASON_OTHER;
+	return (uint16_t)(cls - 1);
+}
+
 static void hsl_packet_sdk_rx(const struct hsl_sdk_pkt_meta *meta,
 			      const uint8_t *data, size_t len, void *cookie)
 {
@@ -123,12 +138,16 @@ const char *hsl_packet_action_str(uint8_t action)
 	switch (action) {
 	case HSL_PKT_ACTION_FWD:
 		return "fwd";
-	case HSL_PKT_ACTION_REDIRECT:
-		return "redirect";
+	case HSL_PKT_ACTION_DISCARD:
+		return "drop";
 	case HSL_PKT_ACTION_COPY:
 		return "copy";
-	case HSL_PKT_ACTION_DISCARD:
-		return "discard";
+	case HSL_PKT_ACTION_REDIRECT:
+		return "redirect";
+	case HSL_PKT_ACTION_EXCEPTION:
+		return "exception";
+	case HSL_PKT_ACTION_FORWARD_TO_CPU:
+		return "forward-to-cpu";
 	default:
 		return "unknown";
 	}
@@ -148,6 +167,9 @@ static struct hsl_packet_port *pkt_port_alloc(void)
 		if (!pkt_ports[i].used) {
 			memset(&pkt_ports[i], 0, sizeof(pkt_ports[i]));
 			pkt_ports[i].used = true;
+			memset(pkt_ports[i].reason_action,
+			       HSL_PACKET_REASON_UNSET,
+			       sizeof(pkt_ports[i].reason_action));
 			return &pkt_ports[i];
 		}
 	}
@@ -169,6 +191,26 @@ static void pkt_port_apply_all(struct hsl_packet_port *port)
 		(void)hsl_sdk_ctc_pkt_port_action_set(
 			port->port_index, sdk_cls, port->action[cls]);
 	}
+	/* per-port reason 规则（显式配置的）一并下发。 */
+	for (uint16_t r = 0; r < HSL_PACKET_REASON_MAX; r++) {
+		uint8_t a = port->reason_action[r];
+
+		if (a == HSL_PACKET_REASON_UNSET)
+			continue;
+		(void)hsl_sdk_ctc_pkt_port_reason_set(port->port_index, r,
+						      a);
+	}
+}
+
+/* hsl_if_walk 回调：hsl_packet_init 之后把已注册接口同步到 packet 端口。 */
+static void pkt_port_if_walk_cb(const struct hsl_if_entry *entry, void *arg)
+{
+	(void)arg;
+	if (!entry)
+		return;
+	if (!hsl_packet_port_lookup(entry->ifindex))
+		(void)hsl_packet_port_add(entry->ifindex, entry->gport,
+					  entry->name);
 }
 
 void hsl_packet_init(void)
@@ -177,7 +219,22 @@ void hsl_packet_init(void)
 	if (pkt_inited)
 		return;
 
-	memset(pkt_ports, 0, sizeof(pkt_ports));
+	/*
+	 * 端口可能已在 hsl_if_map_add（zebra_hal_lib_init 加载 port-mapping /
+	 * SVI）时提前注册：保留这些端口（不清空），只清 consumer/stats；
+	 * 若没有任何预注册端口，再整体清零 pkt_ports 保证干净状态。
+	 */
+	{
+		bool any_port = false;
+
+		for (size_t i = 0; i < HSL_PACKET_MAX_PORTS; i++)
+			if (pkt_ports[i].used) {
+				any_port = true;
+				break;
+			}
+		if (!any_port)
+			memset(pkt_ports, 0, sizeof(pkt_ports));
+	}
 	memset(pkt_consumers, 0, sizeof(pkt_consumers));
 	memset(&pkt_stats, 0, sizeof(pkt_stats));
 
@@ -188,16 +245,24 @@ void hsl_packet_init(void)
 
 	/* The packet broker's first three protocol classes are the ones
 	 * required by the switch control plane today. */
+	/*
+	 * 默认策略（用户确认：反向默认 —— 全局 ARP=FWD 不上送；协议报文
+	 * 为 EXCEPTION（协议/异常上 CPU，reason_id 与原协议一致 0..5）；
+	 * 三层口/SVI 的 ARP=EXCEPTION 由端口类型变化时 hsl_packet_port_role_update
+	 * 逐口下发）。
+	 */
 	pkt_classes[HSL_PKT_CLASS_BPDU].enabled = true;
-	pkt_classes[HSL_PKT_CLASS_BPDU].action = HSL_PKT_ACTION_REDIRECT;
+	pkt_classes[HSL_PKT_CLASS_BPDU].action = HSL_PKT_ACTION_EXCEPTION;
 	pkt_classes[HSL_PKT_CLASS_LACP].enabled = true;
-	pkt_classes[HSL_PKT_CLASS_LACP].action = HSL_PKT_ACTION_REDIRECT;
+	pkt_classes[HSL_PKT_CLASS_LACP].action = HSL_PKT_ACTION_EXCEPTION;
 	pkt_classes[HSL_PKT_CLASS_EAPOL].enabled = true;
-	pkt_classes[HSL_PKT_CLASS_EAPOL].action = HSL_PKT_ACTION_REDIRECT;
+	pkt_classes[HSL_PKT_CLASS_EAPOL].action = HSL_PKT_ACTION_EXCEPTION;
 	pkt_classes[HSL_PKT_CLASS_LLDP].enabled = true;
-	pkt_classes[HSL_PKT_CLASS_LLDP].action = HSL_PKT_ACTION_REDIRECT;
+	pkt_classes[HSL_PKT_CLASS_LLDP].action = HSL_PKT_ACTION_EXCEPTION;
+	pkt_classes[HSL_PKT_CLASS_PTP].enabled = true;
+	pkt_classes[HSL_PKT_CLASS_PTP].action = HSL_PKT_ACTION_EXCEPTION;
 	pkt_classes[HSL_PKT_CLASS_ARP].enabled = true;
-	pkt_classes[HSL_PKT_CLASS_ARP].action = HSL_PKT_ACTION_COPY;
+	pkt_classes[HSL_PKT_CLASS_ARP].action = HSL_PKT_ACTION_FWD;
 
 	pkt_inited = true;
 	(void)hsl_sdk_ctc_pkt_init();
@@ -210,6 +275,27 @@ void hsl_packet_init(void)
 		(void)hsl_sdk_ctc_pkt_class_set(hsl_cls_to_sdk(cls), true,
 						pkt_classes[cls].action);
 	}
+
+	/*
+	 * 预注册端口（hsl_if_map_add 早于 packet init 时）：按当前 class 默认
+	 * 重新下发端口 class 动作（per-port reason 规则保持不动），并把
+	 * hsl_if 中尚未注册为 packet 端口的接口补注册（不触发角色规则，
+	 * 角色规则仍由 hsl_vlan_port_apply / hsl_if_svi_create 下发）。
+	 */
+	for (size_t i = 0; i < HSL_PACKET_MAX_PORTS; i++) {
+		if (!pkt_ports[i].used)
+			continue;
+		for (uint8_t cls = HSL_PKT_CLASS_BPDU;
+		     cls < HSL_PKT_CLASS_MAX; cls++) {
+			if (!pkt_classes[cls].enabled)
+				continue;
+			pkt_ports[i].action[cls] = pkt_classes[cls].action;
+			(void)hsl_sdk_ctc_pkt_port_action_set(
+				pkt_ports[i].port_index, hsl_cls_to_sdk(cls),
+				pkt_classes[cls].action);
+		}
+	}
+	hsl_if_walk(pkt_port_if_walk_cb, NULL);
 
 	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT, "packet init");
 }
@@ -278,7 +364,7 @@ int hsl_packet_class_set(uint8_t cls, bool enable, uint8_t action)
 	HSL_ENTER(HSL_DBG_PKT, "");
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
 		return HSL_ERR_INVAL;
-	if (action > HSL_PKT_ACTION_DISCARD)
+	if (action >= HSL_PKT_ACTION_MAX)
 		return HSL_ERR_INVAL;
 
 	pkt_classes[cls].enabled = enable;
@@ -329,7 +415,7 @@ int hsl_packet_port_action_set(uint32_t port_index, uint8_t cls,
 		return HSL_ERR_NOENT;
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
 		return HSL_ERR_INVAL;
-	if (action > HSL_PKT_ACTION_DISCARD)
+	if (action >= HSL_PKT_ACTION_MAX)
 		return HSL_ERR_INVAL;
 
 	port->action[cls] = action;
@@ -352,6 +438,131 @@ int hsl_packet_port_action_get(uint32_t port_index, uint8_t cls,
 	if (cls == HSL_PKT_CLASS_UNKNOWN || cls >= HSL_PKT_CLASS_MAX)
 		return HSL_ERR_INVAL;
 	*action = port->action[cls];
+	return HSL_OK;
+}
+
+/*
+ * per-port × reason 动作设置/清除/查询。
+ *
+ * reason 0..320；action 为 HSL_PKT_ACTION_*；action==FWD 表示清除该
+ * (port, reason) 规则（回退端口 class 规则/全局默认）。
+ */
+int hsl_packet_port_reason_set(uint32_t port_index, uint16_t reason,
+			       uint8_t action)
+{
+	HSL_ENTER(HSL_DBG_PKT, "");
+	struct hsl_packet_port *port = hsl_packet_port_lookup(port_index);
+
+	if (!port)
+		return HSL_ERR_NOENT;
+	if (reason >= HSL_PACKET_REASON_MAX || action >= HSL_PKT_ACTION_MAX)
+		return HSL_ERR_INVAL;
+
+	if (action == HSL_PKT_ACTION_FWD) {
+		port->reason_action[reason] = HSL_PACKET_REASON_UNSET;
+		(void)hsl_sdk_ctc_pkt_port_reason_del(port_index, reason);
+	} else {
+		port->reason_action[reason] = action;
+		(void)hsl_sdk_ctc_pkt_port_reason_set(port_index, reason,
+						      action);
+	}
+	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+		"packet port reason port=%u reason=%u action=%s", port_index,
+		reason, hsl_packet_action_str(action));
+	return HSL_OK;
+}
+
+int hsl_packet_port_reason_del(uint32_t port_index, uint16_t reason)
+{
+	return hsl_packet_port_reason_set(port_index, reason,
+					  HSL_PKT_ACTION_FWD);
+}
+
+int hsl_packet_port_reason_get(uint32_t port_index, uint16_t reason,
+			       uint8_t *action)
+{
+	struct hsl_packet_port *port = hsl_packet_port_lookup(port_index);
+
+	if (!port || !action)
+		return HSL_ERR_NOENT;
+	if (reason >= HSL_PACKET_REASON_MAX)
+		return HSL_ERR_INVAL;
+	if (port->reason_action[reason] == HSL_PACKET_REASON_UNSET)
+		return HSL_ERR_NOENT;
+	*action = port->reason_action[reason];
+	return HSL_OK;
+}
+
+/*
+ * 端口类型变化 -> HSL 下发 per-port reason 规则（用户确认的规则表）：
+ *   L2（纯二层口）      ：ARP=FWD（不上送）；BPDU/LACP/EAPOL/LLDP/PTP=EXCEPTION；
+ *   L3（三层物理口）    ：ARP=EXCEPTION；L2 协议=FWD；
+ *   SVI（BVI）          ：ARP=EXCEPTION；
+ *   SVI_MEMBER（成员口）：ARP=EXCEPTION；L2 协议=EXCEPTION。
+ * 规则写入端口 reason 表并下发到 SDK/HSAI/VPP（l2_punt_itf_reason_set）。
+ */
+static void pkt_port_set_reason(struct hsl_packet_port *port, uint16_t reason,
+				uint8_t action)
+{
+	if (action == HSL_PKT_ACTION_FWD ||
+	    action == HSL_PACKET_REASON_UNSET) {
+		if (port->reason_action[reason] == HSL_PACKET_REASON_UNSET)
+			return;
+		port->reason_action[reason] = HSL_PACKET_REASON_UNSET;
+		(void)hsl_sdk_ctc_pkt_port_reason_del(port->port_index,
+						      reason);
+		return;
+	}
+	port->reason_action[reason] = action;
+	(void)hsl_sdk_ctc_pkt_port_reason_set(port->port_index, reason,
+					      action);
+}
+
+int hsl_packet_port_role_update(uint32_t port_index, uint8_t role,
+				uint16_t svi_vlan)
+{
+	HSL_ENTER(HSL_DBG_PKT, "ifindex=%u role=%u vlan=%u", port_index, role,
+		  svi_vlan);
+	struct hsl_packet_port *port = hsl_packet_port_lookup(port_index);
+	uint8_t l2_action;
+	uint8_t arp_action;
+
+	if (!port)
+		return HSL_ERR_NOENT;
+
+	switch (role) {
+	case HSL_PACKET_PORT_ROLE_L2:
+		l2_action = HSL_PKT_ACTION_EXCEPTION;
+		arp_action = HSL_PKT_ACTION_FWD;
+		break;
+	case HSL_PACKET_PORT_ROLE_L3:
+		l2_action = HSL_PKT_ACTION_FWD;
+		arp_action = HSL_PKT_ACTION_EXCEPTION;
+		break;
+	case HSL_PACKET_PORT_ROLE_SVI:
+		l2_action = HSL_PKT_ACTION_FWD;
+		arp_action = HSL_PKT_ACTION_EXCEPTION;
+		break;
+	case HSL_PACKET_PORT_ROLE_SVI_MEMBER:
+		l2_action = HSL_PKT_ACTION_EXCEPTION;
+		arp_action = HSL_PKT_ACTION_EXCEPTION;
+		break;
+	default:
+		return HSL_ERR_INVAL;
+	}
+
+	port->role = role;
+	port->svi_vlan = (role == HSL_PACKET_PORT_ROLE_SVI) ? svi_vlan : 0;
+
+	/* L2 协议 reason 0..4（bpdu..ptp）；ARP=5（HSL_PKT_REASON_*，0 基）。 */
+	for (uint16_t r = HSL_PKT_REASON_BPDU; r <= HSL_PKT_REASON_PTP; r++)
+		pkt_port_set_reason(port, r, l2_action);
+	pkt_port_set_reason(port, HSL_PKT_REASON_ARP, arp_action);
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+		"packet port role port=%u role=%u arp=%s l2=%s", port_index,
+		role, hsl_packet_action_str(arp_action),
+		hsl_packet_action_str(l2_action));
 	return HSL_OK;
 }
 
@@ -510,6 +721,7 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 	struct hsl_packet_port fallback;
 	struct hsl_pkt_meta meta;
 	uint8_t cls;
+	uint8_t action;
 	uint8_t dst[6], src[6];
 	size_t l2_off = 0;
 	uint16_t ethertype = 0;
@@ -561,17 +773,32 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 		fallback.enabled = true;
 		fallback.port_index = port_index;
 		fallback.gport = port_index;
+		memset(fallback.reason_action, HSL_PACKET_REASON_UNSET,
+		       sizeof(fallback.reason_action));
 		for (uint8_t c = 0; c < HSL_PKT_CLASS_MAX; c++)
 			fallback.action[c] = pkt_classes[c].action;
 		port = &fallback;
 	}
 
+	/*
+	 * 生效动作：端口 reason 规则 > 端口 class 规则 > 全局 class 默认。
+	 * 上送 reason 目前为 cls（0..6；自定义 reason 的 desc 携带见 08 R4）。
+	 */
+	action = port->action[cls];
+	{
+		uint16_t rsn = hsl_cls_to_reason(cls);
+
+		if (rsn < HSL_PACKET_REASON_MAX &&
+		    port->reason_action[rsn] != HSL_PACKET_REASON_UNSET)
+			action = port->reason_action[rsn];
+	}
+
 	if (!pkt_classes[cls].enabled || !port->enabled ||
-	    port->action[cls] == HSL_PKT_ACTION_DISCARD) {
+	    action == HSL_PKT_ACTION_DISCARD) {
 		HSL_LOG(HSL_DBG_PKT | HSL_DBG_ERROR,
 			"packet RX drop class=%s enabled=%d port_enabled=%d action=%s",
 			hsl_packet_class_str(cls), pkt_classes[cls].enabled,
-			port->enabled, hsl_packet_action_str(port->action[cls]));
+			port->enabled, hsl_packet_action_str(action));
 		pkt_stats.drop_disabled++;
 		return;
 	}
@@ -606,6 +833,53 @@ void hsl_packet_rx(uint32_t port_index, const uint8_t *data, size_t len,
 	cb(&meta, data, len, cookie);
 }
 
+/*
+ * 非 VPP/非真实 HSAI 构建（host 单元测试）没有 hsai 后端实现：
+ * 提供 hsai_pkt_tx 弱桩，避免 hsl_packet.c 直连 hsai_pkt_tx 后单元测试
+ * 链接失败；真实构建（HSL_USE_VPP_SDK / HSL_USE_REAL_HSAI）由 hsai 提供。
+ */
+#if !defined(HSL_USE_VPP_SDK) && !defined(HSL_USE_REAL_HSAI)
+__attribute__((weak)) int hsai_pkt_tx(uint32_t gport, uint16_t vlan,
+				       uint32_t flags, const void *data,
+				       size_t len)
+{
+	(void)gport;
+	(void)vlan;
+	(void)flags;
+	(void)data;
+	(void)len;
+	return HSAI_STATUS_NOTSUP;
+}
+#endif
+
+/* hsl_packet_send 用的 HSAI 返回值映射（HSAI_STATUS_* -> HSL_ERR_*）。 */
+static int pkt_hsai_rc_to_hsl(int rc)
+{
+	switch (rc) {
+	case HSAI_STATUS_OK:
+		return HSL_OK;
+	case HSAI_STATUS_INVALID:
+		return HSL_ERR_INVAL;
+	case HSAI_STATUS_EXIST:
+		return HSL_ERR_EXIST;
+	case HSAI_STATUS_NOT_EXIST:
+		return HSL_ERR_NOENT;
+	case HSAI_STATUS_NOTSUP:
+		return HSL_ERR_NOTSUP;
+	default:
+		return HSL_ERR_SDK;
+	}
+}
+
+/*
+ * 发送一个完整以太帧。
+ *
+ * 路径（用户确认）：
+ *   - Linux 后端：pkt_tx_fn（AF_PACKET），仅 Linux/host 模式注册；
+ *   - 否则（VPP 模式）：直接 hsai_pkt_tx(gport, vlan, BYPASS, ...)
+ *       -> 后端 VPP -> vpp_sdk_packet_tx；不再经过 hsl_sdk_ctc_pkt_tx。
+ *   gport 由 hsl_if_gport_by_ifindex(port_index) 解析（找不到退回 port_index）。
+ */
 int hsl_packet_send(uint32_t port_index, uint16_t vlan, const void *data,
 		    size_t len)
 {
@@ -615,12 +889,16 @@ int hsl_packet_send(uint32_t port_index, uint16_t vlan, const void *data,
 	if (!data || !len)
 		return HSL_ERR_INVAL;
 
-	if (pkt_tx_fn)
+	if (pkt_tx_fn) {
 		ret = pkt_tx_fn(port_index, vlan, data, len);
-	else
-		ret = hsl_sdk_ctc_pkt_tx(port_index, vlan,
-					 HSL_SDK_PKT_TX_F_DIRECT_PORT, data,
-					 len);
+	} else {
+		uint32_t gport = 0;
+
+		if (hsl_if_gport_by_ifindex(port_index, &gport) != HSL_OK)
+			gport = port_index;
+		ret = pkt_hsai_rc_to_hsl(hsai_pkt_tx(
+			gport, vlan, HSAI_PKT_TX_F_BYPASS, data, len));
+	}
 	if (ret != HSL_OK) {
 		pkt_stats.drop_send++;
 		return ret;
@@ -665,9 +943,19 @@ void hsl_packet_dump(void)
 			(unsigned long long)pkt_stats.drop_no_consumer);
 
 	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT, "packet ports:");
-	for (size_t i = 0; i < HSL_PACKET_MAX_PORTS; i++)
-		if (pkt_ports[i].used)
-			HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
-				"  %s ifindex=%u gport=%u", pkt_ports[i].name,
-				pkt_ports[i].port_index, pkt_ports[i].gport);
+	for (size_t i = 0; i < HSL_PACKET_MAX_PORTS; i++) {
+		if (!pkt_ports[i].used)
+			continue;
+		HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+			"  %s ifindex=%u gport=%u role=%u", pkt_ports[i].name,
+			pkt_ports[i].port_index, pkt_ports[i].gport,
+			pkt_ports[i].role);
+		for (uint16_t r = 0; r < HSL_PACKET_REASON_MAX; r++)
+			if (pkt_ports[i].reason_action[r] !=
+			    HSL_PACKET_REASON_UNSET)
+				HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+					"    reason=%u action=%s", r,
+					hsl_packet_action_str(
+						pkt_ports[i].reason_action[r]));
+	}
 }

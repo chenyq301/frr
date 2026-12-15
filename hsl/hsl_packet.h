@@ -39,11 +39,48 @@ enum hsl_pkt_class {
 	HSL_PKT_CLASS_MAX
 };
 
+/*
+ * 报文处理动作（与 VPP l2_punt_action / vpp-sdk / hsai 数值一致）：
+ *   FWD=0、DISCARD=1（= VPP DROP）、COPY=2（COPY_TO_CPU）、REDIRECT=3、
+ *   EXCEPTION=4（协议/异常报文上 CPU，最高优先级，受限速）、
+ *   FORWARD_TO_CPU=5（普通上送 CPU，受限速）。
+ */
 enum hsl_pkt_action {
 	HSL_PKT_ACTION_FWD = 0,
-	HSL_PKT_ACTION_REDIRECT,
-	HSL_PKT_ACTION_COPY,
-	HSL_PKT_ACTION_DISCARD,
+	HSL_PKT_ACTION_DISCARD = 1,
+	HSL_PKT_ACTION_COPY = 2,
+	HSL_PKT_ACTION_REDIRECT = 3,
+	HSL_PKT_ACTION_EXCEPTION = 4,
+	HSL_PKT_ACTION_FORWARD_TO_CPU = 5,
+	HSL_PKT_ACTION_MAX = 6,
+};
+
+/* per-port × reason 表："未配置"标记（回退接口 class 规则/全局默认）。 */
+#define HSL_PACKET_REASON_UNSET 0xFF
+/* 合法 reason 最大值（0..320）：0..5 协议、6 other、65..320 自定义。 */
+#define HSL_PACKET_REASON_MAX 321
+#define HSL_PACKET_REASON_CUSTOM_BASE 65
+/*
+ * reason 编号（与 VPP l2_punt / vpp-sdk / hsai 一致，0 基）：
+ *   BPDU=0、LACP=1、EAPOL=2、LLDP=3、PTP=4、ARP=5、OTHER=6。
+ * 注意：HSL 的 hsl_pkt_class 是 1 基（UNKNOWN=0、BPDU=1..ARP=6），
+ * 两者相差 1；用 HSL_PKT_REASON_* 引用 reason，避免混淆。
+ */
+#define HSL_PKT_REASON_BPDU 0
+#define HSL_PKT_REASON_LACP 1
+#define HSL_PKT_REASON_EAPOL 2
+#define HSL_PKT_REASON_LLDP 3
+#define HSL_PKT_REASON_PTP 4
+#define HSL_PKT_REASON_ARP 5
+#define HSL_PKT_REASON_OTHER 6
+
+/* 端口类型（由 HSL 按端口角色变化下发 per-port reason 规则）。 */
+enum hsl_packet_port_role {
+	HSL_PACKET_PORT_ROLE_UNKNOWN = 0,
+	HSL_PACKET_PORT_ROLE_L2 = 1,		/* 纯二层口 */
+	HSL_PACKET_PORT_ROLE_L3 = 2,		/* 三层物理口 */
+	HSL_PACKET_PORT_ROLE_SVI = 3,		/* SVI（BVI） */
+	HSL_PACKET_PORT_ROLE_SVI_MEMBER = 4,	/* SVI 下的二层成员口 */
 };
 
 enum hsl_pkt_flags {
@@ -90,6 +127,11 @@ struct hsl_packet_port {
 	char name[HSL_IFNAME_LEN];
 	bool enabled;
 	uint8_t action[HSL_PKT_CLASS_MAX];
+	/* per-port × reason 动作表（HSL_PACKET_REASON_UNSET=未配置/继承）。 */
+	uint8_t reason_action[HSL_PACKET_REASON_MAX];
+	/* 端口角色（由 hsl_packet_port_role_update 维护）。 */
+	uint8_t role;
+	uint16_t svi_vlan;	/* 角色为 SVI 时的 VLAN（0=未知） */
 };
 
 struct hsl_packet_class_cfg {
@@ -113,6 +155,40 @@ int hsl_packet_port_action_set(uint32_t port_index, uint8_t cls,
 			       uint8_t action);
 int hsl_packet_port_action_get(uint32_t port_index, uint8_t cls,
 			       uint8_t *action);
+
+/*
+ * per-port × reason 动作（与 VPP l2-punt 的 l2_punt_itf_reason_set 对应）。
+ *
+ * @param port_index 端口（Linux ifindex / HSL port_index）；
+ * @param reason     reason 0..320（0..5 协议、6 other、65..320 自定义）；
+ * @param action     HSL_PKT_ACTION_*；HSL_PKT_ACTION_FWD 表示清除该规则
+ *                   （回退端口 class 规则/全局默认）。
+ *
+ * 查找优先级（上层 hsl_packet_rx 与 VPP 侧一致）：
+ *   端口 reason 规则 > 端口 class 规则 > 全局 class 默认。
+ */
+int hsl_packet_port_reason_set(uint32_t port_index, uint16_t reason,
+			       uint8_t action);
+int hsl_packet_port_reason_del(uint32_t port_index, uint16_t reason);
+/* 查询端口 reason 的显式动作；返回 HSL_ERR_NOENT 表示未配置（继承）。 */
+int hsl_packet_port_reason_get(uint32_t port_index, uint16_t reason,
+			       uint8_t *action);
+
+/*
+ * 端口类型变化 -> 由 HSL 下发 per-port reason 规则（用户确认：per-port
+ * 规则由 HSL 根据端口类型变化下发，zebra 不直接写规则）。
+ *
+ * 规则（用户确认）：
+ *   L2（纯二层口）      ：BPDU/LACP/EAPOL/LLDP/PTP = EXCEPTION（继承全局），
+ *                         ARP = FWD（不上送）；
+ *   L3（三层物理口）    ：ARP = EXCEPTION，L2 协议 = FWD；
+ *   SVI（BVI）          ：ARP = EXCEPTION；
+ *   SVI_MEMBER（成员口）：ARP = EXCEPTION，L2 协议 = EXCEPTION。
+ *
+ * 幂等：重复设置覆盖；端口不存在时返回 HSL_ERR_NOENT。
+ */
+int hsl_packet_port_role_update(uint32_t port_index, uint8_t role,
+				uint16_t svi_vlan);
 
 /* Consumer registration.  One consumer per class is the expected use. */
 int hsl_packet_consumer_register(uint8_t cls, hsl_pkt_rx_cb cb, void *cookie);

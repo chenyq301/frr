@@ -2589,12 +2589,17 @@ static uint8_t pkt_cls_to_hsai(uint8_t cls)
 static uint8_t pkt_action_to_hsai(uint8_t action)
 {
 	switch (action) {
-	case HSL_SDK_PKT_ACTION_REDIRECT:
-		return HSAI_PKT_ACTION_REDIRECT;
-	case HSL_SDK_PKT_ACTION_COPY:
-		return HSAI_PKT_ACTION_COPY;
 	case HSL_SDK_PKT_ACTION_DISCARD:
 		return HSAI_PKT_ACTION_DISCARD;
+	case HSL_SDK_PKT_ACTION_COPY:
+		return HSAI_PKT_ACTION_COPY;
+	case HSL_SDK_PKT_ACTION_REDIRECT:
+		return HSAI_PKT_ACTION_REDIRECT;
+	case HSL_SDK_PKT_ACTION_EXCEPTION:
+		return HSAI_PKT_ACTION_EXCEPTION;
+	case HSL_SDK_PKT_ACTION_FORWARD_TO_CPU:
+		return HSAI_PKT_ACTION_FORWARD_TO_CPU;
+	case HSL_SDK_PKT_ACTION_FWD:
 	default:
 		return HSAI_PKT_ACTION_FWD;
 	}
@@ -2944,48 +2949,36 @@ int hsl_sdk_ctc_pkt_port_action_set(uint32_t port_index, uint8_t cls,
 #endif
 }
 
-int hsl_sdk_ctc_pkt_tx(uint32_t port_index, uint16_t vlan, uint32_t flags,
-		       const void *data, size_t len)
+int hsl_sdk_ctc_pkt_port_reason_set(uint32_t port_index, uint16_t reason,
+				    uint8_t action)
 {
-	if (!data || !len)
-		return HSL_ERR_INVAL;
-
 	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
-		"packet TX port_index=%u vlan=%u flags=0x%x len=%zu",
-		port_index, vlan, flags, len);
+		"packet port reason set port_index=%u reason=%u action=%u",
+		port_index, reason, action);
 
 #ifdef HSL_USE_VPP_SDK
-	{
-		uint32_t hsai_flags = 0;
-
-		/*
-		 * flags 换算：HSL 的 DIRECT_PORT(直发出接口) -> HSAI_PKT_TX_F_BYPASS
-		 * （VPP 模式 A：PUNT_L2 直接到 interface-output）。
-		 * 其余标志位（INGRESS/MCAST/FROM_CPU）VPP 后端无对应语义，忽略。
-		 */
-		if (flags & HSL_SDK_PKT_TX_F_DIRECT_PORT)
-			hsai_flags |= HSAI_PKT_TX_F_BYPASS;
-		return pkt_map_hsai_rc(hsai_pkt_tx(
-			pkt_port_to_gport(port_index), vlan, hsai_flags, data,
-			len));
-	}
-#elif defined(HSL_USE_REAL_HSAI)
-	{
-		xnt_tl_packet_tx_t tx;
-
-		memset(&tx, 0, sizeof(tx));
-		tx.port_index = (uint8_t)port_index;
-		tx.vlan = vlan;
-		tx.len = len;
-		tx.pkt = (uint8_t *)data;
-		/* Extended flags; existing HSAI ignores tx.flags. */
-		tx.flags = flags;
-		if (xnt_tl_packet_tx(&tx) < 0)
-			return HSL_ERR_SDK;
-	}
-	return HSL_OK;
+	/* VPP 后端：per-port × reason -> hsai_pkt_port_reason_set()
+	 *   -> vpp_sdk_packet_port_reason_set(sw_if_index, reason, action)；
+	 *   action==FWD 表示清除该 (port, reason) 规则。 */
+	return pkt_map_hsai_rc(hsai_pkt_port_reason_set(
+		pkt_port_to_gport(port_index), reason,
+		pkt_action_to_hsai(action)));
 #else
-	return hsai_done("xnt_tl_packet_tx", 0);
+	return HSL_ERR_NOTSUP;
+#endif
+}
+
+int hsl_sdk_ctc_pkt_port_reason_del(uint32_t port_index, uint16_t reason)
+{
+	HSL_HSAI_LOG(HSL_DBG_API | HSL_DBG_SDK | HSL_DBG_PKT,
+		"packet port reason del port_index=%u reason=%u", port_index,
+		reason);
+
+#ifdef HSL_USE_VPP_SDK
+	return pkt_map_hsai_rc(hsai_pkt_port_reason_del(
+		pkt_port_to_gport(port_index), reason));
+#else
+	return HSL_ERR_NOTSUP;
 #endif
 }
 

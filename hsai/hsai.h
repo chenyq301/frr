@@ -157,6 +157,9 @@ bool hsai_pkt_supported(void);
 int hsai_pkt_init(hsai_pkt_rx_cb cb, void *cookie);
 int hsai_pkt_global_class_set(uint8_t cls, bool enable, uint8_t action);
 int hsai_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action);
+/* per-port × reason 动作（reason 0..320；action 见 hsai_pkt.h；FWD=清除） */
+int hsai_pkt_port_reason_set(uint32_t gport, uint16_t reason, uint8_t action);
+int hsai_pkt_port_reason_del(uint32_t gport, uint16_t reason);
 int hsai_pkt_class_dst_add(uint8_t cls, const uint8_t dst_mac[6],
 			   uint16_t ethertype);
 int hsai_pkt_class_dst_del(uint8_t cls, const uint8_t dst_mac[6],

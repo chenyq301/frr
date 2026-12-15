@@ -339,11 +339,20 @@ enum hsl_sdk_pkt_class {
 	HSL_SDK_PKT_CLASS_MAX
 };
 
+/*
+ * 动作枚举（数值与 VPP l2_punt_action / vpp-sdk / hsai 统一）：
+ *   FWD=0、DISCARD=1（=VPP DROP）、COPY=2（COPY_TO_CPU）、REDIRECT=3、
+ *   EXCEPTION=4（协议/异常报文上 CPU，受限速）、
+ *   FORWARD_TO_CPU=5（普通上送 CPU，受限速）。
+ */
 enum hsl_sdk_pkt_action {
 	HSL_SDK_PKT_ACTION_FWD = 0,
-	HSL_SDK_PKT_ACTION_REDIRECT,
-	HSL_SDK_PKT_ACTION_COPY,
-	HSL_SDK_PKT_ACTION_DISCARD,
+	HSL_SDK_PKT_ACTION_DISCARD = 1,
+	HSL_SDK_PKT_ACTION_COPY = 2,
+	HSL_SDK_PKT_ACTION_REDIRECT = 3,
+	HSL_SDK_PKT_ACTION_EXCEPTION = 4,
+	HSL_SDK_PKT_ACTION_FORWARD_TO_CPU = 5,
+	HSL_SDK_PKT_ACTION_MAX = 6,
 };
 
 enum hsl_sdk_pkt_tx_flags {
@@ -378,8 +387,13 @@ int hsl_sdk_ctc_pkt_port_del(uint32_t port_index);
 int hsl_sdk_ctc_pkt_class_set(uint8_t cls, bool enable, uint8_t action);
 int hsl_sdk_ctc_pkt_port_action_set(uint32_t port_index, uint8_t cls,
 				    uint8_t action);
-int hsl_sdk_ctc_pkt_tx(uint32_t port_index, uint16_t vlan, uint32_t flags,
-		       const void *data, size_t len);
+/*
+ * per-port × reason 动作（-> hsai_pkt_port_reason_set/del）。
+ * reason 0..320；action 为枚举 hsl_sdk_pkt_action；FWD 表示清除。
+ */
+int hsl_sdk_ctc_pkt_port_reason_set(uint32_t port_index, uint16_t reason,
+				    uint8_t action);
+int hsl_sdk_ctc_pkt_port_reason_del(uint32_t port_index, uint16_t reason);
 
 /* Host-reference test injection.  No-op on a real board build. */
 void hsl_sdk_ctc_pkt_sim_rx(uint32_t port_index, uint16_t vlan,

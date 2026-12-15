@@ -28,16 +28,20 @@
 static hsai_pkt_rx_cb g_hsai_pkt_cb;
 static void *g_hsai_pkt_cookie;
 
-/* VPP SDK 动作 <- HSAI 动作。 */
+/* VPP SDK 动作 <- HSAI 动作（数值与 VPP l2_punt_action 一致，显式映射）。 */
 static enum vpp_sdk_pkt_action map_action(uint8_t a)
 {
 	switch (a) {
-	case HSAI_PKT_ACTION_REDIRECT:
-		return VPP_SDK_PKT_REDIRECT;
-	case HSAI_PKT_ACTION_COPY:
-		return VPP_SDK_PKT_COPY;
 	case HSAI_PKT_ACTION_DISCARD:
 		return VPP_SDK_PKT_DROP;
+	case HSAI_PKT_ACTION_COPY:
+		return VPP_SDK_PKT_COPY;
+	case HSAI_PKT_ACTION_REDIRECT:
+		return VPP_SDK_PKT_REDIRECT;
+	case HSAI_PKT_ACTION_EXCEPTION:
+		return VPP_SDK_PKT_EXCEPTION;
+	case HSAI_PKT_ACTION_FORWARD_TO_CPU:
+		return VPP_SDK_PKT_FORWARD_TO_CPU;
 	case HSAI_PKT_ACTION_FWD:
 	default:
 		return VPP_SDK_PKT_FWD;
@@ -192,6 +196,45 @@ int hsai_vpp_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action)
 	HSAI_LOG(HSL_HSAI_DBG_PKT,
 		 "hsai_vpp_pkt: port %u class %u action=%u rv=%d", gport, cls,
 		 action, rv);
+	return rv;
+}
+
+/*
+ * per-port × reason 动作设置（VPP 后端 -> vpp_sdk_packet_port_reason_set）。
+ *
+ * 说明：
+ *   - gport 为 VPP sw_if_index（必须非 0）；
+ *   - reason 0..320（L2_PUNT / VPP_SDK_PKT_REASON_CUSTOM_MAX=321 开区间）；
+ *   - action 为 enum hsai_pkt_action；HSAI_PKT_ACTION_FWD 表示清除该
+ *     (port, reason) 规则（SDK 侧映射为 enable=false）。
+ *   - 校验失败返回 -EINVAL，VPP 不可用 -ENODEV（hsai_map_rc -> NOTSUP）。
+ */
+int hsai_vpp_pkt_port_reason_set(uint32_t gport, uint16_t reason,
+				 uint8_t action)
+{
+	int rv;
+
+	if (!gport || reason >= VPP_SDK_PKT_REASON_CUSTOM_MAX ||
+	    action >= HSAI_PKT_ACTION_MAX)
+		return -EINVAL;
+	rv = vpp_sdk_packet_port_reason_set(gport, reason,
+					    map_action(action));
+	HSAI_LOG(HSL_HSAI_DBG_PKT,
+		 "hsai_vpp_pkt: port %u reason %u action=%u rv=%d", gport,
+		 reason, action, rv);
+	return rv;
+}
+
+int hsai_vpp_pkt_port_reason_del(uint32_t gport, uint16_t reason)
+{
+	int rv;
+
+	if (!gport || reason >= VPP_SDK_PKT_REASON_CUSTOM_MAX)
+		return -EINVAL;
+	rv = vpp_sdk_packet_port_reason_del(gport, reason);
+	HSAI_LOG(HSL_HSAI_DBG_PKT,
+		 "hsai_vpp_pkt: port %u reason %u del rv=%d", gport, reason,
+		 rv);
 	return rv;
 }
 

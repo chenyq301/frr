@@ -572,10 +572,18 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 		 */
 		if (ndm_state & ZEBRA_NUD_VALID) {
 			/* Add local neighbors to the l3 interface database */
+#if ZEBRA_ARP_VPP_ONLY
+			/*
+			 * VPP 模式：屏蔽内核 netlink 邻居通知进入 zebra_arp，
+			 * 避免与 HSAI/VPP 上送的 ARP 学习路径形成双源回灌。
+			 */
+			(void)is_own;
+#else
 			if (is_own)
 				zebra_neigh_del(ns_id, ifp, &ip);
 			else
 				zebra_neigh_add(ns_id, ifp, &ip, &mac, ndm_state);
+#endif
 
 			if (link_if)
 				zebra_vxlan_handle_kernel_neigh_update(ifp, link_if, &ip, &mac,

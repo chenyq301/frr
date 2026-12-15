@@ -45,12 +45,22 @@ enum hsai_pkt_class {
 	HSAI_PKT_CLASS_MAX = 7,
 };
 
-/* 处理动作（与 HSL hsl_pkt_action / 插件一致）。 */
+/*
+ * 处理动作（与 HSL hsl_pkt_action / VPP l2_punt_action 一致）。
+ *
+ * 数值与 VPP l2_punt.api 的 l2_punt_action 统一：
+ *   FWD=0、DROP=1、COPY=2（COPY_TO_CPU）、REDIRECT=3（旧语义保留）、
+ *   EXCEPTION=4（协议/异常报文上 CPU，最高优先级，受限速）、
+ *   FORWARD_TO_CPU=5（普通上送 CPU，如路由到本机，受限速）。
+ */
 enum hsai_pkt_action {
 	HSAI_PKT_ACTION_FWD = 0,	/* 直通，不上送 */
-	HSAI_PKT_ACTION_REDIRECT = 1,	/* 只送 CPU，原帧不转发 */
-	HSAI_PKT_ACTION_COPY = 2,	/* 复制送 CPU，原帧继续转发 */
-	HSAI_PKT_ACTION_DISCARD = 3,	/* 丢弃 */
+	HSAI_PKT_ACTION_DISCARD = 1,	/* 丢弃，不上送（= VPP DROP） */
+	HSAI_PKT_ACTION_COPY = 2,	/* 复制送 CPU，原帧继续转发（COPY_TO_CPU） */
+	HSAI_PKT_ACTION_REDIRECT = 3,	/* 只送 CPU，原帧不转发（旧语义保留） */
+	HSAI_PKT_ACTION_EXCEPTION = 4,	/* 协议/异常报文上 CPU（最高优先级，受限速） */
+	HSAI_PKT_ACTION_FORWARD_TO_CPU = 5, /* 普通上送 CPU（受限速） */
+	HSAI_PKT_ACTION_MAX = 6,
 };
 
 /*
@@ -121,6 +131,26 @@ int hsai_pkt_global_class_set(uint8_t cls, bool enable, uint8_t action);
  * @param action HSAI_PKT_ACTION_FWD 表示清除该接口规则。
  */
 int hsai_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action);
+
+/*
+ * 设置某接口上某 reason 的报文动作（per-port × reason）。
+ *
+ * @param gport   逻辑端口（VPP 后端 = sw_if_index）；
+ * @param reason  reason 编号（0..320）：0..5 协议（bpdu/lacp/eapol/lldp/
+ *                ptp/arp）、6 other、65..320 自定义；
+ * @param action  enum hsai_pkt_action；HSAI_PKT_ACTION_FWD 表示清除该
+ *                (port, reason) 规则（回退接口 class 规则/全局默认）。
+ *
+ * 查找优先级（VPP l2-punt 插件）：接口 reason 规则 > 接口 class 规则
+ * （hsai_pkt_port_action_set）> 全局 class 默认（hsai_pkt_global_class_set）。
+ *
+ * @return HSAI_STATUS_OK / INVALID / NOTSUP（后端不可用或插件不支持）/
+ *         SDK（下发失败）。
+ */
+int hsai_pkt_port_reason_set(uint32_t gport, uint16_t reason, uint8_t action);
+
+/* 删除某接口上某 reason 的规则（等价 port_reason_set(..., FWD)）。 */
+int hsai_pkt_port_reason_del(uint32_t gport, uint16_t reason);
 
 /*
  * 添加/删除自定义分类的匹配规则（dst MAC + ethertype）。

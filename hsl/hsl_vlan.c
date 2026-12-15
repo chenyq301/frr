@@ -12,6 +12,8 @@
 #include "hsl_vlan.h"
 #include "hsl_lag.h"
 #include "hsl_sdk_ctc.h"
+#include "hsl_if.h"
+#include "hsl_packet.h"
 
 /* 幂等初始化标志。 */
 static bool vlan_inited;
@@ -147,6 +149,26 @@ done:
 		HSL_LOG(HSL_DBG_ERROR,
 			"VLAN port apply ifindex=%u failed: %s", ifindex,
 			hsl_status_str(ret));
+
+	/*
+	 * 端口类型变化 -> 由 HSL 下发 per-port reason 规则（用户确认）：
+	 *   - switchport（enabled=true）：若该 VLAN 已有 SVI 则为 SVI 成员口，
+	 *     否则为纯二层口；
+	 *   - no switchport（enabled=false）：三层物理口。
+	 * 规则内容见 hsl_packet_port_role_update()；下发失败不影响 VLAN 下发。
+	 */
+	if (ret == HSL_OK) {
+		uint8_t role;
+
+		if (!enabled)
+			role = HSL_PACKET_PORT_ROLE_L3;
+		else if (hsl_if_svi_lookup(access_vlan))
+			role = HSL_PACKET_PORT_ROLE_SVI_MEMBER;
+		else
+			role = HSL_PACKET_PORT_ROLE_L2;
+		(void)hsl_packet_port_role_update(ifindex, role,
+						  enabled ? access_vlan : 0);
+	}
 
 	return ret;
 }

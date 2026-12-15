@@ -57,6 +57,22 @@ static inline int hsai_vpp_pkt_port_action_set(uint32_t gport, uint8_t cls,
 	return -1;
 }
 
+static inline int hsai_vpp_pkt_port_reason_set(uint32_t gport, uint16_t reason,
+					       uint8_t action)
+{
+	(void)gport;
+	(void)reason;
+	(void)action;
+	return -1;
+}
+
+static inline int hsai_vpp_pkt_port_reason_del(uint32_t gport, uint16_t reason)
+{
+	(void)gport;
+	(void)reason;
+	return -1;
+}
+
 static inline int hsai_vpp_pkt_class_dst_add(uint8_t cls,
 					     const uint8_t dst_mac[6],
 					     uint16_t ethertype)
@@ -100,6 +116,9 @@ bool hsai_vpp_pkt_supported(void);
 int hsai_vpp_pkt_init(hsai_pkt_rx_cb cb, void *cookie);
 int hsai_vpp_pkt_global_class_set(uint8_t cls, bool enable, uint8_t action);
 int hsai_vpp_pkt_port_action_set(uint32_t gport, uint8_t cls, uint8_t action);
+int hsai_vpp_pkt_port_reason_set(uint32_t gport, uint16_t reason,
+				 uint8_t action);
+int hsai_vpp_pkt_port_reason_del(uint32_t gport, uint16_t reason);
 int hsai_vpp_pkt_class_dst_add(uint8_t cls, const uint8_t dst_mac[6],
 			       uint16_t ethertype);
 int hsai_vpp_pkt_class_dst_del(uint8_t cls, const uint8_t dst_mac[6],
