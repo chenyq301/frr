@@ -67,6 +67,8 @@ static const struct zebra_hal_debug_name zebra_hal_debug_names[] = {
 	{"src-policy", ZEBRA_HAL_DBG_SRCPOLICY},
 	{"srcpolicy", ZEBRA_HAL_DBG_SRCPOLICY},
 	{"sgcore", ZEBRA_HAL_DBG_SRCPOLICY},
+	{"scanguard", ZEBRA_HAL_DBG_SCANGUARD},
+	{"sg", ZEBRA_HAL_DBG_SCANGUARD},
 	{"if", ZEBRA_HAL_DBG_IF},
 	{"all", ZEBRA_HAL_DBG_ALL},
 	{NULL, 0},
@@ -634,7 +636,7 @@ DEFPY(debug_zebra_hal,
       DEBUG_STR
       "Zebra configuration\n"
       "HAL layer\n"
-      "Module name (port|vlan|svi|fdb|mcast|lag|lacp|stp|dot1x|acl|qos|mirror|route|host|packet|policy|if|laguard|src-policy|switch|all)\n")
+      "Module name (port|vlan|svi|fdb|mcast|lag|lacp|stp|dot1x|acl|qos|mirror|route|host|packet|policy|if|laguard|src-policy|scanguard|switch|all)\n")
 {
 	unsigned int flag = zebra_hal_debug_flag(module);
 
@@ -658,7 +660,7 @@ DEFPY(debug_hsl,
       NO_STR
       DEBUG_STR
       "HSL layer\n"
-      "Module name (acl|if|svi|lag|mirror|packet|qos|route|host|fdb|laguard|src-policy|sgcore|sdk|api|state|error|trace|all)\n")
+      "Module name (acl|if|svi|lag|mirror|packet|qos|route|host|fdb|laguard|src-policy|sgcore|scanguard|sdk|api|state|error|trace|all)\n")
 {
 	if (!hsl_debug_enable(module, !no)) {
 		vty_out(vty, "%% Unknown HSL module '%s'\n", module);
@@ -675,7 +677,7 @@ DEFPY(debug_hsai,
       NO_STR
       DEBUG_STR
       "HSAI boundary\n"
-      "Module name (acl|if|svi|lag|mirror|packet|qos|route|host|fdb|laguard|src-policy|sgcore|common|all)\n")
+      "Module name (acl|if|svi|lag|mirror|packet|qos|route|host|fdb|laguard|src-policy|sgcore|scanguard|common|all)\n")
 {
 	if (!hsl_hsai_debug_enable(module, !no)) {
 		vty_out(vty, "%% Unknown HSAI module '%s'\n", module);

@@ -152,8 +152,12 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_switch_hal_srcpolicy.c \
 	zebra/zebra_switch_srcpolicy.c \
 	zebra/zebra_switch_srcpolicy_cli.c \
+	zebra/zebra_switch_hal_scanguard.c \
+	zebra/zebra_switch_scanguard.c \
+	zebra/zebra_switch_scanguard_cli.c \
 	hsai/hsai_laguard.c \
 	hsai/hsai_srcpolicy.c \
+	hsai/hsai_scanguard.c \
 	zebra/zebra_switch_policy.c \
 	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_switch_qos_hal.c \
@@ -177,6 +181,8 @@ zebra_zebra_SOURCES = \
 	hsl/hsl_mirror.c \
 	hsl/hsl_laguard.c \
 	hsl/hsl_sgcore.c \
+	hsl/hsl_fwzone.c \
+	hsl/hsl_scanguard.c \
 	hsl/hsl_route.c \
 	hsl/hsl_packet.c \
 	hsl/hsl_packet_linux.c \
@@ -213,6 +219,7 @@ clippy_scan += \
 	zebra/zebra_switch_policy_show.c \
 	zebra/zebra_switch_laguard_cli.c \
 	zebra/zebra_switch_srcpolicy_cli.c \
+	zebra/zebra_switch_scanguard_cli.c \
 	zebra/zebra_arp.c \
 	zebra/zebra_hal_if.c \
 	# end
@@ -262,8 +269,11 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_switch_laguard_nb.h \
 	zebra/zebra_switch_hal_srcpolicy.h \
 	zebra/zebra_switch_srcpolicy.h \
+	zebra/zebra_switch_hal_scanguard.h \
+	zebra/zebra_switch_scanguard.h \
 	hsai/hsai_laguard.h \
 	hsai/hsai_srcpolicy.h \
+	hsai/hsai_scanguard.h \
 	zebra/zebra_switch_policy.h \
 	zebra/zebra_switch_qos_hal.h \
 	zebra/zebra_switch_acl_hal.h \
@@ -291,6 +301,8 @@ nobase_pkginclude_HEADERS += \
 	hsl/hsl_mirror.h \
 	hsl/hsl_laguard.h \
 	hsl/hsl_sgcore.h \
+	hsl/hsl_fwzone.h \
+	hsl/hsl_scanguard.h \
 	hsl/hsl_route.h \
 	hsl/hsl_packet.h \
 	hsl/hsl_packet_linux.h \

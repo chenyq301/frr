@@ -27,6 +27,7 @@
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_switch_laguard.h"
 #include "zebra/zebra_switch_srcpolicy.h"
+#include "zebra/zebra_switch_scanguard.h"
 #include "zebra/zserv.h"
 #include "zebra/zebra_vrf.h"
 #include "zebra/zebra_mpls.h"
@@ -3860,6 +3861,8 @@ static int config_write_protocol(struct vty *vty)
 
 	laguard_cli_config_write(vty);
 
+	scanguard_cli_config_write(vty);
+
 	srcpolicy_cli_config_write(vty);
 
 	if (!zebra_vxlan_get_accept_bgp_seq())
@@ -4464,4 +4467,9 @@ void zebra_vty_init(void)
 	/* src-policy：名称/保护名单 zebra 数据层初始化 + CLI 安装。 */
 	zebra_srcpolicy_init();
 	srcpolicy_cli_init();
+
+	/* scanguard：初始化共享 fwzone/攻击期望状态 + CLI 安装
+	 * （须在 srcpolicy 的 hsl_sgcore_init 之后、laguard_cli_init 之后）。 */
+	zebra_scanguard_init();
+	scanguard_cli_init();
 }

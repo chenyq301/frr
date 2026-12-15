@@ -36,6 +36,7 @@
 #include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_laguard.h"
 #include "zebra/zebra_switch_laguard_nb.h"
+#include "zebra/zebra_switch_scanguard.h"
 #include "zebra/zebra_switch_laguard_cli_clippy.c"
 
 #define LAG_XP_ROOT    "/frr-zebra:zebra/switch/laguard"
@@ -429,6 +430,24 @@ DEFPY_YANG(no_laguard_zone_add_if, no_laguard_zone_add_if_cmd,
 	return laguard_commit(vty, NULL);
 }
 
+/* scanguard CLI 设计 v3.5 的 zone 别名：remove interface IFNAME。 */
+DEFPY_YANG(laguard_zone_remove_if, laguard_zone_remove_if_cmd,
+	   "remove interface IFNAME$ifname",
+	   "Remove interface from zone\n" "Interface\n"
+	   "Interface name\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	snprintf(xpath, sizeof(xpath), "./interface[.='%s']", ifname);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
 DEFPY_YANG(laguard_zone_bind_profile, laguard_zone_bind_profile_cmd,
 	   "bind profile WORD$pname",
 	   "Bind\n" "Security profile\n" "Profile name\n")
@@ -458,6 +477,21 @@ DEFPY_YANG(laguard_zone_bind_profile, laguard_zone_bind_profile_cmd,
 DEFPY_YANG(no_laguard_zone_bind_profile, no_laguard_zone_bind_profile_cmd,
 	   "no bind profile",
 	   NO_STR "Bind\n" "Security profile\n")
+{
+	const char *zname = laguard_ctx_name(vty, "zone");
+	char zx[XPATH_MAXLEN];
+
+	if (!zname)
+		return CMD_WARNING;
+	snprintf(zx, sizeof(zx), LAG_XP_ZONE, zname);
+	nb_cli_enqueue_change(vty, "./profile", NB_OP_DESTROY, NULL);
+	return laguard_commit(vty, NULL);
+}
+
+/* scanguard CLI 设计 v3.5 的 zone 别名：unbind profile。 */
+DEFPY_YANG(laguard_zone_unbind_profile_alias, laguard_zone_unbind_profile_alias_cmd,
+	   "unbind profile",
+	   "Unbind profile\n" "Security profile\n")
 {
 	const char *zname = laguard_ctx_name(vty, "zone");
 	char zx[XPATH_MAXLEN];
@@ -640,6 +674,7 @@ DEFPY(show_firewall_profile, show_firewall_profile_cmd,
 				en ? zebra_laguard_action_to_nb((uint16_t)act)
 				   : "-");
 		}
+		scanguard_cli_show_profile(vty, name);
 		return CMD_SUCCESS;
 	}
 
@@ -675,6 +710,7 @@ DEFPY(show_firewall_zone, show_firewall_zone_cmd,
 		vty_out(vty, "Interfaces (%u):\n", r.if_count);
 		for (j = 0; j < r.if_count && j < 64; j++)
 			vty_out(vty, "  %s\n", r.interfaces[j]);
+		scanguard_cli_show_zone(vty, name);
 		return CMD_SUCCESS;
 	}
 
@@ -944,6 +980,8 @@ int laguard_cli_config_write(struct vty *vty)
 				written = 1;
 			}
 		}
+		written |= scanguard_cli_profile_config_write(vty,
+							     prows[i].name);
 		vty_out(vty, " exit\n");
 		written = 1;
 	}
@@ -1021,8 +1059,11 @@ void laguard_cli_init(void)
 	install_element(LAGUARD_ZONE_NODE, &laguard_zone_priority_cmd);
 	install_element(LAGUARD_ZONE_NODE, &laguard_zone_add_if_cmd);
 	install_element(LAGUARD_ZONE_NODE, &no_laguard_zone_add_if_cmd);
+	install_element(LAGUARD_ZONE_NODE, &laguard_zone_remove_if_cmd);
 	install_element(LAGUARD_ZONE_NODE, &laguard_zone_bind_profile_cmd);
 	install_element(LAGUARD_ZONE_NODE, &no_laguard_zone_bind_profile_cmd);
+	install_element(LAGUARD_ZONE_NODE,
+			&laguard_zone_unbind_profile_alias_cmd);
 	install_default(LAGUARD_ZONE_NODE);
 
 	/* show */

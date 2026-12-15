@@ -30,6 +30,7 @@
 #include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_laguard.h"
 #include "zebra/zebra_switch_laguard_nb.h"
+#include "zebra/zebra_switch_scanguard.h"
 
 #define LAG_NB_CFG_PATH "/frr-zebra:zebra/switch/laguard"
 
@@ -258,6 +259,10 @@ void zebra_laguard_nb_rebuild(const struct lyd_node *root)
 				: HSL_LAGUARD_PUNT_DROP;
 		(void)hsl_laguard_global_set(&g);
 	}
+
+	/* 共用 profile/zone 容器：同步增量到 scanguard 共享 fwzone（保留
+	 * 同名 profile 的 ip-sweep/port-scan 配置），失败由 scanguard pending 重试。 */
+	(void)zebra_scanguard_sync_from_laguard(root);
 
 	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAGUARD,
 		      "nb rebuild done: %zu profile, %zu zone", n_prof, n_zone);

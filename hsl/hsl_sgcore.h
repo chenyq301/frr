@@ -148,6 +148,14 @@ bool hsl_sgcore_pending(void);
 int hsl_sgcore_block_enable(bool urpf_strict, const char *reason);
 int hsl_sgcore_block_disable(const char *reason);
 int hsl_sgcore_block_get(struct hsl_sgcore_block_policy *out);
+/*
+ * CLI v3.5：firewall block urpf-strict enable|disable。
+ * auto_block 固定开启（true），仅切换 gate_mask：
+ *   urpf_strict=true  -> URPF_STRICT (0x02)
+ *   urpf_strict=false -> NONE        (0x00)（默认 disable）
+ */
+int hsl_sgcore_block_urpf_strict_set(bool urpf_strict, const char *reason);
+int hsl_sgcore_block_urpf_strict_get(bool *urpf_strict);
 const char *hsl_sgcore_gate_name(uint32_t gate_mask, char *buf, size_t len);
 
 /* ---------------- 白名单 ---------------- */

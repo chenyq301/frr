@@ -3225,6 +3225,21 @@ DEFUNSH(VTYSH_ZEBRA, vtysh_exit_laguard, vtysh_exit_laguard_cmd, "exit",
 	return vtysh_exit(vty);
 }
 
+/*
+ * scanguard 隐藏调试命令（show firewall sync status）：
+ * zebra 侧为 DEFPY_NOSH 不进 xref，这里手工安装隐藏转发命令，
+ * 不出现在 ? 帮助/补全列表，仅开发者输入完整命令时执行。
+ */
+DEFUNSH_HIDDEN(VTYSH_ZEBRA, vtysh_show_firewall_sync_status,
+	       vtysh_show_firewall_sync_status_cmd,
+	       "show firewall sync status",
+	       SHOW_STR "Firewall configuration\n"
+	       "Sync/worker status (developer debug)\n"
+	       "Synchronization status\n")
+{
+	return CMD_SUCCESS;
+}
+
 DEFUNSH(VTYSH_INTERFACE, vtysh_quit_interface, vtysh_quit_interface_cmd, "quit",
 	"Exit current mode and down to previous mode\n")
 {
@@ -6125,6 +6140,8 @@ void vtysh_init_vty(void)
 	install_element(CONFIG_NODE, &vtysh_firewall_zone_cmd);
 	install_element(LAGUARD_PROFILE_NODE, &vtysh_exit_laguard_cmd);
 	install_element(LAGUARD_ZONE_NODE, &vtysh_exit_laguard_cmd);
+	/* scanguard 隐藏调试命令（不出现在帮助/补全）。 */
+	install_element(VIEW_NODE, &vtysh_show_firewall_sync_status_cmd);
 	install_element(INTERFACE_NODE, &vtysh_quit_interface_cmd);
 
 	/* pimd */

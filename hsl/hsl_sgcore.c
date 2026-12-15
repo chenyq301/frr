@@ -416,6 +416,26 @@ int hsl_sgcore_block_get(struct hsl_sgcore_block_policy *out)
 	return HSL_OK;
 }
 
+/*
+ * CLI v3.5：firewall block urpf-strict enable|disable。
+ * BLOCK 总许可固定开启（auto_block=true），只切换 uRPF strict 门槛；
+ * 默认 disable 对应 gate_mask=none（由 hsl_scanguard_init 首次下发）。
+ */
+int hsl_sgcore_block_urpf_strict_set(bool urpf_strict, const char *reason)
+{
+	SG_ENTER("block_urpf_strict_set urpf=%d", urpf_strict ? 1 : 0);
+	return hsl_sgcore_block_enable(urpf_strict, reason);
+}
+
+int hsl_sgcore_block_urpf_strict_get(bool *urpf_strict)
+{
+	if (!urpf_strict)
+		return HSL_ERR_INVAL;
+	*urpf_strict =
+		(m.bp.gate_mask == VPP_SDK_SRCPOLICY_GATE_URPF_STRICT);
+	return HSL_OK;
+}
+
 const char *hsl_sgcore_gate_name(uint32_t gate_mask, char *buf, size_t len)
 {
 	return hsai_srcpolicy_gate_name(gate_mask, buf, len);

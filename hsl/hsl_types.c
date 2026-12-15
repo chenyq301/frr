@@ -31,6 +31,8 @@ static const struct hsl_debug_name hsl_debug_names[] = {
 	{"sgcore", HSL_DBG_SGCORE},
 	{"srcpolicy", HSL_DBG_SGCORE},
 	{"src-policy", HSL_DBG_SGCORE},
+	{"scanguard", HSL_DBG_SCANGUARD},
+	{"sg", HSL_DBG_SCANGUARD},
 	{"packet", HSL_DBG_PKT},
 	{"pkt", HSL_DBG_PKT},
 	{"qos", HSL_DBG_QOS},
@@ -63,6 +65,8 @@ static const struct hsl_debug_name hsl_hsai_debug_names[] = {
 	{"sgcore", HSL_HSAI_DBG_SGCORE},
 	{"srcpolicy", HSL_HSAI_DBG_SGCORE},
 	{"src-policy", HSL_HSAI_DBG_SGCORE},
+	{"scanguard", HSL_HSAI_DBG_SCANGUARD},
+	{"sg", HSL_HSAI_DBG_SCANGUARD},
 	{"common", HSL_HSAI_DBG_COMMON},
 	{"sdk", HSL_HSAI_DBG_COMMON},
 	{"init", HSL_HSAI_DBG_COMMON},
@@ -145,6 +149,8 @@ unsigned int hsl_hsai_flag_from_hsl(unsigned int hsl_flag)
 		mask |= HSL_HSAI_DBG_FDB;
 	if (hsl_flag & HSL_DBG_SGCORE)
 		mask |= HSL_HSAI_DBG_SGCORE;
+	if (hsl_flag & HSL_DBG_SCANGUARD)
+		mask |= HSL_HSAI_DBG_SCANGUARD;
 	if (hsl_flag & (HSL_DBG_SDK | HSL_DBG_API))
 		mask |= HSL_HSAI_DBG_COMMON;
 	/* Errors must be visible whenever any HSAI module is enabled. */
