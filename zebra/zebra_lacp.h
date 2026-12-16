@@ -51,6 +51,20 @@ struct zebra_lacp_group {
 	bool up;
 	/* 内核 bond（aggN <-> Linux bond）是否已创建成功。 */
 	bool kernel_bond;
+	/*
+	 * AGG 的 L2/L3 类型/profile 是否已经由首个成员口确定。
+	 *
+	 * 只要第一个成员口加入（即使它是三层口）就置 true，后续成员只做
+	 * 一致性校验，不再重新继承/覆盖 AGG 类型；不能用“profile 是否
+	 * 为空”推断是否首次初始化（首个成员为 L3 时 profile 看起来为空，
+	 * 但 AGG 类型已确定为 L3）。
+	 */
+	bool profile_inited;
+	/* 首个成员口决定并传给 HSL 的 AGG 初始 switchport 属性。 */
+	bool inherited_l2;	/* true=L2 聚合口，false=L3 聚合口 */
+	uint16_t inherited_vlan; /* L2 时的 access VLAN（继承快照） */
+	/* 首个成员口名（保证首个成员离开后仍可追溯/重选首成员）。 */
+	char first_member[IFNAMSIZ];
 	struct zebra_lacp_member *members;
 };
 

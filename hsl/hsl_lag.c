@@ -9,6 +9,7 @@
 
 #include "hsl_lag.h"
 #include "hsl_if.h"
+#include "hsl_vlan.h"
 #ifdef HSL_USE_VPP_SDK
 #include "hsai/hsai_agg.h"
 #endif
@@ -93,6 +94,7 @@ static void hsl_lag_agg_if_sync(struct hsl_lag_group *g)
 {
 	struct hsl_if_entry *e;
 	int ret;
+	bool swp;
 
 	if (!g || !g->used || !g->created || !g->ifindex || !g->gport)
 		return;
@@ -102,12 +104,22 @@ static void hsl_lag_agg_if_sync(struct hsl_lag_group *g)
 		return;
 	if (e && e->type == HSL_IF_TYPE_AGG)
 		(void)hsl_if_map_del(g->ifindex);
-	ret = hsl_if_map_add(HSL_IF_TYPE_AGG, g->ifindex, g->gport, 0, 0,
-			     g->name);
+	/*
+	 * 聚合口按创建时继承的 switchport 属性注册：
+	 *   switchport_vlan == 0        -> L3（非 switchport）；
+	 *   switchport_vlan 在 1..4094  -> L2。
+	 * hsl_if_map_add_attr 按属性直接初始化 packet 端口角色，避免先按
+	 * 默认 L3 注册再切换的中间状态。
+	 */
+	swp = (g->switchport_vlan >= HSL_VLAN_MIN &&
+	       g->switchport_vlan <= HSL_VLAN_MAX);
+	ret = hsl_if_map_add_attr(HSL_IF_TYPE_AGG, g->ifindex, g->gport, 0, 0,
+				  g->name, swp);
 	if (ret != HSL_OK)
 		HSL_LOG(HSL_DBG_LAG | HSL_DBG_ERROR,
-			"LAG %s agg-if map add ifindex=%u gport=%u failed: %s",
-			g->name, g->ifindex, g->gport, hsl_status_str(ret));
+			"LAG %s agg-if map add ifindex=%u gport=%u switchport=%d failed: %s",
+			g->name, g->ifindex, g->gport, swp ? 1 : 0,
+			hsl_status_str(ret));
 }
 
 static void hsl_lag_agg_if_unregister(struct hsl_lag_group *g)
@@ -414,8 +426,9 @@ bool hsl_lag_name_valid(const char *name)
 	return v >= 1 && v <= 4096;
 }
 
-int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
-			 uint32_t mtu, uint32_t *lag_id)
+int hsl_lag_group_create_attr(const char *name, uint8_t mode, uint8_t hash,
+			      uint32_t mtu, uint32_t *lag_id,
+			      uint16_t switchport_vlan)
 {
 	HSL_ENTER(HSL_DBG_LAG, "");
 	struct hsl_lag_group *g;
@@ -435,6 +448,11 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 		return HSL_ERR_INVAL;
 	}
 	if (mode != HSL_LAG_MODE_STATIC && mode != HSL_LAG_MODE_LACP)
+		return HSL_ERR_INVAL;
+	/* switchport_vlan: 0=L3；1..4094=L2（access VLAN）；其它非法。 */
+	if (switchport_vlan != 0 &&
+	    (switchport_vlan < HSL_VLAN_MIN ||
+	     switchport_vlan > HSL_VLAN_MAX))
 		return HSL_ERR_INVAL;
 
 	g = hsl_lag_group_find(name);
@@ -456,6 +474,7 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 	g->hash = hash;
 	g->max_members = lag_max_members;
 	g->mtu = mtu;
+	g->switchport_vlan = switchport_vlan;
 	snprintf(g->name, sizeof(g->name), "%s", name);
 
 	memset(&sdk, 0, sizeof(sdk));
@@ -524,11 +543,17 @@ int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 	if (lag_id)
 		*lag_id = g->lag_id;
 	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG | HSL_DBG_STATE,
-		"LAG create: name=%s lag_id=%u tid=%u port_index=%u gport=0x%x logic_port=0x%x mode=%s hash=%s mtu=%u",
+		"LAG create: name=%s lag_id=%u tid=%u port_index=%u gport=0x%x logic_port=0x%x mode=%s hash=%s mtu=%u switchport=%u",
 		g->name, g->lag_id, g->tid, g->port_index, g->gport,
 		g->gport, hsl_lag_mode_str(g->mode),
-		hsl_lag_hash_str(g->hash), g->mtu);
+		hsl_lag_hash_str(g->hash), g->mtu, g->switchport_vlan);
 	return HSL_OK;
+}
+
+int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
+			 uint32_t mtu, uint32_t *lag_id)
+{
+	return hsl_lag_group_create_attr(name, mode, hash, mtu, lag_id, 0);
 }
 
 int hsl_lag_group_delete(uint32_t lag_id)

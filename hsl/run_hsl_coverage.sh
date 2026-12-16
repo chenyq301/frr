@@ -81,6 +81,27 @@ if grep -q '\[Summary\] PASS=[0-9]* FAIL=0' "$ART/test_hsl_packet_vpp.out"; then
 else
 	bad "test_hsl_packet_vpp assertions"
 fi
+# AGG 继承首成员 L2/L3 属性直建与 ARP 规则测试（需 HSL_USE_VPP_SDK + hsai_stub）。
+(
+	cd "$SRC" && $CC -std=gnu99 -Wall -O0 -g -DHSL_USE_VPP_SDK \
+		-I. -I.. -I../vpp-sdk/include \
+		hsl_types.c hsl_if.c hsl_lag.c hsl_vlan.c hsl_sdk_ctc.c \
+		hsl_packet.c hsl_packet_lacpd.c hsl_packet_lldpd.c \
+		hsl_packet_linux.c hsl_port_map.c hsl_route.c hsl_laguard.c \
+		test_hsai_stub.c test_hsl_agg_arp.c \
+		-o "$BINDIR/test_hsl_agg_arp"
+) >"$ART/test_hsl_agg_arp.build" 2>&1 || bad "test_hsl_agg_arp compile"
+if "$BINDIR/test_hsl_agg_arp" >"$ART/test_hsl_agg_arp.out" 2>"$ART/test_hsl_agg_arp.err"; then
+	ok "test_hsl_agg_arp exit code 0"
+else
+	bad "test_hsl_agg_arp exit code $?"
+fi
+if grep -q '\[Summary\] PASS=[0-9]* FAIL=0' "$ART/test_hsl_agg_arp.out"; then
+	ok "test_hsl_agg_arp assertions"
+else
+	bad "test_hsl_agg_arp assertions"
+fi
+
 run_one test_hsl_debug test_hsl_debug.c
 
 printf '\n[module coverage]\n' | tee -a "$LOG"

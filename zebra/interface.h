@@ -223,6 +223,13 @@ struct zebra_if {
 
 	/* Layer 2 switchport configuration */
 	struct zebra_switchport switchport;
+	/*
+	 * AGG 端口是否继承为二层口（由首个成员口 switchport 属性决定）。
+	 * 该标记仅运行时存在、不写 YANG：AGG 自身禁止 switchport/no switchport
+	 * 开关，但 AGG 上的 VLAN 子配置（mode/access/trunk...）允许配置；
+	 * 判断 AGG 是否 L2 时需同时参考 switchport.enabled 与该标记。
+	 */
+	bool agg_l2_attr;
 };
 
 DECLARE_HOOK(zebra_if_extra_info, (struct vty * vty, json_object *json_if, struct interface *ifp),

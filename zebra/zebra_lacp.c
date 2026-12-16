@@ -36,6 +36,8 @@ static struct zebra_lacp_group *zebra_lacp_groups;
 static void zebra_lag_member_flag(struct interface *ifp, bool member,
 				  const char *group);
 static void zebra_lag_sync_if_send(struct interface *ifp);
+static void zebra_lag_nb_set_if_entry(const char *gname,
+				      struct interface *agg);
 
 static const char *zebra_lacp_op_str(uint8_t op)
 {
@@ -285,82 +287,94 @@ static bool lag_if_has_global_addr(const struct interface *ifp)
 	return false;
 }
 
-static bool lag_group_profile_empty(struct interface *group)
+static bool lag_if_is_switchport(const struct interface *ifp)
 {
-	struct zebra_if *gzif;
-	struct zebra_switchport *gsw;
+	struct zebra_if *zif;
+	struct zebra_switchport *sw;
 
-	if (!group || !group->info)
+	if (!ifp || !ifp->info)
 		return false;
-
-	gzif = group->info;
-	gsw = &gzif->switchport;
-
-	/*
-	 * A freshly created Port-channel has no switchport configuration
-	 * (and no L3 address): its first member defines the L2 profile.
-	 *
-	 * Note: zebra_switchport_init() doesn't zero the whole struct (or it is
-	 * zeroed by XCALLOC, leaving mode=ACCESS(0) and access_vlan=1 default).
-	 * So "empty" must also require that the group's access_vlan is still
-	 * the unset/default value (1) — otherwise an agg that was already
-	 * switched to vlan 10 would look "non-empty" and never adopt a
-	 * member's switchport profile (causing LACP "switchport mode mismatch"
-	 * when the member is configured switchport later).
-	 */
-	return !gsw->enabled &&
-	       gsw->access_vlan == ZEBRA_SWITCH_VLAN_MIN &&
-	       !lag_if_has_global_addr(group);
+	zif = ifp->info;
+	sw = &zif->switchport;
+	return sw->enabled || zif->agg_l2_attr;
 }
 
 /*
- * 聚合成员口配置了 switchport（access vlan X）而 agg 口还没有 switchport
- * 配置时：让 agg 口继承成员的 L2 profile（access/trunk）。
+ * 把首个成员口的 L2 profile 复制到 AGG（运行时 switchport 状态）。
  *
- * 注意：成员的 switchport 配置同样要下发到 agg 口（zebra_switchport_* 系列
- * 按 group 的 switchport 配置走 hsl_vlan_port_apply），这样 agg 作为成员口
- * 才能加入对应 BD / 拿到 SVI_MEMBER / L2 角色（ARP reason 配置正确），
- * 否则成员口的 switchport 在 agg 上不生效，LACP 还会因 profile 不匹配
- * 拒绝成员（"switchport mode mismatch"）。
+ * 说明：
+ *   - AGG 的 L2/L3 类型及 L2 profile（enabled/mode/access/native/trunk
+ *     allow）全部继承自首个成员口，由 Zebra 按首个成员口 zif->switchport
+ *     计算，并在 AGG 创建/注册 HSL 时直接携带该属性（不再先按 L3 创建
+ *     再切换）；
+ *   - 继承的属性只保存在运行时（zebra_if->switchport）与 HSL（lsl_lag
+ *     组），不写 YANG 配置，因此 show running-config 下 agg 不显示
+ *     switchport 命令，用户配置保留在首个成员口上；AGG 上的 VLAN 子配置
+ *     （mode/access/trunk...）仍由用户通过 CLI 配置并保存/回显；
+ *   - 首个成员为 L3 时 AGG 按 L3 创建，不设置 switchport。
  */
-static void lag_group_adopt_profile(struct interface *group,
-				    struct interface *member)
+static void lag_group_inherit_profile(struct interface *group,
+				      struct interface *member,
+				      struct zebra_lacp_group *lgrp)
 {
-	struct zebra_if *mzif;
-	struct zebra_switchport *msw;
+	struct zebra_if *mzif, *gzif;
+	struct zebra_switchport *msw, *gsw;
 
-	if (!group || !member || !member->info)
+	if (!group || !member || !member->info || !group->info || !lgrp)
 		return;
 
 	mzif = member->info;
 	msw = &mzif->switchport;
-	if (!msw->enabled)
-		return;
+	gzif = group->info;
+	gsw = &gzif->switchport;
 
-	(void)zebra_switchport_enable(group, true);
-	(void)zebra_switchport_set_mode(group, msw->mode);
-	if (msw->mode == ZEBRA_SWITCHPORT_MODE_ACCESS) {
-		(void)zebra_switchport_set_access_vlan(group,
-						      msw->access_vlan);
-		return;
-	}
+	if (!bf_is_inited(gsw->trunk_allow))
+		zebra_switchport_init(gsw);
 
-	(void)zebra_switchport_clear_trunk(group);
-	(void)zebra_switchport_set_trunk_native_vlan(group,
-						     msw->native_vlan, true);
-	if (bf_is_inited(msw->trunk_allow)) {
-		for (uint16_t vid = ZEBRA_SWITCH_VLAN_MIN;
-		     vid <= ZEBRA_SWITCH_VLAN_MAX; vid++)
-			if (bf_test_index(msw->trunk_allow, vid))
-				(void)zebra_switchport_set_trunk_allow(group,
-								      vid,
-								      true);
+	lgrp->profile_inited = true;
+	lgrp->inherited_l2 = msw->enabled;
+	lgrp->inherited_vlan =
+		msw->enabled ? msw->access_vlan : 0;
+	if (msw->enabled) {
+		gzif->agg_l2_attr = true;
+		gsw->enabled = true;
+		gsw->mode = msw->mode;
+		gsw->access_vlan = msw->access_vlan;
+		gsw->native_vlan = msw->native_vlan;
+		if (msw->mode == ZEBRA_SWITCHPORT_MODE_TRUNK &&
+		    bf_is_inited(msw->trunk_allow)) {
+			bf_free(gsw->trunk_allow);
+			gsw->trunk_allow = bf_copy(msw->trunk_allow);
+		} else if (bf_is_inited(gsw->trunk_allow)) {
+			/* access 模式：清空可能残留的 trunk allow 位图。 */
+			memset(gsw->trunk_allow.data, 0,
+			       gsw->trunk_allow.m * sizeof(word_t));
+		}
+	} else {
+		gzif->agg_l2_attr = false;
+		gsw->enabled = false;
+		gsw->mode = ZEBRA_SWITCHPORT_MODE_ACCESS;
+		gsw->access_vlan = ZEBRA_SWITCH_VLAN_MIN;
+		gsw->native_vlan = 0;
+		if (bf_is_inited(gsw->trunk_allow))
+			memset(gsw->trunk_allow.data, 0,
+			       gsw->trunk_allow.m * sizeof(word_t));
 	}
+	zlog_info("zebra: LAG %s inherits %s profile from first member %s (access_vlan=%u)",
+		  group->name, msw->enabled ? "L2" : "L3", member->name,
+		  msw->access_vlan);
 }
 
 /*
  * Compare the member's L2/L3 configuration with the Port-channel.
  * Returns true when compatible; on mismatch fills reason.
+ *
+ * 按需求：首个成员决定 AGG 类型，后续成员只做一致性校验：
+ *   - L2/L3 类型必须与 AGG 一致；
+ *   - VLAN 配置统一在 AGG 上完成（AGG 允许 switchport 子命令修改
+ *     access/mode/trunk 等），成员口不允许再配置 switchport，因此后续
+ *     成员只比较 L2/L3 类型，不再要求其 VLAN profile 必须等于 AGG 当前
+ *     AGG 上的 VLAN 配置（否则 AGG 上修改 VLAN 后所有成员都会被误拒）。
  */
 static bool lag_profile_match(struct interface *group,
 			      struct interface *member, char *reason,
@@ -377,39 +391,9 @@ static bool lag_profile_match(struct interface *group,
 	gsw = &gzif->switchport;
 	msw = &mzif->switchport;
 
-	if (gsw->enabled != msw->enabled) {
+	if (lag_if_is_switchport(group) != msw->enabled) {
 		snprintf(reason, reason_len, "switchport mode mismatch");
 		return false;
-	}
-
-	if (gsw->enabled) {
-		if (gsw->mode != msw->mode) {
-			snprintf(reason, reason_len,
-				 "switchport mode mismatch (%s vs %s)",
-				 zebra_switchport_mode_str(gsw->mode),
-				 zebra_switchport_mode_str(msw->mode));
-			return false;
-		}
-		if (gsw->mode == ZEBRA_SWITCHPORT_MODE_ACCESS &&
-		    gsw->access_vlan != msw->access_vlan) {
-			snprintf(reason, reason_len,
-				 "access VLAN mismatch (%u vs %u)",
-				 gsw->access_vlan, msw->access_vlan);
-			return false;
-		}
-		if (gsw->mode == ZEBRA_SWITCHPORT_MODE_TRUNK) {
-			if (gsw->native_vlan != msw->native_vlan) {
-				snprintf(reason, reason_len,
-					 "native VLAN mismatch (%u vs %u)",
-					 gsw->native_vlan, msw->native_vlan);
-				return false;
-			}
-			if (bf_cmp(gsw->trunk_allow, msw->trunk_allow)) {
-				snprintf(reason, reason_len,
-					 "trunk allowed VLAN mismatch");
-				return false;
-			}
-		}
 	}
 
 	/* TAP-backed LACP groups may not have an MTU populated yet; zero
@@ -504,28 +488,55 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 	group = zebra_lacp_group_get(msg->group);
 	group->mode = msg->mode;
 
-	/* 确保数据面组已存在：配置阶段 GROUP_CREATE 失败时在这里补建。 */
-	if (msg->member_count && !group->created) {
-		if (zebra_switch_hal_lag_apply(
-			    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, group->mode,
-			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0) {
-			group->created = true;
-			zlog_info("zebra: LACP aggregator %s created",
-				  group->name);
-		}
-	} else if (msg->member_count && !hsl_lag_group_find(group->name)) {
-		if (zebra_switch_hal_lag_apply(
-			    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, group->mode,
-			    group->name, NULL, 0, false, 0, 0, NULL, NULL) == 0) {
-			struct interface *agg_if =
-				if_lookup_by_name(group->name, VRF_DEFAULT);
+	/*
+	 * 若本组尚未确定类型/profile（例如 zebra 重启后由 lacpd 上报补建，
+	 * 或配置阶段的 GROUP_CREATE 失败在此补建）：先用首个成员口确定
+	 * AGG 的 L2/L3 类型与 L2 profile，再按该属性补建 HSL 组，避免组先按
+	 * 默认 L3 建成后又切换。
+	 */
+	if (msg->member_count && !group->profile_inited) {
+		struct interface *agg_if =
+			if_lookup_by_name(group->name, VRF_DEFAULT);
 
-			if (agg_if && agg_if->ifindex != IFINDEX_INTERNAL)
-				(void)hsl_lag_group_set_ifindex(
-					group->name, agg_if->ifindex);
-			zlog_info("zebra: LACP aggregator %s created (retry)",
-				  group->name);
+		for (i = 0; i < msg->member_count; i++) {
+			const struct zebra_lacp_member_msg *m =
+				&msg->members[i];
+			struct interface *mifp =
+				if_lookup_by_name(m->name, VRF_DEFAULT);
+
+			if (agg_if && agg_if->info && mifp) {
+				lag_group_inherit_profile(agg_if, mifp, group);
+				snprintf(group->first_member,
+					 sizeof(group->first_member), "%s",
+					 m->name);
+				break;
+			}
 		}
+	}
+
+	/* 确保数据面组已存在：配置阶段 GROUP_CREATE 失败时在这里补建。 */
+	if (msg->member_count && (!group->created ||
+				  !hsl_lag_group_find(group->name))) {
+		/* 补建路径同样携带 AGG 初始 switchport 属性（首个成员口
+		 * 决定的 L2/L3 类型与 L2 profile）。 */
+		uint16_t swp = group->inherited_l2 ? group->inherited_vlan : 0;
+		struct interface *agg_if =
+			if_lookup_by_name(group->name, VRF_DEFAULT);
+
+		if (zebra_switch_hal_lag_group_create(group->mode,
+						      group->name,
+						      swp) == HSL_OK) {
+			if (!group->created)
+				zlog_info("zebra: LACP aggregator %s created",
+					  group->name);
+			else
+				zlog_info("zebra: LACP aggregator %s created (retry)",
+					  group->name);
+			if (agg_if && agg_if->ifindex != IFINDEX_INTERNAL)
+				(void)hsl_lag_group_set_ifindex(group->name,
+								agg_if->ifindex);
+		}
+		group->created = true;
 	}
 
 	for (member = group->members; member; member = member->next)
@@ -540,8 +551,17 @@ void zebra_lacp_apply(const struct zebra_lacp_msg *msg)
 		gifp = if_lookup_by_name(group->name, VRF_DEFAULT);
 		mifp = if_lookup_by_name(m->name, VRF_DEFAULT);
 
-		if (gifp && mifp && lag_group_profile_empty(gifp))
-			lag_group_adopt_profile(gifp, mifp);
+		/*
+		 * 首个成员（即便为 L3）决定 AGG 的 L2/L3 类型与 L2 profile：
+		 * 用显式 profile_inited 标记判断是否首次确定，不能用
+		 * “profile 是否为空”推断（首个成员为 L3 时 profile 看起来
+		 * 为空，但 AGG 类型已确定为 L3）。
+		 */
+		if (gifp && mifp && !group->profile_inited) {
+			lag_group_inherit_profile(gifp, mifp, group);
+			snprintf(group->first_member,
+				 sizeof(group->first_member), "%s", m->name);
+		}
 
 		if (gifp && mifp &&
 		    !lag_profile_match(gifp, mifp, reason, sizeof(reason))) {
@@ -968,10 +988,15 @@ static void zebra_lag_kernel_bond_created(struct interface *agg,
 	group = zebra_lacp_group_find(agg->name);
 	if (group) {
 		group->kernel_bond = true;
-		/* 内核 bond 就绪：把真实 ifindex 登记给 HSL（switchport 用）。 */
+		/*
+		 * 内核 bond 就绪：把真实 ifindex 登记给 HSL（switchport 用）。
+		 * HSL 按继承属性 rekey/注册（保持 L2/L3 类型），随后把当前
+		 * AGG 上的 switchport/VLAN 配置重放到数据面。
+		 */
 		if (agg->ifindex != IFINDEX_INTERNAL)
 			(void)hsl_lag_group_set_ifindex(group->name,
 							agg->ifindex);
+		zebra_switchport_replay(agg);
 	}
 	zlog_info("zebra: agg port %s kernel bond ready (ifindex=%u)", agg->name,
 		  agg->ifindex);
@@ -1013,6 +1038,25 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 		(void)zebra_lacp_channel_group_unset(ifp);
 
 	/*
+	 * 成员口类型一致性校验（在创建组/接口前拦截）：
+	 *   首个成员决定 AGG 的 L2/L3 类型；已有成员的组再加入新成员时，
+	 *   新成员的 L2/L3 类型必须与目标 AGG 一致，否则直接拒绝（避免创建
+	 *   组/接口后再被 lacpd 上报拒绝产生不一致状态）。
+	 */
+	{
+		struct zebra_lacp_group *tg = zebra_lacp_group_find(gname);
+		bool member_l2 = (ifp->info &&
+				  ((struct zebra_if *)ifp->info)
+					  ->switchport.enabled);
+
+		if (tg && tg->profile_inited && tg->inherited_l2 != member_l2) {
+			zlog_err("zebra: LAG %s member %s rejected: switchport mode mismatch",
+				 gname, ifp->name);
+			return -EINVAL;
+		}
+	}
+
+	/*
 	 * 3) agg 端口：由 zebra 创建（不是 lacpd 的 TAP）。
 	 *
 	 * FRR 的 agg 端口是伪接口（无 Linux ifindex，ifindex=IFINDEX_INTERNAL）；
@@ -1030,6 +1074,55 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 		}
 		zlog_info("zebra: created agg port %s", gname);
 	}
+	/* 若 YANG 中已有 interface agg<N> 节点（如 AGG 上的 VLAN 子配置），
+	 * 重新登记其 running entry 指向新建/复用的 agg ifp。 */
+	zebra_lag_nb_set_if_entry(gname, agg);
+	/*
+	 * 4) 先确定 AGG 初始 L2/L3 属性并创建数据面组：
+	 *   - 首个成员口（含三层口）决定 AGG 的 L2/L3 类型与 L2 profile；
+	 *     之后成员只做一致性校验，不再覆盖；
+	 *   - 创建 HSL 组时直接携带该属性（不再先按 L3 创建再切换），
+	 *     随后登记 AGG ifindex（合成 ifindex，若内核 bond 已存在则为
+	 *     真实 ifindex）即按属性注册 hsl_if/packet 端口。
+	 */
+	members_before = zebra_lag_cfg_member_count(group_id);
+	group = zebra_lacp_group_get(gname);
+	if (!group->profile_inited) {
+		lag_group_inherit_profile(agg, ifp, group);
+		snprintf(group->first_member, sizeof(group->first_member), "%s",
+			 ifp->name);
+	}
+	{
+		uint16_t swp = group->inherited_l2 ? group->inherited_vlan : 0;
+
+		/*
+		 * 数据面下发失败（如 VPP 侧建组失败）只告警、不拒绝 NB 事务：
+		 * 配置/接口/协议状态仍保留，lacpd 上报 selected 时会再次尝试
+		 * MEMBER_UPDATE（幂等），避免一次瞬时失败让 CLI 配置不生效或
+		 * 触发 NB 反复重试。
+		 */
+		if (zebra_switch_hal_lag_group_create(mode, gname, swp) !=
+		    HSL_OK)
+			zlog_warn("zebra: LAG %s create failed in HAL (deferred to LACP update)",
+				  gname);
+	}
+	group->mode = mode;
+	/* 记录组配置/接口（group->created 仅表示配置已下发过）。 */
+	group->created = true;
+	if (agg && agg->ifindex == IFINDEX_INTERNAL) {
+		/* 先分配合成 ifindex，让 HSL 立即按属性登记 AGG（真实 ifindex
+		 * 在内核 bond 就绪后由 zebra_lag_kernel_bond_created rekey）。 */
+		agg->ifindex = ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE |
+			       (ifindex_t)group_id;
+		if (agg->state) {
+			lyd_free_all(agg->state);
+			agg->state = NULL;
+		}
+	}
+	if (agg && agg->ifindex != IFINDEX_INTERNAL)
+		(void)hsl_lag_group_set_ifindex(gname, agg->ifindex);
+	if (group->inherited_l2)
+		zebra_switchport_replay(agg);
 	/*
 	 * 创建内核 bond（aggN，XOR）：dplane 异步发 RTM_NEWLINK，结果回来自
 	 * zebra_lag_dplane_result()；ifindex/MAC 随后由内核真实值同步。先不
@@ -1055,6 +1148,21 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 				zebra_lag_kernel_bond_created(
 					agg, (ifindex_t)exist_idx);
 			} else {
+				/*
+				 * 内核 bond 尚未创建：先登记合成 ifindex 到 HSL，
+				 * 保证建组后 AGG 立即按继承属性注册 hsl_if/packet
+				 * 并拿到数据面 VLAN 配置；内核 bond 就绪后再 rekey
+				 * 到真实 ifindex（保持属性）。
+				 */
+				if (agg->ifindex == IFINDEX_INTERNAL) {
+					agg->ifindex =
+						ZEBRA_LAG_SYNTHETIC_IFINDEX_BASE |
+						(ifindex_t)group_id;
+					if (agg->state) {
+						lyd_free_all(agg->state);
+						agg->state = NULL;
+					}
+				}
 				(void)dplane_bond_set(
 					gname, (uint8_t)group_id,
 					ZEBRA_LAG_KERNEL_BOND_MTU, true);
@@ -1074,32 +1182,18 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 		zebra_lag_sync_if_send(agg);
 	}
 
-	/* 4) HSL/VPP 数据面：建组（幂等）+ 加成员（初始未选中）。 */
-	members_before = zebra_lag_cfg_member_count(group_id);
-	/*
-	 * 数据面下发失败（如 VPP 侧建组失败）只告警、不拒绝 NB 事务：
-	 * 配置/接口/协议状态仍保留，lacpd 上报 selected 时会再次尝试
-	 * MEMBER_UPDATE（幂等），避免一次瞬时失败让 CLI 配置不生效或
-	 * 触发 NB 反复重试。
-	 */
-	if (zebra_switch_hal_lag_apply(
-		    ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE, mode, gname, NULL, 0,
-		    false, 0, 0, NULL, NULL) != HSL_OK)
-		zlog_warn("zebra: LAG %s create failed in HAL (deferred to LACP update)",
-			  gname);
-	group = zebra_lacp_group_get(gname);
-	group->mode = mode;
-	/* 记录组配置/接口（group->created 仅表示配置已下发过）。 */
-	group->created = true;
-	/* 把 agg 端口的合成 ifindex 登记到 HSL 聚合组（switchport 用）。 */
-	if (agg && agg->ifindex != IFINDEX_INTERNAL)
-		(void)hsl_lag_group_set_ifindex(gname, agg->ifindex);
-
+	/* 4.1) 向 HSL 加成员（初始未选中）。 */
 	if (zebra_switch_hal_lag_apply(
 		    ZEBRA_SWITCH_HAL_LACP_MEMBER_ADD, mode, gname, ifp->name,
 		    ifp->ifindex, false, 0, 0, NULL, NULL) != HSL_OK)
 		zlog_warn("zebra: LAG %s member %s add failed in HAL",
 			  gname, ifp->name);
+	/*
+	 * 配置成功即标记成员口（zif->lag_member/lag_group、接口 status 的
+	 * ZEBRA_INTERFACE_LAG_MEMBER 标志），不等 lacpd 上报：成员口的
+	 * switchport/VLAN/IP 配置锁定（NB VALIDATE 与 CLI）立即生效。
+	 */
+	zebra_lag_member_flag(ifp, true, gname);
 	/* 同步 zebra 侧 LACP 成员簿记：成员已加入组（enabled 等 lacpd 上报）。 */
 	{
 		struct zebra_lacp_member *lm =
@@ -1130,6 +1224,90 @@ int zebra_lacp_channel_group_set(struct interface *ifp, uint16_t group_id,
 }
 
 /*
+ * 清除 running-config 中指定接口节点及其子树的 NB running entry。
+ *
+ * 背景：agg<N> 接口对象由 channel-group 动态创建/删除（if_delete 释放
+ * ifp 与 zebra_if）。若 running-config 中仍保留 interface agg<N> 节点
+ * （如 AGG 上的 switchport VLAN 子配置），其子节点（switchport/mode 等）
+ * 仍登记了指向已释放 ifp 的 running entry；后续任何 NB VALIDATE 通过
+ * nb_running_get_entry() 会拿到悬空指针并导致 zebra 段错误
+ * （曾观察到 lib_interface_zebra_switchport_mode_modify SIGSEGV）。
+ * 删除 agg 接口对象前先清除这些登记，避免悬空指针。
+ */
+struct zebra_lag_nb_clear_ctx {
+	struct list *nodes;
+};
+typedef struct zebra_lag_nb_clear_ctx zebra_lag_nb_clear_ctx_t;
+
+static int zebra_lag_nb_clear_collect_cb(const struct lyd_node *dnode,
+					 void *arg)
+{
+	zebra_lag_nb_clear_ctx_t *ctx = arg;
+
+	if (ctx && ctx->nodes)
+		listnode_add(ctx->nodes, (void *)dnode);
+	return YANG_ITER_CONTINUE;
+}
+
+static void zebra_lag_nb_clear_if_entries(const char *gname)
+{
+	char ifpath[XPATH_MAXLEN];
+	struct lyd_node *ifdnode;
+	zebra_lag_nb_clear_ctx_t ctx;
+	struct listnode *ln, *nln;
+
+	if (!gname || !running_config || !running_config->dnode)
+		return;
+	snprintf(ifpath, sizeof(ifpath),
+		 "/frr-interface:lib/interface[name='%s']", gname);
+	ifdnode = yang_dnode_get(running_config->dnode, ifpath);
+	if (!ifdnode)
+		return;
+
+	ctx.nodes = list_new();
+	yang_dnode_iterate(zebra_lag_nb_clear_collect_cb, &ctx, ifdnode,
+			   ".");
+	/*
+	 * 先清子节点再清接口节点（nb_running_clear_entry 单个清除；
+	 * 顺序对 hash_release 无依赖，但先子后父更直观）。
+	 */
+	for (ln = listhead(ctx.nodes); ln; ln = nln) {
+		const struct lyd_node *child = listgetdata(ln);
+
+		nln = ln->next;
+		if (child)
+			nb_running_clear_entry(child);
+	}
+	list_delete(&ctx.nodes);
+	nb_running_clear_entry(ifdnode);
+}
+
+/*
+ * 为 running-config 中已存在的 interface agg<N> 节点重新登记 nb running
+ * entry（对应新建/复用的 agg ifp）。
+ *
+ * 说明：agg 接口对象由 channel-group 动态创建/删除；删除时
+ * zebra_lag_nb_clear_if_entries() 清掉了接口节点及子节点的 running entry
+ * （避免悬空 ifp），若 YANG 中仍保留 interface agg<N> 节点（例如 AGG 上的
+ * VLAN 子配置），再次配置 channel-group 重建 agg 接口时需要把接口节点的
+ * entry 重新指向新 ifp，供后续 NB 回调查找。
+ */
+static void zebra_lag_nb_set_if_entry(const char *gname, struct interface *agg)
+{
+	char ifpath[XPATH_MAXLEN];
+	struct lyd_node *ifdnode;
+
+	if (!gname || !agg || !running_config || !running_config->dnode)
+		return;
+	snprintf(ifpath, sizeof(ifpath),
+		 "/frr-interface:lib/interface[name='%s']", gname);
+	ifdnode = yang_dnode_get(running_config->dnode, ifpath);
+	if (!ifdnode)
+		return;
+	nb_running_set_entry(ifdnode, agg);
+}
+
+/*
  * 撤销成员口的 channel-group：
  *   1) 通知 lacpd（del）；
  *   2) HSL/VPP：MEMBER_DEL；若组已无成员则 GROUP_DELETE，并删除 agg<N> 接口。
@@ -1156,6 +1334,8 @@ int zebra_lacp_channel_group_unset(struct interface *ifp)
 	(void)zebra_switch_hal_lag_apply(
 		ZEBRA_SWITCH_HAL_LACP_MEMBER_DEL, mode, gname, ifp->name,
 		ifp->ifindex, false, 0, 0, NULL, NULL);
+	/* 成员口离开组：清除成员标记（恢复 switchport/VLAN/IP 可配置）。 */
+	zebra_lag_member_flag(ifp, false, NULL);
 
 	/* 从配置库删除 */
 	for (prev = &zebra_lag_cfgs; *prev; prev = &(*prev)->next) {
@@ -1184,6 +1364,9 @@ int zebra_lacp_channel_group_unset(struct interface *ifp)
 				(void)dplane_bond_set(gname, (uint8_t)gid,
 						      0, false);
 			zebra_lag_sync_if_del(agg);
+			/* 清除 running entry 中指向即将释放 agg ifp 的登记，
+			 * 避免残留 switchport 等子节点 VALIDATE 悬空指针崩溃。 */
+			zebra_lag_nb_clear_if_entries(gname);
 			if_delete(&agg);
 			zlog_info("zebra: deleted agg port %s", gname);
 		}
@@ -1233,6 +1416,61 @@ static int zebra_lag_nb_apply(struct nb_cb_modify_args *args,
 	return NB_OK;
 }
 
+/*
+ * 校验成员口 channel-group 的 L2/L3 类型一致性（NB VALIDATE 阶段，
+ * 在配置提交前拦截；对应运行期 lacpd 上报时的 lag_profile_match）。
+ * 首个成员决定 AGG 类型；已有 AGG（或已有首个成员）时新成员的 L2/L3
+ * 类型必须与 AGG 一致。
+ */
+static int zebra_lag_member_type_validate(struct nb_cb_modify_args *args)
+{
+	struct interface *ifp;
+	char gname[IFNAMSIZ];
+	uint16_t gid;
+	struct zebra_lacp_group *tg;
+	struct interface *agg;
+	bool member_l2, group_l2;
+
+	if (!yang_dnode_exists(args->dnode, "../group-id"))
+		return NB_OK;
+	ifp = nb_running_get_entry(args->dnode, NULL, false);
+	if (!ifp || !ifp->info)
+		return NB_OK;
+	gid = yang_dnode_get_uint16(args->dnode, "../group-id");
+	if (gid == 0 || gid > 4096)
+		return NB_OK;
+	zebra_lag_group_name(gid, gname, sizeof(gname));
+
+	member_l2 = ((struct zebra_if *)ifp->info)->switchport.enabled;
+
+	tg = zebra_lacp_group_find(gname);
+	if (tg && tg->profile_inited) {
+		group_l2 = tg->inherited_l2;
+	} else {
+		/*
+		 * 组对象尚未创建（例如 mgmtd replay 时 interface aggN 节点先于
+		 * channel-group）：AGG 若已有 switchport 配置（YANG）按 L2。
+		 * 否则首个成员决定 AGG 类型，不拒绝。
+		 */
+		agg = if_lookup_by_name(gname, VRF_DEFAULT);
+		if (!agg || !agg->info)
+			return NB_OK;
+		group_l2 = ((struct zebra_if *)agg->info)->switchport.enabled;
+		if (!group_l2 && !tg)
+			return NB_OK;
+	}
+
+	if (group_l2 != member_l2) {
+		snprintfrr(args->errmsg, args->errmsg_len,
+			   "%s: cannot add to %s: switchport mode mismatch "
+			   "(agg is %s, member is %s)",
+			   ifp->name, gname, group_l2 ? "L2" : "L3",
+			   member_l2 ? "L2" : "L3");
+		return NB_ERR_VALIDATION;
+	}
+	return NB_OK;
+}
+
 int lib_interface_zebra_lag_create(struct nb_cb_create_args *args)
 {
 	if (args->event == NB_EV_VALIDATE) {
@@ -1246,6 +1484,9 @@ int lib_interface_zebra_lag_create(struct nb_cb_create_args *args)
 				   ifp->name);
 			return NB_ERR_VALIDATION;
 		}
+		if (zebra_lag_member_type_validate(
+			    (struct nb_cb_modify_args *)args) != NB_OK)
+			return NB_ERR_VALIDATION;
 	}
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
@@ -1268,6 +1509,8 @@ int lib_interface_zebra_lag_destroy(struct nb_cb_destroy_args *args)
 
 int lib_interface_zebra_lag_group_id_modify(struct nb_cb_modify_args *args)
 {
+	if (args->event == NB_EV_VALIDATE)
+		return zebra_lag_member_type_validate(args);
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 	return zebra_lag_nb_apply(args, "group-id");

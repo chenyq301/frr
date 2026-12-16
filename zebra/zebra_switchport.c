@@ -33,6 +33,35 @@ switchport_of(struct interface *ifp)
 	return &zif->switchport;
 }
 
+/*
+ * 判断接口是否为 LAG 成员口（含防御检查，供运行期/校验复用）。
+ * 成员口禁止 switchport/no switchport 及所有 switchport 子命令（含 VLAN
+ * 配置）和 IP 配置；VLAN 配置应在 AGG 上完成，IP 地址应在 AGG 上配置。
+ */
+bool zebra_switchport_if_is_lag_member(const struct interface *ifp)
+{
+	const struct zebra_if *zif;
+
+	if (!ifp || !ifp->info)
+		return false;
+	zif = ifp->info;
+	if (zif->ifp != ifp)
+		return false;
+	return zif->lag_member || (zif->lag_group && zif->lag_group[0]) ||
+	       zebra_if_is_lag_member(ifp);
+}
+
+/*
+ * 判断接口是否为 AGG 聚合口（agg<N>）。
+ * AGG 自身禁止 switchport / no switchport 模式开关，但允许在 AGG 上
+ * 配置 VLAN 相关子命令（switchport mode/access vlan/trunk...）及 IP 地址；
+ * AGG 的 L2/L3 类型由首个成员口继承并在创建时直接携带给 HSL。
+ */
+bool zebra_switchport_if_is_agg(const struct interface *ifp)
+{
+	return ifp && hsl_lag_name_valid(ifp->name);
+}
+
 static bool switchport_locked(const struct interface *ifp)
 {
 	const struct zebra_if *zif;
@@ -57,11 +86,52 @@ static bool switchport_locked(const struct interface *ifp)
 	return false;
 }
 
+/*
+ * 成员口 switchport/VLAN 配置 NB VALIDATE 校验：
+ *   成员口禁止 switchport/no switchport 及所有 switchport 子命令（含 VLAN
+ *   配置）；VLAN 配置应在 AGG（如 aggN）上完成。
+ * 提示中给出所属 AGG 名（zif->lag_group），便于用户切换到 AGG 操作。
+ */
+/*
+ * 判断 switchport 相关 NB 节点所属接口在 YANG 配置中是否配置了
+ * channel-group（frr-zebra:zebra/lag 容器存在）。
+ * 用于成员口锁定兜底：即使运行期成员标记未置（如 lacpd 拒绝/重启），
+ * 只要接口配置了 channel-group，仍禁止 switchport/VLAN 配置。
+ * 实现：沿 dnode 的 parent 链找到 interface（含 name 键）节点，再检查
+ * 其 frr-zebra:zebra/lag 容器是否存在。
+ */
+static bool switchport_dnode_is_lag_cfg(const struct lyd_node *dnode)
+{
+	const struct lyd_node *node;
+
+	for (node = dnode; node; node = lyd_parent(node)) {
+		const struct lyd_node *child;
+
+		if (!node->schema ||
+		    strcmp(node->schema->name, "interface") != 0)
+			continue;
+		LY_LIST_FOR (lyd_child(node), child) {
+			if (child->schema && child->schema->name &&
+			    strcmp(child->schema->name, "lag") == 0)
+				return true;
+		}
+		return false;
+	}
+	return false;
+}
+
 #define SWITCHPORT_NB_LAG_CHECK(args)                                          \
 	do {                                                                   \
 		if ((args)->event == NB_EV_VALIDATE) {                         \
 			struct interface *ifp = nb_running_get_entry(          \
 				(args)->dnode, NULL, false);                   \
+			if (switchport_dnode_is_lag_cfg((args)->dnode)) {      \
+				snprintfrr((args)->errmsg,                    \
+					   (args)->errmsg_len,                   \
+					   "%s: switchport/VLAN configuration is not allowed on a LAG member; configure it on the agg port", \
+					   ifp ? ifp->name : "interface");     \
+				return NB_ERR_VALIDATION;                      \
+			}                                                      \
 			/*                                                    \
 			 * 防御：VALIDATE 阶段 ifp 可能已释放/ifp->info 为悬空， \
 			 * 校验 ifp->info 反指 zif->ifp == ifp 后再读 LAG 标记，\
@@ -75,9 +145,16 @@ static bool switchport_locked(const struct interface *ifp)
 					snprintfrr(                            \
 						(args)->errmsg,                \
 						(args)->errmsg_len,            \
-						"%s is a member of %s; L2 configuration is not allowed", \
+						"%s is a member of %s; switchport/VLAN configuration is not allowed, configure it on %s", \
 						ifp->name,                     \
-						zif->lag_group ? zif->lag_group : "-"); \
+						zif->lag_group &&              \
+							zif->lag_group[0]      \
+							? zif->lag_group       \
+							: "the agg port",      \
+						zif->lag_group &&              \
+							zif->lag_group[0]      \
+							? zif->lag_group       \
+							: "the agg port");     \
 					return NB_ERR_VALIDATION;              \
 				}                                              \
 			}                                                      \
@@ -331,6 +408,17 @@ int zebra_switchport_enable(struct interface *ifp, bool enable)
 		zebra_switchport_init(cfg);
 	if (switchport_locked(ifp))
 		return -EBUSY;
+	/*
+	 * AGG 自身禁止 switchport / no switchport 模式切换：
+	 * AGG 的 L2/L3 类型由首个成员口继承（创建时直接携带属性给 HSL），
+	 * 不允许通过 switchport/no switchport 再切换；AGG 上允许 VLAN 相关
+	 * 子配置（mode/access/trunk...），由 zebra_switchport_set_* 处理。
+	 */
+	if (zebra_switchport_if_is_agg(ifp)) {
+		zlog_warn("zebra: %s: switchport/no switchport is not allowed on agg port",
+			  ifp->name);
+		return -EPERM;
+	}
 
 	if (enable && zebra_mirror_is_dest(ifp))
 		return -EBUSY;
@@ -627,6 +715,36 @@ void zebra_switch_if_fini(struct interface *ifp, struct zebra_if *zif)
  * Northbound callbacks
  * ------------------------------------------------------------------------- */
 
+/*
+ * 成员口禁止配置 IP 地址（运行期兜底；CLI/NB VALIDATE 已拦）。
+ * IP 地址应配置在 AGG 端口上。
+ */
+int zebra_switchport_reject_member_ip(const struct interface *ifp,
+				      char *errmsg, size_t errmsg_len)
+{
+	const struct zebra_if *zif;
+
+	if (!ifp || !ifp->info)
+		return 0;
+	zif = ifp->info;
+	if (zif->ifp != ifp)
+		return 0;
+	if (!(zif->lag_member || (zif->lag_group && zif->lag_group[0]) ||
+	      zebra_if_is_lag_member(ifp)))
+		return 0;
+	if (errmsg && errmsg_len)
+		snprintfrr(errmsg, errmsg_len,
+			   "%s is a member of %s; IP address configuration is not allowed, configure it on %s",
+			   ifp->name,
+			   zif->lag_group && zif->lag_group[0]
+				   ? zif->lag_group
+				   : "the agg port",
+			   zif->lag_group && zif->lag_group[0]
+				   ? zif->lag_group
+				   : "the agg port");
+	return -EPERM;
+}
+
 static int switchport_nb_error(char *errmsg, size_t errmsg_len,
 			       const char *fmt, ...)
 {
@@ -648,6 +766,37 @@ static int switchport_nb_error(char *errmsg, size_t errmsg_len,
  *     （那是内核自动地址，如 link-local）。
  * 这样“删掉 IP 后立刻 switchport”不会因为残留的 link-local 被误拒。
  */
+
+
+/*
+ * AGG 上 VLAN 子命令（mode/access-vlan/trunk...）NB VALIDATE 校验：
+ *   - AGG 类型由首个成员口继承（L2/L3）。AGG 为 L3 时（zebra_if.switchport
+ *     .enabled == false）不允许配置 VLAN 子命令，给出明确提示（与成员口
+ *     提示区分）；AGG 为 L2 时允许在 AGG 上配置 VLAN。
+ *   - 成员口由 SWITCHPORT_NB_LAG_CHECK 已拦截。
+ * 普通物理口/成员口由 existing 逻辑处理（非 switchport 由 APPLY 阶段
+ * zebra_switchport_set_* 返回 -EINVAL）。
+ */
+#define SWITCHPORT_NB_AGG_L3_CHECK(args)                                       \
+	do {                                                                   \
+		if ((args)->event == NB_EV_VALIDATE) {                         \
+			struct interface *ifp = nb_running_get_entry(          \
+				(args)->dnode, NULL, false);                   \
+			if (ifp && ifp->info &&                        \
+			    ((struct zebra_if *)ifp->info)->ifp == ifp) {  \
+				const struct zebra_if *zif = ifp->info;        \
+				if (zebra_switchport_if_is_agg(ifp) &&         \
+				    !zif->switchport.enabled) {                \
+					snprintfrr(                            \
+						(args)->errmsg,                \
+						(args)->errmsg_len,            \
+						"%s is an L3 agg port (inherited from its first member); VLAN configuration is only allowed on an L2 agg port", \
+						ifp->name);                    \
+					return NB_ERR_VALIDATION;              \
+				}                                              \
+			}                                                      \
+		}                                                              \
+	} while (0)
 
 int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 {
@@ -675,6 +824,15 @@ int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 		ifp = nb_running_get_entry(args->dnode, NULL, false);
 		if (!ifp)
 			return NB_OK;
+		/*
+		 * AGG 端口的 switchport 容器仅作为 VLAN 子配置（mode/access/
+		 * trunk）的承载：AGG 自身禁止 switchport/no switchport 模式
+		 * 开关（CLI 层 switchport_cmd 已拦截，返回明确警告）；AGG 的
+		 * L2/L3 类型由首个成员口继承（建组时直接携带属性给 HSL），
+		 * 容器存在与否不改变其类型，因此这里放行。
+		 */
+		if (zebra_switchport_if_is_agg(ifp))
+			return NB_OK;
 		if (switchport_has_user_ip(ifp))
 			return switchport_nb_error(
 				args->errmsg, args->errmsg_len,
@@ -694,7 +852,19 @@ int lib_interface_zebra_switchport_create(struct nb_cb_create_args *args)
 		return NB_OK;
 	}
 
+	/*
+	 * AGG 端口：switchport 容器仅作为 VLAN 子配置承载，不触发 L2/L3
+	 * 切换（AGG 类型由首个成员口继承），直接返回成功。
+	 */
+	if (zebra_switchport_if_is_agg(ifp))
+		return NB_OK;
+
 	ret = zebra_switchport_enable(ifp, true);
+	if (ret == -EPERM && zebra_switchport_if_is_agg(ifp))
+		return switchport_nb_error(
+			args->errmsg, args->errmsg_len,
+			"%s is an agg port; switchport/no switchport is not allowed on agg port",
+			ifp->name);
 	if (ret == -EADDRINUSE)
 		return switchport_nb_error(
 			args->errmsg, args->errmsg_len,
@@ -714,6 +884,12 @@ int lib_interface_zebra_switchport_destroy(struct nb_cb_destroy_args *args)
 	SWITCHPORT_NB_LAG_CHECK(args);
 	struct interface *ifp;
 
+	/*
+	 * AGG 端口：switchport 容器销毁仅表示承载容器移除（CLI 已拦截
+	 * switchport/no switchport 开关），不改变 AGG 继承的 L2/L3 类型。
+	 */
+	if (args->event == NB_EV_VALIDATE)
+		return NB_OK;
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
@@ -721,6 +897,8 @@ int lib_interface_zebra_switchport_destroy(struct nb_cb_destroy_args *args)
 	if (!ifp)
 		return NB_OK;
 
+	if (zebra_switchport_if_is_agg(ifp))
+		return NB_OK;
 	(void)zebra_switchport_enable(ifp, false);
 	return NB_OK;
 }
@@ -728,6 +906,7 @@ int lib_interface_zebra_switchport_destroy(struct nb_cb_destroy_args *args)
 int lib_interface_zebra_switchport_mode_modify(struct nb_cb_modify_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 	enum zebra_switchport_mode mode;
 	int ret;
@@ -753,6 +932,7 @@ int lib_interface_zebra_switchport_mode_destroy(
 	struct nb_cb_destroy_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -770,6 +950,7 @@ int lib_interface_zebra_switchport_access_vlan_modify(
 	struct nb_cb_modify_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 	int ret;
@@ -798,6 +979,7 @@ int lib_interface_zebra_switchport_access_vlan_destroy(
 	struct nb_cb_destroy_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -841,6 +1023,7 @@ int lib_interface_zebra_switchport_trunk_native_vlan_modify(
 	struct nb_cb_modify_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 	int ret;
@@ -869,6 +1052,7 @@ int lib_interface_zebra_switchport_trunk_native_vlan_destroy(
 	struct nb_cb_destroy_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 
 	if (args->event != NB_EV_APPLY)
@@ -886,6 +1070,7 @@ int lib_interface_zebra_switchport_trunk_allow_vlan_create(
 	struct nb_cb_create_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 	int ret;
@@ -914,6 +1099,7 @@ int lib_interface_zebra_switchport_trunk_allow_vlan_destroy(
 	struct nb_cb_destroy_args *args)
 {
 	SWITCHPORT_NB_LAG_CHECK(args);
+	SWITCHPORT_NB_AGG_L3_CHECK(args);
 	struct interface *ifp;
 	uint16_t vlan_id;
 

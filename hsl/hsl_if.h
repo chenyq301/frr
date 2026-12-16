@@ -15,6 +15,7 @@
 
 #include "hsl_sdk_ctc.h"
 #include "hsl_types.h"
+#include <stdbool.h>
 
 #define HSL_IF_MAX_ENTRIES 512
 #define HSL_IF_MIN_VLAN 1
@@ -53,9 +54,27 @@ struct hsl_if_entry {
 void hsl_if_init(void);
 void hsl_if_fini(void);
 
-/* Port mapping: board bring-up or if_add can register physical ports. */
+/*
+ * Port mapping: board bring-up or if_add can register physical ports.
+ */
 int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 		   uint16_t vlan, uint16_t l3if_id, const char *name);
+/*
+ * 带初始 switchport 属性的端口注册（聚合口初始化直接带 L2/L3 属性用）。
+ *
+ * switchport:
+ *   - 仅对 HSL_IF_TYPE_AGG 有意义（0=三层聚合口 L3，非 0=二层聚合口 L2）；
+ *   - 物理口/SVI 忽略该参数（物理口默认 L3，后续由 hsl_vlan_port_apply
+ *     切换；SVI 固定 SVI 角色）。
+ *   - 聚合口按该属性直接初始化 packet 端口角色（L2 / SVI_MEMBER / L3），
+ *     避免先按 L3 注册再切换的中间状态。L2 聚合口的 VLAN 成员关系
+ *     （access VLAN 等）由后续 hsl_vlan_port_apply 下发，L2 角色在
+ *     无 SVI 时为纯 L2，有 SVI 时由 hsl_vlan_port_apply 刷新为 SVI_MEMBER。
+ * 其余参数语义同 hsl_if_map_add()。
+ */
+int hsl_if_map_add_attr(uint8_t type, uint32_t ifindex, uint32_t gport,
+			uint16_t vlan, uint16_t l3if_id, const char *name,
+			bool switchport);
 int hsl_if_map_del(uint32_t ifindex);
 
 /*

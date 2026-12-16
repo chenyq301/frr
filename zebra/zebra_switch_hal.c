@@ -1118,6 +1118,8 @@ int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
 	case ZEBRA_SWITCH_HAL_LACP_GROUP_CREATE:
 		if (hsl_lag_group_find(group))
 			return HSL_OK;
+		/* 直接 GROUP_CREATE 路径默认 L3 聚合口（属性继承走
+		 * zebra_switch_hal_lag_group_create）。 */
 		if (hsl_lag_group_create(group, hal_mode,
 					 HSL_LAG_HASH_SRC_DST_IP, 0,
 					 &lag_id) != HSL_OK)
@@ -1179,6 +1181,49 @@ int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
 	}
 
 	return HSL_ERR_INVAL;
+}
+
+/*
+ * 带 AGG 初始 switchport 属性创建聚合组（zebra_lacp.c 建组/补建路径调用）。
+ *
+ * 功能：
+ *   - 按首个成员口继承的 L2/L3 属性（switchport_vlan）创建 HSL LAG 组；
+ *   - 组已存在时幂等返回 HSL_OK（不覆盖已有组的属性）。
+ * 参数：
+ *   mode            : 0=STATIC，其余=LACP；
+ *   group           : agg<N> 名；
+ *   switchport_vlan : 0=L3；1..4094=L2（access VLAN）。
+ * 注意：
+ *   - HSL 仅保存该属性用于聚合口注册 hsl_if/packet 端口时直接设置
+ *     L2/L3 角色，VLAN 成员关系仍由后续 switchport 数据面配置（AGG 上
+ *     的 VLAN 配置或首个成员继承）下发；
+ *   - 该函数不操作 zebra 接口对象，调用方负责 HSL 组创建后登记 ifindex。
+ */
+int zebra_switch_hal_lag_group_create(uint8_t mode, const char *group,
+				      uint16_t switchport_vlan)
+{
+	struct hsl_lag_group *lag;
+	uint32_t lag_id = 0;
+	uint8_t hal_mode = mode == 0 ? HSL_LAG_MODE_STATIC : HSL_LAG_MODE_LACP;
+
+	if (!group)
+		return HSL_ERR_INVAL;
+	if (switchport_vlan > ZEBRA_SWITCH_VLAN_MAX)
+		return HSL_ERR_INVAL;
+
+	hsl_lag_init();
+	lag = hsl_lag_group_find(group);
+	if (lag)
+		return HSL_OK;
+	if (hsl_lag_group_create_attr(group, hal_mode,
+				      HSL_LAG_HASH_SRC_DST_IP, 0, &lag_id,
+				      switchport_vlan) != HSL_OK)
+		return HSL_ERR_SDK;
+	ZEBRA_HAL_DBG(ZEBRA_HAL_DBG_LAG,
+		      "LAG %s created lag_id=%u mode=%s switchport=%u",
+		      group, lag_id, mode == 0 ? "static" : "lacp",
+		      switchport_vlan);
+	return HSL_OK;
 }
 
 int zebra_switch_hal_lacp_apply(enum zebra_switch_hal_lacp_op op,

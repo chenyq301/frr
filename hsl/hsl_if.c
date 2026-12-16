@@ -78,8 +78,9 @@ void hsl_if_fini(void)
 	if_inited = false;
 }
 
-int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
-		   uint16_t vlan, uint16_t l3if_id, const char *name)
+int hsl_if_map_add_attr(uint8_t type, uint32_t ifindex, uint32_t gport,
+			uint16_t vlan, uint16_t l3if_id, const char *name,
+			bool switchport)
 {
 	HSL_ENTER(HSL_DBG_IF, "");
 	struct hsl_if_entry *e;
@@ -131,7 +132,7 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 	 */
 	if (type == HSL_IF_TYPE_PORT || type == HSL_IF_TYPE_AGG) {
 		/*
-		 * 物理口 / 聚合口默认角色为三层口（zebra 默认非 switchport）：
+		 * 物理口默认角色为三层口（zebra 默认非 switchport）：
 		 * 注册端口并按 L3 角色下发 ARP=EXCEPTION、L2 协议=FWD；
 		 * 若随后被配置为 switchport，hsl_vlan_port_apply 会改为
 		 * L2 / SVI_MEMBER 角色并覆盖规则。
@@ -141,10 +142,27 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 		 * 经 hsl_if_gport_by_ifindex(port_index) 取到 gport 后下发到
 		 * VPP l2_punt_itf_reason_set(sw_if_index=gport, reason=5,
 		 * EXCEPTION)，打开 BondEthernet 的 arp 弧 l2-punt-input。
+		 *
+		 * 聚合口初始化时若携带 switchport 属性（由 Zebra 根据首个成员口
+		 * 类型计算并透传）：直接按属性设置 packet 端口角色，避免先按
+		 * L3 注册再切换的中间状态（首成员为 L2 时直接下发 L2/SVI_MEMBER
+		 * 角色；首成员为 L3 时按 L3 角色）。
 		 */
 		(void)hsl_packet_port_add(ifindex, gport, e->name);
-		(void)hsl_packet_port_role_update(
-			ifindex, HSL_PACKET_PORT_ROLE_L3, 0);
+		if (type == HSL_IF_TYPE_AGG && switchport) {
+			/*
+			 * L2 聚合口：初始按纯 L2 角色注册（ARP=FWD，L2 协议
+			 * EXCEPTION）；若该 VLAN 已有 SVI，后续 hsl_vlan_port_apply
+			 * 按 access VLAN 刷成 SVI_MEMBER（ARP=EXCEPTION）。
+			 * 这里不依赖 vlan 参数（聚合口注册时 vlan=0），保证
+			 * 首成员为 L2 时聚合口从创建起就是 L2 属性。
+			 */
+			(void)hsl_packet_port_role_update(
+				ifindex, HSL_PACKET_PORT_ROLE_L2, 0);
+		} else {
+			(void)hsl_packet_port_role_update(
+				ifindex, HSL_PACKET_PORT_ROLE_L3, 0);
+		}
 	} else {
 		/* SVI（BVI）：注册端口并按 SVI 角色下发 ARP=EXCEPTION。 */
 		(void)hsl_packet_port_add(ifindex, gport, e->name);
@@ -152,6 +170,13 @@ int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
 			ifindex, HSL_PACKET_PORT_ROLE_SVI, vlan);
 	}
 	return HSL_OK;
+}
+
+int hsl_if_map_add(uint8_t type, uint32_t ifindex, uint32_t gport,
+		   uint16_t vlan, uint16_t l3if_id, const char *name)
+{
+	return hsl_if_map_add_attr(type, ifindex, gport, vlan, l3if_id, name,
+				   false);
 }
 
 int hsl_if_map_del(uint32_t ifindex)

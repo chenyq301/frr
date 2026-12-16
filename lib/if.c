@@ -1647,7 +1647,12 @@ static int lib_interface_destroy(struct nb_cb_destroy_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		ifp = nb_running_get_entry(args->dnode, NULL, true);
+		/*
+		 * 用 abort_if_not_found=false：动态接口（如由 channel-group
+		 * 自动创建的 aggN）被其他配置删掉后，running entry 已被清除，
+		 * 此时 no interface aggN 应返回校验错误而不是 abort 退出。
+		 */
+		ifp = nb_running_get_entry(args->dnode, NULL, false);
 		if (!ifp) {
 			snprintf(args->errmsg, args->errmsg_len,
 				 "interface does not exist");

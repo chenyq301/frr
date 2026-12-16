@@ -1203,6 +1203,100 @@ static void lib_interface_zebra_link_params_affinity_mode_cli_write(
 		vty_out(vty, "  affinity-mode extended\n");
 }
 
+/* 从当前 INTERFACE_NODE 的 XPath 解析接口名（提示信息用，失败返回 "-"）。 */
+static const char *zebra_cli_if_xpath_name(struct vty *vty, char *buf,
+					  size_t len)
+{
+	const char *xp;
+	const char *p;
+	const char *end;
+
+	if (!buf || !len)
+		return "-";
+	buf[0] = '\0';
+	if (!vty || vty->xpath_index == 0)
+		return "-";
+	xp = VTY_CURR_XPATH;
+	if (!xp)
+		return "-";
+	p = strstr(xp, "interface[name='");
+	if (!p)
+		return "-";
+	p += strlen("interface[name='");
+	end = strchr(p, '\'');
+	if (!end || end == p || (size_t)(end - p) >= len)
+		return "-";
+	memcpy(buf, p, (size_t)(end - p));
+	buf[end - p] = '\0';
+	return buf;
+}
+
+/*
+ * 从当前 INTERFACE_NODE 的 XPath（VTY_CURR_XPATH）判定接口类型，供 IP 地址
+ * 命令的 CLI 层拦截使用（运行在 mgmtd 前端，不能依赖 zebra 运行期状态）：
+ *   - 接口配置了 channel-group（候选/运行 YANG 树中存在
+ *     frr-zebra:zebra/lag 容器）-> LAG 成员口，禁止配置 IP 地址；
+ *   - AGG 端口（agg<N>）-> 允许在 AGG 上配置 IP 地址。
+ * 返回：
+ *   1  : 接口是 LAG 成员口（禁止 IP）；
+ *   0  : 非成员口（允许 IP，含 AGG）；
+ * 注意：zebra 侧 NB VALIDATE（ZEBRA_NB_LAG_L3_CHECK）仍会做运行期兜底。
+ */
+static bool zebra_cli_if_cfg_is_lag_member(struct vty *vty)
+{
+	const struct lyd_node *dnode = NULL;
+	const char *xp;
+	const char *p;
+	const char *end;
+	char ifname[IFNAMSIZ];
+	unsigned long v = 0;
+
+	if (!vty || vty->xpath_index == 0)
+		return false;
+	xp = VTY_CURR_XPATH;
+	if (!xp)
+		return false;
+	p = strstr(xp, "interface[name='");
+	if (!p)
+		return false;
+	p += strlen("interface[name='");
+	end = strchr(p, '\'');
+	if (!end || end == p || (size_t)(end - p) >= sizeof(ifname))
+		return false;
+	memcpy(ifname, p, (size_t)(end - p));
+	ifname[end - p] = '\0';
+
+	/* AGG 端口（agg<N>）不视为成员口（也不能作为 LAG 成员）。 */
+	if (strncmp(ifname, "agg", 3) == 0) {
+		const char *q = ifname + 3;
+		bool ok = *q != '\0' && *q != '0';
+
+		for (; ok && *q; q++) {
+			if (*q < '0' || *q > '9')
+				ok = false;
+			else {
+				v = v * 10 + (unsigned long)(*q - '0');
+				if (v > 4096)
+					ok = false;
+			}
+		}
+		if (ok)
+			return false;
+	}
+
+	if (vty->candidate_config) {
+		dnode = yang_dnode_get(vty->candidate_config->dnode, xp);
+		if (dnode && yang_dnode_exists(dnode, "frr-zebra:zebra/lag"))
+			return true;
+	}
+	if (running_config) {
+		dnode = yang_dnode_get(running_config->dnode, xp);
+		if (dnode && yang_dnode_exists(dnode, "frr-zebra:zebra/lag"))
+			return true;
+	}
+	return false;
+}
+
 #ifdef HAVE_NETLINK
 DEFPY_YANG (ip_address,
 	ip_address_cmd,
@@ -1227,10 +1321,15 @@ DEFPY_YANG (ip_address,
 	char *mask;
 	struct interface *ifp = VTY_GET_CONTEXT(interface);
 
-	if (ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) {
+	if ((ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) ||
+	    zebra_cli_if_cfg_is_lag_member(vty)) {
+		char ifname[IFNAMSIZ];
+
 		vty_out(vty,
-			"%% %s is a member of a Port-channel; L3 configuration is not allowed\n",
-			ifp->name);
+			"%% %s is a member of a LAG; IP address configuration is not allowed, configure it on the agg port\n",
+			ifp ? ifp->name
+			    : zebra_cli_if_xpath_name(vty, ifname,
+						      sizeof(ifname)));
 		return CMD_WARNING;
 	}
 
@@ -1303,6 +1402,19 @@ DEFPY_YANG (ip_address_peer,
 {
 	char peer_ip[INET_ADDRSTRLEN + 3];
 	char *peer_mask;
+	struct interface *ifp = VTY_GET_CONTEXT(interface);
+
+	if ((ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) ||
+	    zebra_cli_if_cfg_is_lag_member(vty)) {
+		char ifname[IFNAMSIZ];
+
+		vty_out(vty,
+			"%% %s is a member of a LAG; IP address configuration is not allowed, configure it on the agg port\n",
+			ifp ? ifp->name
+			    : zebra_cli_if_xpath_name(vty, ifname,
+						      sizeof(ifname)));
+		return CMD_WARNING;
+	}
 
 	if (no) {
 		nb_cli_enqueue_change(vty, ".", NB_OP_DESTROY, NULL);
@@ -1363,10 +1475,15 @@ DEFPY_YANG (ipv6_address,
 	char *mask;
 	struct interface *ifp = VTY_GET_CONTEXT(interface);
 
-	if (ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) {
+	if ((ifp && CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_LAG_MEMBER)) ||
+	    zebra_cli_if_cfg_is_lag_member(vty)) {
+		char ifname[IFNAMSIZ];
+
 		vty_out(vty,
-			"%% %s is a member of a Port-channel; L3 configuration is not allowed\n",
-			ifp->name);
+			"%% %s is a member of a LAG; IP address configuration is not allowed, configure it on the agg port\n",
+			ifp ? ifp->name
+			    : zebra_cli_if_xpath_name(vty, ifname,
+						      sizeof(ifname)));
 		return CMD_WARNING;
 	}
 

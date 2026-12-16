@@ -74,6 +74,17 @@ struct hsl_lag_group {
 	uint8_t hash;                /* hsl_lag_hash */
 	uint16_t max_members;
 	uint32_t mtu;
+	/*
+	 * AGG 端口初始 switchport 属性（由 Zebra 按首个成员口类型继承并在
+	 * 建组时传入）：
+	 *   0        = 三层聚合口（L3）；
+	 *   1..4094  = 二层聚合口（L2），值为 access VLAN。
+	 * 该属性只保存在 HSL 运行时，不写 YANG；ifindex rekey 时保持不变，
+	 * 聚合口注册 hsl_if 时按它直接设置 packet 端口角色（避免先 L3 再
+	 * 切换）。后续 zebra 在 AGG 上修改 VLAN 配置时由 hsl_vlan_port_apply
+	 * 覆盖数据面 VLAN 成员关系与角色。
+	 */
+	uint16_t switchport_vlan;
 	bool created;
 	bool up;
 	uint16_t member_count;
@@ -115,8 +126,22 @@ uint32_t hsl_lag_gport_by_port_index(uint32_t port_index);
 uint32_t hsl_lag_port_index_by_gport(uint32_t gport);
 
 /* Group lifecycle. */
+/*
+ * 创建 LAG 组（兼容接口，等同于 switchport_vlan=0 的 L3 聚合口）。
+ */
 int hsl_lag_group_create(const char *name, uint8_t mode, uint8_t hash,
 			 uint32_t mtu, uint32_t *lag_id);
+/*
+ * 带 AGG 初始 switchport 属性创建 LAG 组：
+ *   switchport_vlan == 0          -> 三层聚合口（L3）；
+ *   switchport_vlan 在 1..4094 内 -> 二层聚合口（L2），值为 access VLAN；
+ * 其它值返回 HSL_ERR_INVAL。
+ * 属性保存在 hsl_lag_group.switchport_vlan，后续聚合口注册 hsl_if 时
+ * 直接按该属性初始化 packet 端口角色（不再先按 L3 再切换）。
+ */
+int hsl_lag_group_create_attr(const char *name, uint8_t mode, uint8_t hash,
+			      uint32_t mtu, uint32_t *lag_id,
+			      uint16_t switchport_vlan);
 int hsl_lag_group_delete(uint32_t lag_id);
 struct hsl_lag_group *hsl_lag_group_find(const char *name);
 struct hsl_lag_group *hsl_lag_group_lookup(uint32_t lag_id);

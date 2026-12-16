@@ -51,9 +51,16 @@ static void hal_if_addr_sync(struct interface *ifp, const struct prefix *p,
 					snprintfrr(                            \
 						(args)->errmsg,                \
 						(args)->errmsg_len,            \
-						"%s is a member of %s; L3 configuration is not allowed", \
+						"%s is a member of %s; IP address configuration is not allowed, configure it on %s", \
 						ifp->name,                     \
-						zif->lag_group ? zif->lag_group : "-"); \
+						zif->lag_group &&              \
+							zif->lag_group[0]      \
+							? zif->lag_group       \
+							: "the agg port",      \
+						zif->lag_group &&              \
+							zif->lag_group[0]      \
+							? zif->lag_group       \
+							: "the agg port");     \
 					return NB_ERR_VALIDATION;              \
 				}                                              \
 			}                                                      \
@@ -1073,6 +1080,7 @@ int lib_interface_zebra_ipv4_addrs_label_destroy(struct nb_cb_destroy_args *args
  */
 int lib_interface_zebra_ipv4_p2p_addrs_create(struct nb_cb_create_args *args)
 {
+	ZEBRA_NB_LAG_L3_CHECK(args);
 	struct interface *ifp;
 	struct prefix p, pp;
 	const char *label = NULL;

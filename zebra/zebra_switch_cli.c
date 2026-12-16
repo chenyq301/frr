@@ -43,14 +43,15 @@ static const struct lyd_node *switch_cli_if_dnode(struct vty *vty)
 	return yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
 }
 
-#ifndef INCLUDE_MGMTD_CMDDEFS_ONLY
 /*
  * 从当前 INTERFACE_NODE 的 xpath 解析接口名。
  *
  * 说明：
  *   - 本文件是北向配置 CLI，命令里拿不到 interface 结构体；
  *   - VTY_CURR_XPATH 形如 /frr-interface:lib/interface[name='to-h1']；
- *   - 解析失败返回 false，由调用方给出告警。
+ *   - 解析失败返回 false，由调用方给出告警；
+ *   - mgmtd 前端（libmgmt_be_nb，INCLUDE_MGMTD_CMDDEFS_ONLY）也编译本文件
+ *     的 CLI 命令，因此本函数不能放在 INCLUDE_MGMTD_CMDDEFS_ONLY 之外。
  */
 static bool switch_cli_ifname(struct vty *vty, char *buf, size_t len)
 {
@@ -75,7 +76,64 @@ static bool switch_cli_ifname(struct vty *vty, char *buf, size_t len)
 	return true;
 }
 
-#endif /* INCLUDE_MGMTD_CMDDEFS_ONLY */
+/*
+ * 接口名是否为 AGG 聚合口（agg<N>，N=1..4096 无前导 0）。
+ *
+ * 说明：本文件同时被 zebra 与 mgmtd 前端（libmgmt_be_nb）编译，
+ * mgmtd 前端不链接 hsl 库，因此这里用与 hsl_lag_name_valid() 相同的
+ * 命名规则做纯字符串校验，不能在 CLI 层调用 hsl_lag_* 符号。
+ * 作用：
+ *   - AGG 自身禁止 switchport / no switchport 模式开关（CLI 层给出明确
+ *     警告且不入队，避免一次 NB 往返后失败）；
+ *   - AGG 上允许 VLAN 子命令（switchport mode/access vlan/trunk...）与
+ *     IP 地址配置；AGG 的 L2/L3 属性由首个成员口继承（在 AGG 创建/注册
+ *     HSL 时直接携带），不在 YANG 中保存继承得到的 switchport 状态。
+ */
+static bool switch_cli_is_agg_name(const char *ifname)
+{
+	unsigned long v = 0;
+
+	if (!ifname || strncmp(ifname, "agg", 3) != 0)
+		return false;
+	ifname += 3;
+	if (!*ifname || *ifname == '0')
+		return false;
+	for (; *ifname; ifname++) {
+		if (*ifname < '0' || *ifname > '9')
+			return false;
+		v = v * 10 + (unsigned long)(*ifname - '0');
+		if (v > 4096)
+			return false;
+	}
+	return v >= 1 && v <= 4096;
+}
+
+/*
+ * 当前接口是否配置了 channel-group（即 LAG 成员口，在 YANG 中
+ * /frr-interface:lib/interface/frr-zebra:zebra/lag 容器存在）。
+ *
+ * 说明：本函数只看候选/运行配置里的 lag 容器，用于成员口 switchport/VLAN
+ * 与 IP 命令的 CLI 前置拦截；运行期成员口（lacpd/内核 bond 状态）的一致性
+ * 由 zebra 侧 NB VALIDATE/APPLY 再兜底。
+ */
+static bool switch_cli_is_lag_member(struct vty *vty)
+{
+	const struct lyd_node *dnode = switch_cli_if_dnode(vty);
+	const struct lyd_node *rdnode = NULL;
+
+	if (dnode &&
+	    yang_dnode_exists(dnode, "frr-zebra:zebra/lag"))
+		return true;
+
+	if (vty && vty->xpath_index > 0 && running_config) {
+		rdnode = yang_dnode_get(running_config->dnode,
+					VTY_CURR_XPATH);
+		if (rdnode &&
+		    yang_dnode_exists(rdnode, "frr-zebra:zebra/lag"))
+			return true;
+	}
+	return false;
+}
 
 static bool switch_cli_switchport_enabled(struct vty *vty)
 {
@@ -137,14 +195,99 @@ static bool switch_cli_svi_exists(struct vty *vty, uint16_t vlan_id)
 	return false;
 }
 
+/*
+ * 判断接口是否已允许配置 switchport 子命令：
+ *   - 普通接口：YANG 中存在 switchport 容器；
+ *   - AGG 接口：继承自首个成员口的运行时 L2 属性不在 YANG 中保存，
+ *     因此不能只靠 YANG 存在性判断。AGG 的子命令能否执行由 zebra 侧
+ *     NB VALIDATE/APPLY 的继承状态（zebra_if.switchport.enabled）决定；
+ *     CLI 前端对 AGG 放行，让命令进入 NB，由 zebra 给出明确结果
+ *     （L2 AGG 生效、L3 AGG 被拒绝）。
+ */
+static bool switch_cli_if_is_agg(struct vty *vty)
+{
+	char ifname[IFNAMSIZ];
+
+	if (!switch_cli_ifname(vty, ifname, sizeof(ifname)))
+		return false;
+	return switch_cli_is_agg_name(ifname);
+}
+
+/*
+ * 成员口（已配置 channel-group 的接口）禁止 switchport/no switchport 及
+ * 所有 switchport 子命令（含 VLAN 配置）；VLAN 配置应在 AGG 上完成。
+ * AGG 自身禁止 switchport/no switchport 开关，但允许 VLAN 子命令。
+ */
+static bool switch_cli_reject_member_switchport(struct vty *vty)
+{
+	char ifname[IFNAMSIZ];
+
+	if (!switch_cli_ifname(vty, ifname, sizeof(ifname)))
+		return false;
+	if (switch_cli_is_agg_name(ifname))
+		return false;
+	if (!switch_cli_is_lag_member(vty))
+		return false;
+
+	vty_out(vty,
+		"%% %s is a member of a LAG; switchport/VLAN configuration is not allowed, configure it on the agg port\n",
+		ifname);
+	return true;
+}
+
 static bool switch_cli_require_switchport(struct vty *vty)
 {
+	/* 成员口禁止所有 switchport 子命令（含 VLAN 配置），给出明确提示。 */
+	if (switch_cli_reject_member_switchport(vty))
+		return false;
+
 	if (switch_cli_switchport_enabled(vty))
+		return true;
+
+	/*
+	 * AGG 端口：继承的 switchport 状态不在 YANG 里，不能按“YANG 没有
+	 * switchport 容器”拒绝（否则 AGG 上无法配置 VLAN 子命令）。交给
+	 * zebra 侧按运行时继承属性判定（L2 AGG 生效，L3 AGG 拒绝）。
+	 */
+	if (switch_cli_if_is_agg(vty))
 		return true;
 
 	vty_out(vty, "%% Interface is not a switchport, use 'switchport' first\n");
 	return false;
 }
+
+static bool switch_cli_reject_agg_switchport(struct vty *vty)
+{
+	char ifname[IFNAMSIZ];
+
+	if (!switch_cli_ifname(vty, ifname, sizeof(ifname)))
+		return false;
+	if (!switch_cli_is_agg_name(ifname))
+		return false;
+
+	vty_out(vty,
+		"%% %s: switchport/no switchport is not allowed on agg port; the agg port type is inherited from its first member\n",
+		ifname);
+	return true;
+}
+
+/*
+ * AGG 端口上执行 VLAN 子命令时：AGG 继承得到的 switchport 状态不在
+ * YANG 配置中，而 YANG 的 switchport 是 presence 容器，要给
+ * mode/access-vlan/trunk 等叶子配置必须保证容器存在。这里对 AGG
+ * 补一个 NB_OP_CREATE（幂等；不会输出 switchport 行，见
+ * zebra_switch_cli_show_switchport 对 AGG 的抑制）。
+ */
+static void switch_cli_ensure_switchport_container(struct vty *vty)
+{
+	if (!switch_cli_if_is_agg(vty))
+		return;
+	if (switch_cli_switchport_enabled(vty))
+		return;
+	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport",
+			      NB_OP_CREATE, NULL);
+}
+
 
 static bool switch_cli_require_trunk(struct vty *vty)
 {
@@ -344,6 +487,15 @@ DEFPY_YANG(switchport, switchport_cmd,
 	   NO_STR
 	   "Configure Layer 2 switchport\n")
 {
+	/*
+	 * AGG 自身禁止 switchport / no switchport 开关；LAG 成员口禁止
+	 * switchport / no switchport 及所有 switchport 子命令。
+	 */
+	if (switch_cli_reject_member_switchport(vty))
+		return CMD_WARNING;
+	if (switch_cli_reject_agg_switchport(vty))
+		return CMD_WARNING;
+
 	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport",
 			      no ? NB_OP_DESTROY : NB_OP_CREATE, NULL);
 
@@ -359,6 +511,7 @@ DEFPY_YANG(switchport_mode, switchport_mode_cmd,
 {
 	if (!switch_cli_require_switchport(vty))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	if (access) {
 		/* Leaving trunk mode clears all trunk attributes. */
@@ -385,6 +538,7 @@ DEFPY_YANG(no_switchport_mode, no_switchport_mode_cmd,
 {
 	if (!switch_cli_require_switchport(vty))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport/trunk",
 			      NB_OP_DESTROY, NULL);
@@ -407,6 +561,7 @@ DEFPY_YANG(switchport_access_vlan, switchport_access_vlan_cmd,
 		return CMD_WARNING;
 	if (!switch_cli_require_vlan(vty, (unsigned)vlan_id))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	snprintf(value, sizeof(value), "%u", (unsigned)vlan_id);
 	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport/access-vlan",
@@ -424,6 +579,7 @@ DEFPY_YANG(no_switchport_access_vlan, no_switchport_access_vlan_cmd,
 {
 	if (!switch_cli_require_switchport(vty))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport/access-vlan",
 			      NB_OP_DESTROY, NULL);
@@ -445,6 +601,7 @@ DEFPY_YANG(switchport_trunk_allow_vlan, switchport_trunk_allow_vlan_cmd,
 		return CMD_WARNING;
 	if (!switch_cli_require_vlan(vty, (unsigned)vlan_id))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport/trunk",
 			      NB_OP_CREATE, NULL);
@@ -470,6 +627,7 @@ DEFPY_YANG(no_switchport_trunk_allow_vlan,
 
 	if (!switch_cli_require_switchport(vty))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	snprintf(xpath, sizeof(xpath),
 		 "./frr-zebra:zebra/switchport/trunk/allow-vlan[vlan-id='%u']",
@@ -492,6 +650,7 @@ DEFPY_YANG(switchport_trunk_pvlan, switchport_trunk_pvlan_cmd,
 		return CMD_WARNING;
 	if (!switch_cli_require_vlan(vty, (unsigned)vlan_id))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	snprintf(value, sizeof(value), "%u", (unsigned)vlan_id);
 	nb_cli_enqueue_change(vty, "./frr-zebra:zebra/switchport/trunk",
@@ -512,6 +671,7 @@ DEFPY_YANG(no_switchport_trunk_pvlan, no_switchport_trunk_pvlan_cmd,
 {
 	if (!switch_cli_require_switchport(vty))
 		return CMD_WARNING;
+	switch_cli_ensure_switchport_container(vty);
 
 	nb_cli_enqueue_change(vty,
 			      "./frr-zebra:zebra/switchport/trunk/native-vlan",
@@ -697,10 +857,58 @@ void zebra_switch_cli_show_vlan(struct vty *vty, const struct lyd_node *dnode,
 		yang_dnode_get_uint16(dnode, "vlan-id"));
 }
 
+/*
+ * 判断 cli_show 回调的 dnode 所属接口名是否为 AGG（agg<N>）。
+ *
+ * 说明：cli_show 回调只拿到 dnode（无 vty 上下文），需要从 dnode 的
+ * xpath 里解析出 /frr-interface:lib/interface[name='aggN'] 的接口名。
+ * dnode 可能是 switchport 容器本身或其子叶子，沿 parent 链向上取路径。
+ */
+static bool switch_cli_dnode_is_agg(const struct lyd_node *dnode)
+{
+	char xpath[XPATH_MAXLEN];
+	const char *p, *end;
+	char ifname[IFNAMSIZ];
+	const struct lyd_node *node;
+
+	if (!dnode)
+		return false;
+	/*
+	 * dnode 可能是 switchport 容器本身或其子叶子；lyd_path 对任意节点
+	 * 都生成完整绝对路径，直接取 dnode 自身路径即可；为兼容不同回调用
+	 * 法，沿 parent 链逐级尝试，找到包含 interface[name=' 的路径即止。
+	 */
+	for (node = dnode; node; node = lyd_parent(node)) {
+		if (!yang_dnode_get_path(node, xpath, sizeof(xpath)))
+			continue;
+		if (strstr(xpath, "interface[name='"))
+			break;
+	}
+	if (!node)
+		return false;
+	p = strstr(xpath, "interface[name='");
+	if (!p)
+		return false;
+	p += strlen("interface[name='");
+	end = strchr(p, '\'');
+	if (!end || end == p || (size_t)(end - p) >= sizeof(ifname))
+		return false;
+	memcpy(ifname, p, (size_t)(end - p));
+	ifname[end - p] = '\0';
+	return switch_cli_is_agg_name(ifname);
+}
+
 void zebra_switch_cli_show_switchport(struct vty *vty,
 				      const struct lyd_node *dnode,
 				      bool show_defaults)
 {
+	/*
+	 * AGG 的 switchport 类型继承自首个成员口（运行时属性，不写 YANG），
+	 * running-config 下 AGG 不输出 `switchport` 行；AGG 上的 VLAN 子配置
+	 * （mode/access-vlan/trunk...）仍由各自的 cli_show 正常输出。
+	 */
+	if (switch_cli_dnode_is_agg(dnode))
+		return;
 	vty_out(vty, " switchport\n");
 }
 

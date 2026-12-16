@@ -137,6 +137,20 @@ int zebra_switchport_set_trunk_native_vlan(struct interface *ifp,
 int zebra_switchport_clear_trunk(struct interface *ifp);
 /* agg 端口就绪后重放其 switchport 配置（zebra_lacp.c 调用）。 */
 void zebra_switchport_replay(struct interface *ifp);
+/*
+ * 接口类型辅助判断（switchport/CLI/NB 校验与 lacp 成员一致性复用）：
+ *   - is_lag_member : 是否为 LAG 成员口（禁止 switchport/VLAN 与 IP 配置）；
+ *   - is_agg        : 是否为 AGG 聚合口 agg<N>（禁止自身 switchport/no
+ *                     switchport 开关，允许 VLAN 子命令与 IP 配置）。
+ */
+bool zebra_switchport_if_is_lag_member(const struct interface *ifp);
+bool zebra_switchport_if_is_agg(const struct interface *ifp);
+/*
+ * 成员口 IP 配置运行期兜底检查：成员口返回 -EPERM 并填写 errmsg
+ * （提示 IP 地址应配置在所属 AGG 端口上）；非成员口返回 0。
+ */
+int zebra_switchport_reject_member_ip(const struct interface *ifp,
+				      char *errmsg, size_t errmsg_len);
 
 /* switch VLAN database and SVI helpers */
 void zebra_switch_vlan_init(void);
@@ -219,6 +233,19 @@ int zebra_switch_hal_lag_apply(enum zebra_switch_hal_lacp_op op,
 			      uint8_t partner_state,
 			      const uint8_t local_sysid[6],
 			      const uint8_t remote_sysid[6]);
+
+/*
+ * 带 AGG 初始 switchport 属性创建聚合组（LACP 建组/补建路径专用）。
+ *
+ * switchport_vlan:
+ *   - 0         : 三层聚合口（L3）；
+ *   - 1..4094   : 二层聚合口（L2），值为从首个成员口继承的 access VLAN。
+ * 该属性由 zebra 根据首个成员口的 zif->switchport 计算并透传到 HSL，
+ * HSL 在建组/注册聚合口时直接按属性设置 packet 端口角色，不再先按 L3
+ * 创建再切换。
+ */
+int zebra_switch_hal_lag_group_create(uint8_t mode, const char *group,
+				      uint16_t switchport_vlan);
 
 /* Backward-compatible wrapper; new code should use zebra_switch_hal_lag_apply. */
 /* LACP dataplane programming. */
