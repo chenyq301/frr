@@ -32,6 +32,8 @@
 #include "vty.h"
 #include "yang.h"
 
+#include "hsl/hsl_laguard.h"
+
 #include "zebra/interface.h"
 #include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_laguard.h"
@@ -1005,20 +1007,29 @@ int laguard_cli_config_write(struct vty *vty)
 	}
 
 	zebra_laguard_global_get(&g);
-	vty_out(vty, "firewall laguard global hold-time %u\n", g.hold_ms);
-	vty_out(vty, "firewall laguard global tombstone-time %u\n",
-		g.tombstone_ms);
-	vty_out(vty, "firewall laguard global max-groups %u\n", g.max_groups);
-	vty_out(vty, "firewall laguard global max-frag-per-group %u\n",
-		g.max_frag_per_group);
-	vty_out(vty, "firewall laguard global mtu-limit %u\n", g.mtu_limit);
-	if (g.alert_enable)
+
+	/*
+	 * 全局参数默认值已调整，且默认配置无需在 running-config 中回显；
+	 * 按需求只保留 alert_enable 一条：默认关闭不输出，
+	 * 显式打开后才回显，避免一屏无意义的默认命令行。
+	 *
+	 * 以下 global 行的回显代码按要求注释保留（不再输出）：
+	 * vty_out(vty, "firewall laguard global hold-time %u\n", g.hold_ms);
+	 * vty_out(vty, "firewall laguard global tombstone-time %u\n",
+	 *         g.tombstone_ms);
+	 * vty_out(vty, "firewall laguard global max-groups %u\n", g.max_groups);
+	 * vty_out(vty, "firewall laguard global max-frag-per-group %u\n",
+	 *         g.max_frag_per_group);
+	 * vty_out(vty, "firewall laguard global mtu-limit %u\n", g.mtu_limit);
+	 * vty_out(vty, "firewall laguard global alert-threshold %u\n",
+	 *         g.alert_threshold);
+	 * vty_out(vty, "firewall laguard global punt %s\n",
+	 *         g.punt_mode ? "socket" : "drop");
+	 */
+	if (g.alert_enable != HSL_LAGUARD_DFLT_ALERT_ENABLE) {
 		vty_out(vty, "firewall laguard global alert enable\n");
-	vty_out(vty, "firewall laguard global alert-threshold %u\n",
-		g.alert_threshold);
-	vty_out(vty, "firewall laguard global punt %s\n",
-		g.punt_mode ? "socket" : "drop");
-	written = 1;
+		written = 1;
+	}
 	return written;
 }
 

@@ -155,14 +155,14 @@ void hsl_laguard_init(void)
 	int i;
 
 	memset(m, 0, sizeof(*m));
-	m->global.hold_ms = 200;
-	m->global.tombstone_ms = 2000;
-	m->global.max_groups = 2048;
-	m->global.max_frag_per_group = 32;
-	m->global.mtu_limit = 9000;
-	m->global.alert_enable = 0;
-	m->global.alert_threshold = 5;
-	m->global.punt_mode = HSL_LAGUARD_PUNT_DROP;
+	m->global.hold_ms = HSL_LAGUARD_DFLT_HOLD_MS;
+	m->global.tombstone_ms = HSL_LAGUARD_DFLT_TOMBSTONE_MS;
+	m->global.max_groups = HSL_LAGUARD_DFLT_MAX_GROUPS;
+	m->global.max_frag_per_group = HSL_LAGUARD_DFLT_MAX_FRAG_PER_GROUP;
+	m->global.mtu_limit = HSL_LAGUARD_DFLT_MTU_LIMIT;
+	m->global.alert_enable = HSL_LAGUARD_DFLT_ALERT_ENABLE;
+	m->global.alert_threshold = HSL_LAGUARD_DFLT_ALERT_THRESHOLD;
+	m->global.punt_mode = HSL_LAGUARD_DFLT_PUNT_MODE;
 	for (i = 0; i < HSL_LAGUARD_MAX_ZONES; i++)
 		m->zones[i].profile = -1;
 	for (i = 0; i < HSL_LAGUARD_MAX_IFS; i++)

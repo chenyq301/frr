@@ -71,6 +71,21 @@ enum hsl_laguard_punt_mode {
 	HSL_LAGUARD_PUNT_SOCKET,	/* 一期只记录配置，不发包（遗留） */
 };
 
+/*
+ * global 参数出厂默认值：hsl_laguard_init() 初始化与 show running-config
+ * 判断共用同一份定义，避免多处魔法数字漂移。
+ * 数值调整依据：hold 1s / tomb 5s / max-groups 8096 每线程 /
+ * max-frag 32 不变 / mtu 9000 不变 / alert 默认关 / 抑制窗口 30s。
+ */
+#define HSL_LAGUARD_DFLT_HOLD_MS		1000
+#define HSL_LAGUARD_DFLT_TOMBSTONE_MS		5000
+#define HSL_LAGUARD_DFLT_MAX_GROUPS		8096
+#define HSL_LAGUARD_DFLT_MAX_FRAG_PER_GROUP	32
+#define HSL_LAGUARD_DFLT_MTU_LIMIT		9000
+#define HSL_LAGUARD_DFLT_ALERT_ENABLE		0
+#define HSL_LAGUARD_DFLT_ALERT_THRESHOLD	30
+#define HSL_LAGUARD_DFLT_PUNT_MODE		HSL_LAGUARD_PUNT_DROP
+
 /* 一条 malformed 规则（profile 内）。 */
 struct hsl_laguard_mal_rule {
 	bool used;

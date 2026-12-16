@@ -265,11 +265,15 @@ typedef enum {
 #define VPP_SDK_LAGUARD_LOG_INFO  2
 #define VPP_SDK_LAGUARD_LOG_DEBUG 3
 
-/* 出厂默认值（与插件一致，供上层预填表单）。 */
-#define VPP_SDK_LAGUARD_DEF_GROUP_TIMEOUT_MS   200u
-#define VPP_SDK_LAGUARD_DEF_TOMBSTONE_TTL_MS   2000u
+/*
+ * 出厂默认值（供上层预填表单、reconcile 兜底）。
+ * 调整：hold 1s / tombstone 5s / max-groups 8096 每线程；
+ * expire-interval 50ms、max-frag 32、mtu-limit 9000 保持不变。
+ */
+#define VPP_SDK_LAGUARD_DEF_GROUP_TIMEOUT_MS   1000u
+#define VPP_SDK_LAGUARD_DEF_TOMBSTONE_TTL_MS   5000u
 #define VPP_SDK_LAGUARD_DEF_EXPIRE_INTERVAL_MS 50u
-#define VPP_SDK_LAGUARD_DEF_MAX_GROUPS         2048u
+#define VPP_SDK_LAGUARD_DEF_MAX_GROUPS         8096u
 #define VPP_SDK_LAGUARD_DEF_MAX_FRAG_PER_GROUP 32u
 #define VPP_SDK_LAGUARD_DEF_MTU_LIMIT          9000u
 #define VPP_SDK_LAGUARD_MAX_FRAGGLE_PORTS      32u
