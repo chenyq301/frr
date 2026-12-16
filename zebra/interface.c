@@ -25,6 +25,7 @@
 #include "zebra_ns.h"
 #include "zebra_vrf.h"
 #include "zebra/interface.h"
+#include "zebra/router-id.h"
 #include "zebra/zebra_lacp.h"
 #include "zebra/zebra_mirror.h"
 #include "hsl/hsl_lag.h"
@@ -4267,6 +4268,17 @@ void if_ip_address_uninstall(struct interface *ifp, struct prefix *prefix,
 	/* This is not real address or interface is not active. */
 	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED)
 	    || !CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
+		/*
+		 * 该 connected 若曾 announce 过（REAL）则已登记在 router-id
+		 * 候选列表（rid_all_sorted_list / rid_lo_sorted_list）中；
+		 * 直接 free 而不先 router_id_del_address() 会在列表中留下悬空
+		 * connected 指针，后续 router_id_get() 读其 address 触发
+		 * SIGSEGV。这里先摘除再释放。
+		 */
+		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
+			router_id_del_address(ifc);
+			UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
+		}
 		if_connected_del(ifp->connected, ifc);
 		connected_free(&ifc);
 		return;
@@ -4333,6 +4345,17 @@ void if_ipv6_address_uninstall(struct interface *ifp, struct prefix *prefix)
 	/* This is not real address or interface is not active. */
 	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED)
 	    || !CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
+		/*
+		 * 该 connected 若曾 announce 过（REAL）则已登记在 router-id
+		 * 候选列表（rid_all_sorted_list / rid_lo_sorted_list）中；
+		 * 直接 free 而不先 router_id_del_address() 会在列表中留下悬空
+		 * connected 指针，后续 router_id_get() 读其 address 触发
+		 * SIGSEGV。这里先摘除再释放。
+		 */
+		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
+			router_id_del_address(ifc);
+			UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
+		}
 		if_connected_del(ifp->connected, ifc);
 		connected_free(&ifc);
 		return;

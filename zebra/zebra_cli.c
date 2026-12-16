@@ -1297,10 +1297,72 @@ static bool zebra_cli_if_cfg_is_lag_member(struct vty *vty)
 	return false;
 }
 
+/*
+ * 批量删除接口 IP 地址配置的辅助（供 "no ip address" / "no ipv6 address"
+ * 不带地址时使用）。
+ *
+ * 说明：
+ *   - YANG 中 IP 地址是 list（ipv4-addrs / ipv4-p2p-addrs / ipv6-addrs，
+ *     key 为 ip + prefix-length 等），不带地址删除需要遍历当前接口节点下
+ *     的所有 list 条目，逐条入队 NB_OP_DESTROY；
+ *   - 候选配置（candidate_config）包含 running 配置及本次修改，优先遍历
+ *     它；若候选为空（如 mgmtd 前端尚未建立候选）则回退遍历 running_config；
+ *   - 返回删除的条目数。
+ */
+struct zebra_cli_addr_clear_ctx {
+	struct vty *vty;
+	unsigned int count;
+};
+
+static int zebra_cli_addr_clear_cb(const struct lyd_node *dnode, void *arg)
+{
+	struct zebra_cli_addr_clear_ctx *ctx = arg;
+	char xpath[XPATH_MAXLEN];
+
+	if (!ctx || !dnode)
+		return YANG_ITER_CONTINUE;
+	yang_dnode_get_path(dnode, xpath, sizeof(xpath));
+	nb_cli_enqueue_change(ctx->vty, xpath, NB_OP_DESTROY, NULL);
+	ctx->count++;
+	return YANG_ITER_CONTINUE;
+}
+
+static unsigned int zebra_cli_addr_clear_interface(struct vty *vty,
+						   const char *if_xpath,
+						   const char *const *lists,
+						   size_t list_count)
+{
+	unsigned int total = 0;
+	size_t i;
+
+	if (!vty || !if_xpath)
+		return 0;
+	for (i = 0; i < list_count; i++) {
+		struct zebra_cli_addr_clear_ctx ctx = {
+			.vty = vty,
+			.count = 0,
+		};
+		const struct lyd_node *ifnode = NULL;
+
+		if (vty->candidate_config && vty->candidate_config->dnode)
+			ifnode = yang_dnode_get(vty->candidate_config->dnode,
+						if_xpath);
+		if (!ifnode && running_config && running_config->dnode)
+			ifnode = yang_dnode_get(running_config->dnode,
+						if_xpath);
+		if (!ifnode)
+			continue;
+		yang_dnode_iterate(zebra_cli_addr_clear_cb, &ctx, ifnode,
+				   lists[i]);
+		total += ctx.count;
+	}
+	return total;
+}
+
 #ifdef HAVE_NETLINK
 DEFPY_YANG (ip_address,
 	ip_address_cmd,
-	"[no] ip address A.B.C.D/M [label LINE$label]",
+	"[no] ip address [A.B.C.D/M]$address [label LINE$label]",
 	NO_STR
 	"Interface Internet Protocol config commands\n"
 	"Set the IP address of an interface\n"
@@ -1310,7 +1372,7 @@ DEFPY_YANG (ip_address,
 #else
 DEFPY_YANG (ip_address,
 	ip_address_cmd,
-	"[no] ip address A.B.C.D/M",
+	"[no] ip address [A.B.C.D/M]$address",
 	NO_STR
 	"Interface Internet Protocol config commands\n"
 	"Set the IP address of an interface\n"
@@ -1331,6 +1393,35 @@ DEFPY_YANG (ip_address,
 			    : zebra_cli_if_xpath_name(vty, ifname,
 						      sizeof(ifname)));
 		return CMD_WARNING;
+	}
+
+	/*
+	 * 不带地址：
+	 *   - no ip address        : 删除该接口所有 IPv4 地址（单播 + p2p）；
+	 *   - ip address（无参数） : 报错提示需要指定地址。
+	 */
+	if (!address_str) {
+		if (!no) {
+			vty_out(vty,
+				"%% IP address is required; use 'no ip address' (without address) to remove all IPv4 addresses\n");
+			return CMD_WARNING;
+		}
+		{
+			static const char *const lists[] = {
+				"frr-zebra:zebra/ipv4-addrs",
+				"frr-zebra:zebra/ipv4-p2p-addrs",
+			};
+			unsigned int n = zebra_cli_addr_clear_interface(
+				vty, VTY_CURR_XPATH, lists,
+				array_size(lists));
+
+			if (!n) {
+				vty_out(vty,
+					"%% No IPv4 addresses configured on this interface\n");
+				return CMD_WARNING;
+			}
+			return nb_cli_apply_changes(vty, NULL);
+		}
 	}
 
 	if (no) {
@@ -1465,7 +1556,7 @@ static void lib_interface_zebra_ipv4_p2p_addrs_cli_write(
 
 DEFPY_YANG (ipv6_address,
 	ipv6_address_cmd,
-	"[no] ipv6 address X:X::X:X/M",
+	"[no] ipv6 address [X:X::X:X/M]$address",
 	NO_STR
 	"Interface IPv6 config commands\n"
 	"Set the IP address of an interface\n"
@@ -1485,6 +1576,34 @@ DEFPY_YANG (ipv6_address,
 			    : zebra_cli_if_xpath_name(vty, ifname,
 						      sizeof(ifname)));
 		return CMD_WARNING;
+	}
+
+	/*
+	 * 不带地址：
+	 *   - no ipv6 address        : 删除该接口所有 IPv6 地址；
+	 *   - ipv6 address（无参数） : 报错提示需要指定地址。
+	 */
+	if (!address_str) {
+		if (!no) {
+			vty_out(vty,
+				"%% IPv6 address is required; use 'no ipv6 address' (without address) to remove all IPv6 addresses\n");
+			return CMD_WARNING;
+		}
+		{
+			static const char *const lists[] = {
+				"frr-zebra:zebra/ipv6-addrs",
+			};
+			unsigned int n = zebra_cli_addr_clear_interface(
+				vty, VTY_CURR_XPATH, lists,
+				array_size(lists));
+
+			if (!n) {
+				vty_out(vty,
+					"%% No IPv6 addresses configured on this interface\n");
+				return CMD_WARNING;
+			}
+			return nb_cli_apply_changes(vty, NULL);
+		}
 	}
 
 	if (no)
