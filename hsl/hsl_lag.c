@@ -233,6 +233,41 @@ int hsl_lag_port_map_add(const char *ifname, uint32_t ifindex,
 	return HSL_OK;
 }
 
+int hsl_lag_port_map_rekey(const char *ifname, uint32_t new_ifindex)
+{
+	HSL_ENTER(HSL_DBG_LAG, "ifname=%s new_ifindex=%u",
+		  ifname ? ifname : "-", new_ifindex);
+	struct hsl_lag_port_map *target = NULL;
+	uint32_t old_ifindex;
+
+	if (!ifname || !ifname[0] || !new_ifindex)
+		return HSL_ERR_INVAL;
+	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++) {
+		struct hsl_lag_port_map *p = &lag_ports[i];
+
+		if (!p->used)
+			continue;
+		if (!strcmp(p->ifname, ifname)) {
+			target = p;
+			continue;
+		}
+		/* 目标 ifindex 已被其它接口占用：拒绝迁移，避免歧义。 */
+		if (p->ifindex == new_ifindex)
+			return HSL_ERR_EXIST;
+	}
+	if (!target)
+		return HSL_ERR_NOENT;
+	old_ifindex = target->ifindex;
+	if (old_ifindex == new_ifindex)
+		return HSL_OK;
+	target->ifindex = new_ifindex;
+	HSL_LOG(HSL_DBG_API | HSL_DBG_LAG,
+		"LAG port map rekey ifname=%s ifindex %u->%u port_index=%u gport=%u",
+		target->ifname, old_ifindex, new_ifindex, target->port_index,
+		target->gport);
+	return HSL_OK;
+}
+
 uint32_t hsl_lag_port_index_by_ifindex(uint32_t ifindex)
 {
 	for (uint32_t i = 0; i < HSL_LAG_MAX_PORTS; i++)

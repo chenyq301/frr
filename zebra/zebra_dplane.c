@@ -576,6 +576,10 @@ struct zebra_dplane_ctx {
 			uint8_t group_id;
 			uint32_t mtu;
 		} bond;
+		/* port-mapping 端口内核 dummy netdev（DPLANE_OP_PORT_CREATE）。 */
+		struct {
+			uint32_t mtu;
+		} port;
 		struct dplane_netconf_info netconf;
 		enum zebra_dplane_startup_notifications spot;
 		struct dplane_srv6_encap_ctx srv6_encap;
@@ -1050,6 +1054,7 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_GRE_SET:
 	case DPLANE_OP_BOND_CREATE:
 	case DPLANE_OP_BOND_DELETE:
+	case DPLANE_OP_PORT_CREATE:
 	case DPLANE_OP_INTF_NETCONFIG:
 	case DPLANE_OP_INTF_SPEED_GET:
 	case DPLANE_OP_STARTUP_STAGE:
@@ -1233,6 +1238,11 @@ uint32_t dplane_ctx_get_bond_mtu(const struct zebra_dplane_ctx *ctx)
 	return ctx->u.bond.mtu;
 }
 
+uint32_t dplane_ctx_get_port_mtu(const struct zebra_dplane_ctx *ctx)
+{
+	return ctx->u.port.mtu;
+}
+
 void dplane_ctx_set_op(struct zebra_dplane_ctx *ctx, enum dplane_op_e op)
 {
 	DPLANE_CTX_VALID(ctx);
@@ -1354,6 +1364,9 @@ const char *dplane_op2str(enum dplane_op_e op)
 		return "BOND_CREATE";
 	case DPLANE_OP_BOND_DELETE:
 		return "BOND_DELETE";
+
+	case DPLANE_OP_PORT_CREATE:
+		return "PORT_CREATE";
 
 	case DPLANE_OP_INTF_ADDR_ADD:
 		return "INTF_ADDR_ADD";
@@ -7084,6 +7097,50 @@ enum zebra_dplane_result dplane_bond_set(const char *ifname, uint8_t group_id,
 }
 
 /*
+ * Common helper api for kernel physical-port dummy netdev create.
+ *
+ * 功能：向 dplane 内核 provider 排队 DPLANE_OP_PORT_CREATE；
+ * 字段：ifname=port-mapping.json 中的显式端口名，mtu=默认 1500；
+ * 注意：创建用 RTM_NEWLINK（IFLA_INFO_KIND=dummy、NLM_F_CREATE|EXCL），
+ *       失败仅告警，由调用方决定是否保留 HSL 逻辑映射。
+ */
+enum zebra_dplane_result dplane_port_create(const char *ifname, uint32_t mtu)
+{
+	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	struct zebra_dplane_ctx *ctx;
+	struct zebra_ns *zns;
+	int ret;
+
+	if (!ifname || !ifname[0] || strlen(ifname) >= IFNAMSIZ)
+		return result;
+
+	ctx = dplane_ctx_alloc();
+	if (!ctx)
+		return result;
+
+	zns = zebra_ns_lookup(NS_DEFAULT);
+	if (!zns) {
+		dplane_ctx_free(&ctx);
+		return result;
+	}
+	ctx->zd_op = DPLANE_OP_PORT_CREATE;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+	ctx->zd_vrf_id = VRF_DEFAULT;
+	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_set_ifname(ctx, ifname);
+	ctx->u.port.mtu = mtu;
+
+	ret = dplane_update_enqueue(ctx);
+	if (ret == AOK)
+		result = ZEBRA_DPLANE_REQUEST_QUEUED;
+	else {
+		dplane_ctx_free(&ctx);
+		result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+	return result;
+}
+
+/*
  * Common helper api for GRE set
  */
 enum zebra_dplane_result
@@ -8114,6 +8171,11 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 			   ctx->u.bond.group_id, ctx->u.bond.mtu);
 		break;
 
+	case DPLANE_OP_PORT_CREATE:
+		zlog_debug("Dplane port create ifp %s mtu %u",
+			   dplane_ctx_get_ifname(ctx), ctx->u.port.mtu);
+		break;
+
 	case DPLANE_OP_INTF_ADDR_ADD:
 	case DPLANE_OP_INTF_ADDR_DEL:
 		zlog_debug("Dplane incoming op %s, intf %s, addr %pFX",
@@ -8359,6 +8421,13 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_BOND_DELETE:
 		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
 			zlog_warn("zebra: kernel bond %s failed: %s",
+				  dplane_ctx_get_ifname(ctx),
+				  dplane_res2str(res));
+		break;
+
+	case DPLANE_OP_PORT_CREATE:
+		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
+			zlog_warn("zebra: kernel port %s create failed: %s",
 				  dplane_ctx_get_ifname(ctx),
 				  dplane_res2str(res));
 		break;

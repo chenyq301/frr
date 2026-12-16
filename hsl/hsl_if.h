@@ -67,6 +67,16 @@ int hsl_if_map_del(uint32_t ifindex);
 int hsl_if_port_index_set(uint32_t ifindex, uint32_t port_index);
 int hsl_if_port_index_by_ifindex(uint32_t ifindex, uint32_t *port_index);
 
+/*
+ * 物理端口 ifindex 重绑定（port-mapping 端口同步创建到内核后调用）。
+ *
+ * 功能：将 name 对应的 HSL_IF_TYPE_PORT 条目从旧 ifindex 迁移到
+ *       new_ifindex，同步迁移 packet 端口键，保留 port_index/gport/vlan/
+ *       l3if_id/name 以及 packet 端口角色与规则。
+ * 注意：只处理 PORT 类型；目标 ifindex 已被占用时返回 HSL_ERR_EXIST。
+ */
+int hsl_if_map_rekey_ifindex(const char *name, uint32_t new_ifindex);
+
 /* ifindex <-> gport forward/reverse lookup. */
 int hsl_if_gport_by_ifindex(uint32_t ifindex, uint32_t *gport);
 int hsl_if_ifindex_by_gport(uint32_t gport, uint32_t *ifindex);

@@ -65,4 +65,41 @@ int hsl_port_map_lookup_by_name(const char *name, uint32_t *ifindex,
 const char *hsl_port_map_board(void);
 unsigned int hsl_port_map_count(void);
 
+/*
+ * port-mapping.json 中解析出的端口清单视图。
+ *
+ * 用途：zebra 启动时遍历显式命名端口，将缺失的同名 netdev 同步创建到
+ * Linux 内核；回调内只读，不要修改 HSL 映射表。
+ */
+struct hsl_port_map_entry_info {
+	const char *name;
+	uint32_t ifindex;
+	uint32_t logic_port;
+	bool explicit_name;
+};
+
+/*
+ * 遍历 port-mapping.json 解析出的端口清单。
+ *
+ * @param cb  回调函数，不能为 NULL；
+ * @param arg 透传给回调的用户参数。
+ */
+void hsl_port_map_walk(
+	void (*cb)(const struct hsl_port_map_entry_info *info, void *arg),
+	void *arg);
+
+/*
+ * 将 port-mapping 中显式命名端口重绑定到内核真实 ifindex。
+ *
+ * 功能：按接口名查询当前内核 ifindex，并通过 hsl_if/hsl_packet/hsl_lag
+ *       的 rekey 接口同步更新 HSL 三处映射。
+ * 方法：采用两阶段迁移，先把所有显式命名端口迁到临时合成 ifindex，再
+ *       落到真实 ifindex，避免 JSON 旧 ifindex 与真实 ifindex 交叉冲突。
+ * 注意：内核中尚无同名 netdev 的端口保持临时/原映射并告警，不阻断启动；
+ *       重复调用幂等（所有端口已对齐时直接返回）。
+ *
+ * @return HSL_OK 成功（允许部分端口无内核映射），HSL_ERR_* 参数/迁移失败。
+ */
+int hsl_port_map_sync_kernel_ifindexes(void);
+
 #endif /* HSL_PORT_MAP_H */

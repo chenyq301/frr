@@ -1570,6 +1570,9 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_BOND_DELETE:
 		return netlink_put_bond_set_msg(bth, ctx);
 
+	case DPLANE_OP_PORT_CREATE:
+		return netlink_put_port_create_msg(bth, ctx);
+
 	case DPLANE_OP_INTF_ADDR_ADD:
 	case DPLANE_OP_INTF_ADDR_DEL:
 	case DPLANE_OP_NONE:

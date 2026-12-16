@@ -390,6 +390,50 @@ int hsl_packet_port_del(uint32_t port_index)
 	return HSL_OK;
 }
 
+int hsl_packet_port_rekey(uint32_t old_index, uint32_t new_index,
+			  uint32_t gport, const char *name)
+{
+	HSL_ENTER(HSL_DBG_PKT, "old=%u new=%u", old_index, new_index);
+	struct hsl_packet_port *port;
+
+	if (!old_index || !new_index)
+		return HSL_ERR_INVAL;
+	port = hsl_packet_port_lookup(old_index);
+	if (!port)
+		return HSL_ERR_NOENT;
+	if (old_index == new_index) {
+		if (gport)
+			port->gport = gport;
+		if (name && name[0])
+			snprintf(port->name, sizeof(port->name), "%s", name);
+		return HSL_OK;
+	}
+	/*
+	 * 目标键被其它端口占用时拒绝迁移，避免覆盖已有端口状态。
+	 * 查找与迁移都在同一数组内完成，不改变其它槽位顺序。
+	 */
+	if (hsl_packet_port_lookup(new_index))
+		return HSL_ERR_EXIST;
+
+	port->port_index = new_index;
+	if (gport)
+		port->gport = gport;
+	if (name && name[0])
+		snprintf(port->name, sizeof(port->name), "%s", name);
+
+	/*
+	 * gport（转发面句柄）未变化，但 HSL 侧端口键已改变；按新 port_index
+	 * 重新下发一次规则，保证 SDK 侧解析到的 gport 与本地状态一致。
+	 */
+	pkt_port_apply_all(port);
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_PKT,
+		"packet port rekey old=%u new=%u gport=%u name=%s role=%u",
+		old_index, new_index, port->gport,
+		port->name[0] ? port->name : "-", port->role);
+	return HSL_OK;
+}
+
 int hsl_packet_class_set(uint8_t cls, bool enable, uint8_t action)
 {
 	HSL_ENTER(HSL_DBG_PKT, "");

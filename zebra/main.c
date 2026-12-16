@@ -50,6 +50,7 @@
 #include "zebra/zebra_srte.h"
 #include "zebra/zebra_srv6.h"
 #include "zebra/zebra_srv6_vty.h"
+#include "zebra/zebra_hal_lib.h"
 
 #define ZEBRA_PTM_SUPPORT
 
@@ -568,6 +569,12 @@ int main(int argc, char **argv)
 
 	/* Start dataplane system */
 	zebra_dplane_start();
+
+	/*
+	 * port-mapping.json 端口同步创建到 Linux 内核：必须在 dplane 启动后
+	 * 才能排队 RTM_NEWLINK；结果返回后由 HSL 完成 ifindex 重绑定。
+	 */
+	zebra_hal_ports_kernel_sync();
 
 	/* Start the ted module, before zserv */
 	zebra_opaque_start();

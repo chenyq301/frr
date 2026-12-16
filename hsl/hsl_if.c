@@ -222,6 +222,57 @@ int hsl_if_port_index_by_ifindex(uint32_t ifindex, uint32_t *port_index)
 	return HSL_OK;
 }
 
+int hsl_if_map_rekey_ifindex(const char *name, uint32_t new_ifindex)
+{
+	HSL_ENTER(HSL_DBG_IF, "name=%s new_ifindex=%u",
+		  name ? name : "-", new_ifindex);
+	struct hsl_if_entry *e;
+	uint32_t old_ifindex;
+	int ret;
+
+	if (!name || !name[0] || !new_ifindex)
+		return HSL_ERR_INVAL;
+	e = hsl_if_lookup_by_name(name);
+	if (!e)
+		return HSL_ERR_NOENT;
+	if (e->type != HSL_IF_TYPE_PORT)
+		return HSL_ERR_INVAL;
+
+	old_ifindex = e->ifindex;
+	if (old_ifindex == new_ifindex)
+		return HSL_OK;
+	if (if_find_ifindex(new_ifindex))
+		return HSL_ERR_EXIST;
+	/*
+	 * packet 端口也以 ifindex 为键，先检查目标键是否被占用，
+	 * 避免更新 hsl_if 后 packet 迁移失败造成两边不一致。
+	 */
+	if (hsl_packet_port_lookup(new_ifindex))
+		return HSL_ERR_EXIST;
+
+	/*
+	 * 先更新 hsl_if 的 ifindex，再迁移 packet 端口：packet 重键后会
+	 * 按新 port_index 重新下发规则，SDK 通过 hsl_if_gport_by_ifindex()
+	 * 解析 gport，此时必须命中新 ifindex。
+	 */
+	e->ifindex = new_ifindex;
+	ret = hsl_packet_port_rekey(old_ifindex, new_ifindex, e->gport,
+				    e->name);
+	if (ret != HSL_OK) {
+		e->ifindex = old_ifindex;
+		HSL_LOG(HSL_DBG_ERROR | HSL_DBG_API | HSL_DBG_IF,
+			"IF map rekey name=%s %u->%u failed: %s", name,
+			old_ifindex, new_ifindex, hsl_status_str(ret));
+		return ret;
+	}
+
+	HSL_LOG(HSL_DBG_API | HSL_DBG_IF,
+		"IF map rekey type=%s name=%s ifindex %u->%u port_index=%u gport=%u",
+		hsl_if_type_str(e->type), e->name, old_ifindex, new_ifindex,
+		e->port_index, e->gport);
+	return HSL_OK;
+}
+
 int hsl_if_svi_create(uint16_t vlan, uint32_t ifindex, const char *ifname,
 		      uint32_t *gport, uint16_t *l3if_id)
 {

@@ -5638,6 +5638,7 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_INTF_DELETE:
 			case DPLANE_OP_INTF_NETCONFIG:
 			case DPLANE_OP_INTF_SPEED_GET:
+			case DPLANE_OP_PORT_CREATE:
 				zebra_if_dplane_result(ctx);
 				break;
 

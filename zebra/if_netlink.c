@@ -1240,6 +1240,63 @@ netlink_put_bond_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 				     false);
 }
 
+/*
+ * port-mapping 物理端口 Linux dummy netdev 创建消息编码。
+ *
+ * 功能：DPLANE_OP_PORT_CREATE -> RTM_NEWLINK，
+ *       IFLA_IFNAME=<端口名>、IFLA_MTU=mtu（可选）、
+ *       IFLA_LINKINFO{IFLA_INFO_KIND="dummy"}。
+ * 注意：
+ *   - 使用 NLM_F_CREATE|NLM_F_EXCL：同名 netdev 已存在时由内核返回 EEXIST，
+ *     调用方（zebra_hal_ports_kernel_sync）事先已检查并复用，不会重复创建；
+ *   - 不主动设置 UP/地址/MAC，不修改既有端口 netdev。
+ */
+static ssize_t netlink_port_create_msg_encoder(struct zebra_dplane_ctx *ctx,
+					       void *buf, size_t buflen)
+{
+	struct {
+		struct nlmsghdr n;
+		struct ifinfomsg ifi;
+		char buf[];
+	} *req = buf;
+	const char *ifname = dplane_ctx_get_ifname(ctx);
+	uint32_t mtu = dplane_ctx_get_port_mtu(ctx);
+	struct rtattr *rta_info;
+
+	if (buflen < sizeof(*req) || !ifname || !ifname[0])
+		return 0;
+	memset(req, 0, sizeof(*req));
+
+	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req->n.nlmsg_type = RTM_NEWLINK;
+	req->n.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL;
+	req->ifi.ifi_family = AF_UNSPEC;
+	req->ifi.ifi_change = 0xFFFFFFFF;
+
+	if (!nl_attr_put(&req->n, buflen, IFLA_IFNAME, ifname,
+			 strlen(ifname) + 1))
+		return 0;
+	if (mtu && !nl_attr_put32(&req->n, buflen, IFLA_MTU, mtu))
+		return 0;
+	rta_info = nl_attr_nest(&req->n, buflen, IFLA_LINKINFO);
+	if (!rta_info)
+		return 0;
+	if (!nl_attr_put(&req->n, buflen, IFLA_INFO_KIND, "dummy", 6))
+		return 0;
+	nl_attr_nest_end(&req->n, rta_info);
+
+	return NLMSG_ALIGN(req->n.nlmsg_len);
+}
+
+enum netlink_msg_status
+netlink_put_port_create_msg(struct nl_batch *bth,
+			    struct zebra_dplane_ctx *ctx)
+{
+	assert(dplane_ctx_get_op(ctx) == DPLANE_OP_PORT_CREATE);
+	return netlink_batch_add_msg(bth, ctx, netlink_port_create_msg_encoder,
+				     false);
+}
+
 enum netlink_msg_status
 netlink_put_intf_update_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 {

@@ -100,6 +100,11 @@ void hsl_lag_fini(void);
 /* Port mapping: board bring-up populates this from NOS/SDK port metadata. */
 int hsl_lag_port_map_add(const char *ifname, uint32_t ifindex,
 			 uint32_t port_index, uint32_t gport);
+/*
+ * 按接口名更新 LAG 端口映射中的 ifindex（保留 port_index/gport）。
+ * 目标 ifindex 已被其它接口名占用时返回 HSL_ERR_EXIST。
+ */
+int hsl_lag_port_map_rekey(const char *ifname, uint32_t new_ifindex);
 uint32_t hsl_lag_port_index_by_ifindex(uint32_t ifindex);
 uint32_t hsl_lag_gport_by_ifindex(uint32_t ifindex);
 /*

@@ -16,6 +16,7 @@
 #include "hsl/hsl_port_map.h"
 #include "hsl/hsl_qos.h"
 #include "zebra/zebra_hal_lib.h"
+#include "zebra/zebra_dplane.h"
 #include "zebra/zebra_switch_debug.h"
 #include "zebra/zebra_switch_acl_hal.h"
 #include "zebra/zebra_switch_policy.h"
@@ -202,6 +203,113 @@ void zebra_hal_lib_fini(void)
 	hsl_qos_fini();
 	hsl_lag_fini();
 	hsl_mirror_fini();
+}
+
+/* port-mapping 端口同步创建到内核时使用的默认 MTU。 */
+#define ZEBRA_PORT_KERNEL_SYNC_MTU 1500
+
+static unsigned int port_kernel_total;
+static unsigned int port_kernel_done;
+static bool port_kernel_pending;
+static bool port_kernel_synced;
+
+struct port_kernel_sync_ctx {
+	unsigned int total;
+	unsigned int done;
+};
+
+static void port_kernel_sync_after_done(void)
+{
+	int ret;
+
+	if (port_kernel_synced)
+		return;
+	port_kernel_synced = true;
+	ret = hsl_port_map_sync_kernel_ifindexes();
+	if (ret != HSL_OK)
+		zlog_warn("zebra: port-mapping HSL ifindex sync result=%d "
+			  "(ports keep partial mapping)",
+			  ret);
+	else
+		zlog_info("zebra: port-mapping HSL ifindex sync completed");
+}
+
+/*
+ * hsl_port_map_walk 回调：对每个显式命名端口检查内核同名 netdev，
+ * 缺失时排队 DPLANE_OP_PORT_CREATE；已存在则直接计入已完成。
+ */
+static void port_kernel_sync_walk_cb(const struct hsl_port_map_entry_info *info,
+				     void *arg)
+{
+	struct port_kernel_sync_ctx *ctx = arg;
+	unsigned int idx;
+	enum zebra_dplane_result res;
+
+	if (!info || !info->explicit_name || !info->name || !info->name[0])
+		return;
+	ctx->total++;
+	idx = if_nametoindex(info->name);
+	if (idx) {
+		zlog_info("zebra: port-mapping reuse kernel port %s ifindex=%u",
+			  info->name, idx);
+		ctx->done++;
+		return;
+	}
+	res = dplane_port_create(info->name, ZEBRA_PORT_KERNEL_SYNC_MTU);
+	if (res == ZEBRA_DPLANE_REQUEST_QUEUED) {
+		zlog_info("zebra: port-mapping queue kernel port create %s",
+			  info->name);
+		return;
+	}
+	zlog_warn("zebra: port-mapping enqueue kernel port create %s failed "
+		  "(result=%d)",
+		  info->name, res);
+	ctx->done++;
+}
+
+void zebra_hal_ports_kernel_sync(void)
+{
+	struct port_kernel_sync_ctx ctx = {0};
+
+	port_kernel_total = 0;
+	port_kernel_done = 0;
+	port_kernel_pending = false;
+	port_kernel_synced = false;
+
+	hsl_port_map_walk(port_kernel_sync_walk_cb, &ctx);
+	if (!ctx.total) {
+		zlog_info("zebra: port-mapping has no explicit named ports, "
+			  "skip kernel sync");
+		return;
+	}
+	port_kernel_total = ctx.total;
+	port_kernel_done = ctx.done;
+	port_kernel_pending = port_kernel_done < port_kernel_total;
+	zlog_info("zebra: port-mapping kernel sync start total=%u queued=%u",
+		  port_kernel_total, port_kernel_total - port_kernel_done);
+	if (!port_kernel_pending)
+		port_kernel_sync_after_done();
+}
+
+void zebra_hal_port_kernel_done(const char *ifname, ifindex_t ifindex)
+{
+	if (!ifname)
+		ifname = "-";
+	if (ifindex && ifindex != IFINDEX_INTERNAL)
+		zlog_info("zebra: port-mapping kernel port %s ready "
+			  "ifindex=%u", ifname, ifindex);
+	else
+		zlog_warn("zebra: port-mapping kernel port %s unavailable, "
+			  "keep HSL mapping", ifname);
+
+	if (!port_kernel_pending)
+		return;
+	if (port_kernel_done < port_kernel_total)
+		port_kernel_done++;
+	if (port_kernel_done >= port_kernel_total) {
+		port_kernel_pending = false;
+		port_kernel_sync_after_done();
+	}
 }
 
 static uint8_t hsl_acl_hw_class_id(uint16_t zebra_class)

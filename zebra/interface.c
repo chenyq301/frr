@@ -32,6 +32,7 @@
 #include "zebra/zebra_switch_policy.h"
 #include "zebra/zebra_fdb.h"
 #include "zebra/zebra_hal_if.h"
+#include "zebra/zebra_hal_lib.h"
 #include "zebra/zebra_hal_route.h"
 #include "zebra/zebra_mcast.h"
 #include "zebra/zebra_stp.h"
@@ -2544,6 +2545,27 @@ void zebra_if_dplane_result(struct zebra_dplane_ctx *ctx)
 		zlog_debug("Intf dplane ctx %p, op %s, ifindex (%u), result %s",
 			   ctx, dplane_op2str(op), ifindex,
 			   dplane_res2str(dp_res));
+
+	/*
+	 * port-mapping 物理端口内核 dummy netdev 创建结果：不依赖 zebra
+	 * 接口对象是否已由 RTM_NEWLINK 事件建立，先按名字回查真实 ifindex，
+	 * 再回写 HSL 启动同步计数并触发 ifindex 重绑定。
+	 */
+	if (op == DPLANE_OP_PORT_CREATE) {
+		const char *ifname = dplane_ctx_get_ifname(ctx);
+		ifindex_t kernel_ifindex = IFINDEX_INTERNAL;
+		unsigned int idx;
+
+		idx = (ifname && ifname[0]) ? if_nametoindex(ifname) : 0;
+		if (idx)
+			kernel_ifindex = (ifindex_t)idx;
+		if (dp_res != ZEBRA_DPLANE_REQUEST_SUCCESS && !idx)
+			zlog_warn("zebra: kernel port %s create failed (%s)",
+				  ifname ? ifname : "-",
+				  dplane_res2str(dp_res));
+		zebra_hal_port_kernel_done(ifname, kernel_ifindex);
+		return;
+	}
 
 	zns = zebra_ns_lookup(ns_id);
 	if (zns == NULL) {

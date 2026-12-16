@@ -162,6 +162,17 @@ int hsl_packet_port_add(uint32_t port_index, uint32_t gport, const char *name);
 int hsl_packet_port_del(uint32_t port_index);
 struct hsl_packet_port *hsl_packet_port_lookup(uint32_t port_index);
 
+/*
+ * 端口重键：将 packet 端口从 old_index 迁移到 new_index。
+ *
+ * 功能：保留 enabled/action[]/reason_action[]/role/svi_vlan 等既有状态，
+ *       更新 port_index/gport/name，并按新 port_index 重新下发端口规则。
+ * 注意：new_index 已被其它端口占用时返回 HSL_ERR_EXIST；调用前应保证
+ *       hsl_if 映射已更新到 new_index（SDK 通过 ifindex 解析 gport）。
+ */
+int hsl_packet_port_rekey(uint32_t old_index, uint32_t new_index,
+			  uint32_t gport, const char *name);
+
 /* Class / port policy. */
 int hsl_packet_class_set(uint8_t cls, bool enable, uint8_t action);
 int hsl_packet_class_get(uint8_t cls, struct hsl_packet_class_cfg *cfg);

@@ -238,6 +238,9 @@ enum dplane_op_e {
 	/* agg 端口对应内核 bond 设备：创建/删除（zebra_lacp 用） */
 	DPLANE_OP_BOND_CREATE,
 	DPLANE_OP_BOND_DELETE,
+
+	/* port-mapping 物理端口对应 Linux 内核 dummy netdev：启动同步创建 */
+	DPLANE_OP_PORT_CREATE,
 };
 
 /* Operational status of Bridge Ports */
@@ -403,6 +406,8 @@ const char *dplane_res2str(enum zebra_dplane_result res);
 enum dplane_op_e dplane_ctx_get_op(const struct zebra_dplane_ctx *ctx);
 /* agg 内核 bond 上下文（DPLANE_OP_BOND_CREATE/DELETE）。 */
 uint32_t dplane_ctx_get_bond_mtu(const struct zebra_dplane_ctx *ctx);
+/* port-mapping 端口内核创建上下文（DPLANE_OP_PORT_CREATE）。 */
+uint32_t dplane_ctx_get_port_mtu(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_op(struct zebra_dplane_ctx *ctx, enum dplane_op_e op);
 const char *dplane_op2str(enum dplane_op_e op);
 
@@ -1270,6 +1275,13 @@ enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,
  */
 enum zebra_dplane_result dplane_bond_set(const char *ifname, uint8_t group_id,
 					 uint32_t mtu, bool create);
+
+/*
+ * port-mapping 物理端口内核 dummy netdev 创建。
+ * 功能：向 dplane 内核 provider 排队 DPLANE_OP_PORT_CREATE；
+ * 注意：仅创建缺失接口，内核已存在同名接口时调用方应复用其 ifindex。
+ */
+enum zebra_dplane_result dplane_port_create(const char *ifname, uint32_t mtu);
 
 enum zebra_dplane_result
 dplane_gre_set(struct interface *ifp, struct interface *ifp_link,

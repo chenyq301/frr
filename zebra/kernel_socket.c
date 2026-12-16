@@ -1720,6 +1720,7 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 		case DPLANE_OP_GRE_SET:
 		case DPLANE_OP_BOND_CREATE:
 		case DPLANE_OP_BOND_DELETE:
+		case DPLANE_OP_PORT_CREATE:
 		case DPLANE_OP_INTF_ADDR_ADD:
 		case DPLANE_OP_INTF_ADDR_DEL:
 		case DPLANE_OP_INTF_SPEED_GET:
